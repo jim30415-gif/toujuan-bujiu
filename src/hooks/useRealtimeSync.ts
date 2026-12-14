@@ -46,6 +46,7 @@ import {
   supabaseLogout,
   supabaseRegister,
   supabaseSaveMindMap,
+  supabaseSaveSubjectPosition,
   testSupabaseConnection,
   type CollabRealtimeEvent,
   type RealtimeConnectionHandle,
@@ -244,6 +245,7 @@ export function useRealtimeSync() {
   const remoteCursorMapRef = useRef<Map<string, RemoteCursor>>(new Map());
   const wsPatchTimersRef = useRef<Map<string, number>>(new Map());
   const restSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const islandPosTimersRef = useRef<Map<string, number>>(new Map());
   const driveSaveTimerRef = useRef<number | null>(null);
   const pendingMindMapsRef = useRef<
     Map<string, { readonly groupId: string; readonly subjectId: string; readonly mindMap: SubjectMindMap }>
@@ -657,7 +659,11 @@ export function useRealtimeSync() {
               if (g.id !== event.groupId) return g;
               const exists = g.subjects.some((s) => s.id === event.subject.id);
               const nextSubjects = exists
-                ? g.subjects.map((s) => (s.id === event.subject.id ? event.subject : s))
+                ? g.subjects.map((s) =>
+                    s.id === event.subject.id
+                      ? { ...event.subject, scale: event.subject.scale ?? s.scale }
+                      : s,
+                  )
                 : [...g.subjects, event.subject];
               return { ...g, subjects: nextSubjects };
             }),
@@ -790,6 +796,7 @@ export function useRealtimeSync() {
       window.removeEventListener('beforeunload', flushPendingSaves);
       for (const t of wsPatchTimersRef.current.values()) window.clearTimeout(t);
       for (const t of restSaveTimersRef.current.values()) window.clearTimeout(t);
+      for (const t of islandPosTimersRef.current.values()) window.clearTimeout(t);
       if (driveSaveTimerRef.current !== null) window.clearTimeout(driveSaveTimerRef.current);
     };
   }, []);
@@ -1790,6 +1797,109 @@ export function useRealtimeSync() {
     [commitState, patchWorkspace],
   );
 
+  const updateSubjectIslandLayout = useCallback(
+    (
+      groupId: string,
+      subjectId: string,
+      patch: {
+        readonly position?: { readonly x: number; readonly y: number };
+        readonly scale?: number;
+      },
+    ) => {
+      const clampedPosition = patch.position
+        ? {
+            x: Math.max(6, Math.min(94, Number(patch.position.x.toFixed(2)))),
+            y: Math.max(12, Math.min(88, Number(patch.position.y.toFixed(2)))),
+          }
+        : undefined;
+      const clampedScale =
+        typeof patch.scale === 'number'
+          ? Math.max(0.65, Math.min(1.85, Number(patch.scale.toFixed(2))))
+          : undefined;
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) => {
+          if (g.id !== groupId) return g;
+          return {
+            ...g,
+            subjects: g.subjects.map((subj) => {
+              if (subj.id !== subjectId) return subj;
+              return {
+                ...subj,
+                position: clampedPosition ?? subj.position,
+                scale: clampedScale ?? subj.scale,
+                updatedAt: Date.now(),
+              };
+            }),
+          };
+        }),
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (clampedPosition && cloud.mode === 'supabase' && cloud.user) {
+        const authUser = cloud.user;
+        const supaUrl = cloud.supabaseUrl;
+        const supaKey = cloud.supabaseAnonKey;
+        const existingTimer = islandPosTimersRef.current.get(subjectId);
+        if (existingTimer !== undefined) window.clearTimeout(existingTimer);
+        islandPosTimersRef.current.set(
+          subjectId,
+          window.setTimeout(() => {
+            islandPosTimersRef.current.delete(subjectId);
+            void supabaseSaveSubjectPosition(supaUrl, supaKey, authUser, subjectId, clampedPosition);
+          }, 420),
+        );
+      }
+    },
+    [commitState],
+  );
+
+  const resetGroupIslandsLayout = useCallback(
+    (groupId: string) => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+      if (!targetGroup) return;
+
+      const updatedPositions: { readonly id: string; readonly position: { readonly x: number; readonly y: number } }[] = [];
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) => {
+          if (g.id !== groupId) return g;
+          return {
+            ...g,
+            subjects: g.subjects.map((subj, idx) => {
+              const slot = ISLAND_SLOTS[idx % ISLAND_SLOTS.length];
+              const nextPos = { x: slot.x, y: slot.y };
+              updatedPositions.push({ id: subj.id, position: nextPos });
+              return {
+                ...subj,
+                position: nextPos,
+                scale: 1,
+                updatedAt: Date.now(),
+              };
+            }),
+          };
+        }),
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode === 'supabase' && cloud.user) {
+        const authUser = cloud.user;
+        for (const item of updatedPositions) {
+          void supabaseSaveSubjectPosition(
+            cloud.supabaseUrl,
+            cloud.supabaseAnonKey,
+            authUser,
+            item.id,
+            item.position,
+          );
+        }
+      }
+    },
+    [commitState],
+  );
+
   const updateSubjectMindMap = useCallback(
     (
       groupId: string,
@@ -2041,6 +2151,8 @@ export function useRealtimeSync() {
     deleteGroup,
     joinGroupByCode,
     addSubjectIsland,
+    updateSubjectIslandLayout,
+    resetGroupIslandsLayout,
     updateSubjectMindMap,
     toggleCloudConnection,
     triggerCloudSync,

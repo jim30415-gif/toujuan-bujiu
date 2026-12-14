@@ -1,7 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  BoxSelect,
   Brush,
+  ClipboardPaste,
+  Copy,
   Eraser,
   FileDown,
   Highlighter,
@@ -10,6 +13,7 @@ import {
   Loader2,
   LocateFixed,
   MousePointer2,
+  PlusCircle,
   Sparkles,
   Trash2,
   Undo2,
@@ -38,6 +42,8 @@ export interface MindMapToolbarProps {
   readonly members: readonly CollaboratorPresence[];
   readonly activeTool: MindMapTool;
   readonly selectedNode: MindMapNode | null;
+  readonly selectedCount?: number;
+  readonly canPaste?: boolean;
   readonly defaultFontSize: number;
   readonly defaultTextColor: string;
   readonly brushColor: string;
@@ -50,6 +56,11 @@ export interface MindMapToolbarProps {
   readonly connectStatusText?: string | null;
   readonly onBackToGroup: () => void;
   readonly onChangeTool: (tool: MindMapTool) => void;
+  readonly onAddCoreNode?: () => void;
+  readonly onCopySelected?: () => void;
+  readonly onPasteClipboard?: () => void;
+  readonly onDeleteSelected?: () => void;
+  readonly onClearSelection?: () => void;
   readonly onChangeFontSize: (nextSize: number) => void;
   readonly onChangeTextColor: (hex: string) => void;
   readonly onChangeBrushColor: (hex: string) => void;
@@ -86,6 +97,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   members,
   activeTool,
   selectedNode,
+  selectedCount = 0,
+  canPaste = false,
   defaultFontSize,
   defaultTextColor,
   brushColor,
@@ -98,6 +111,11 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   connectStatusText = null,
   onBackToGroup,
   onChangeTool,
+  onAddCoreNode,
+  onCopySelected,
+  onPasteClipboard,
+  onDeleteSelected,
+  onClearSelection,
   onChangeFontSize,
   onChangeTextColor,
   onChangeBrushColor,
@@ -165,6 +183,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
     readonly icon: React.ReactNode;
   }[] = [
     { id: 'select', label: toolsCopy.select, icon: <MousePointer2 className="w-4 h-4" /> },
+    { id: 'marquee', label: '框選複選', icon: <BoxSelect className="w-4 h-4" /> },
     { id: 'brush', label: toolsCopy.brush, icon: <Brush className="w-4 h-4" /> },
     { id: 'highlighter', label: toolsCopy.highlighter, icon: <Highlighter className="w-4 h-4" /> },
     { id: 'eraser', label: toolsCopy.eraser, icon: <Eraser className="w-4 h-4" /> },
@@ -174,6 +193,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   const showDrawingSubBar =
     activeTool === 'brush' || activeTool === 'highlighter' || activeTool === 'eraser';
   const showTextColorSubBar = !showDrawingSubBar && textColorTrayOpen;
+  const showMultiSelectSubBar =
+    !showDrawingSubBar && !showTextColorSubBar && !connectStatusText && selectedCount >= 2;
 
   const syncDotClass =
     cloud.syncStatus === 'syncing'
@@ -208,7 +229,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
               </span>
             </button>
 
-            <div className="flex flex-col justify-center px-1 lg:px-1.5 max-w-[92px] sm:max-w-[116px] lg:max-w-[168px]">
+            <div className="flex flex-col justify-center px-1 lg:px-1.5 max-w-[84px] sm:max-w-[104px] lg:max-w-[152px]">
               <span className="font-kaiti text-sm sm:text-base font-semibold text-ink-deep dark:text-ink-paper-light truncate leading-tight">
                 {subjectName}
               </span>
@@ -223,7 +244,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
             className="hidden lg:block w-px h-6 bg-bamboo-deep/15 dark:bg-bamboo-mid/20 shrink-0"
           />
 
-          {/* 2. Mode Selector (select, brush, highlighter, eraser, connect) */}
+          {/* 2. Mode Selector (select, marquee, brush, highlighter, eraser, connect) */}
           <div
             role="toolbar"
             aria-label="繪圖與節點工具列"
@@ -317,8 +338,21 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
             className="hidden lg:block w-px h-6 bg-bamboo-deep/15 dark:bg-bamboo-mid/20 shrink-0"
           />
 
-          {/* 4. Insert Image + AI PDF Import + Export PDF */}
+          {/* 4. Add Core Root Node + Insert Image + AI PDF Import + Export PDF */}
           <div className="flex items-center gap-1 shrink-0">
+            {onAddCoreNode && (
+              <button
+                type="button"
+                onClick={onAddCoreNode}
+                title="新增核心點（獨立初始節點）"
+                aria-label="新增核心點"
+                className="inline-flex items-center gap-1 px-1.5 lg:px-2 py-1.5 rounded-xl text-xs font-medium text-ink-deep dark:text-ink-paper-light bg-xuan-warm/80 dark:bg-night-elevated hover:bg-bamboo-light/55 dark:hover:bg-bamboo-bark/45 border border-gold-radiant/45 transition-colors duration-150 tactile-press shrink-0"
+              >
+                <PlusCircle className="w-4 h-4 text-gold-deep dark:text-gold-radiant shrink-0" />
+                <span className="hidden xl:inline font-kaiti">核心點</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenInsertImage}
@@ -428,7 +462,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
                 ? `${cloud.providerName} · ${APP_COPY.cloudModal.connectedBadge}`
                 : APP_COPY.cloudModal.disconnectedBadge
             }
-            className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-xuan-paper/85 dark:bg-night-elevated/85 border border-bamboo-deep/20 dark:border-bamboo-mid/25 shrink-0"
+            className="hidden lg:flex items-center gap-1.5 px-2 py-1 rounded-full bg-xuan-paper/85 dark:bg-night-elevated/85 border border-bamboo-deep/20 dark:border-bamboo-mid/25 shrink-0"
           >
             <div className="flex items-center -space-x-1.5">
               {members.slice(0, 3).map((member) => (
@@ -574,7 +608,11 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
           className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-full bg-xuan-elevated/95 dark:bg-night-slate/95 backdrop-blur-md border border-bamboo-deep/20 dark:border-bamboo-mid/25 shadow-xuan-whisper"
         >
           <span className="text-[11px] text-ink-mist">
-            {selectedNode ? '節點墨色' : '預設墨色'}
+            {selectedCount > 1
+              ? `批次調整 ${selectedCount} 個節點墨色`
+              : selectedNode
+                ? '節點墨色'
+                : '預設墨色'}
           </span>
           {INK_TEXT_COLORS.map((color) => {
             const isPicked = activeTextColor === color.hex;
@@ -601,6 +639,81 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* Marquee Selection Hint Banner */}
+      {activeTool === 'marquee' && !connectStatusText && (
+        <div
+          key="marquee-status-banner"
+          className="pointer-events-auto max-w-[92vw] flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-xuan-elevated/95 dark:bg-night-slate/95 border border-gold-radiant/45 shadow-xuan-whisper text-xs text-ink-deep dark:text-ink-paper-light"
+        >
+          <BoxSelect className="w-3.5 h-3.5 text-gold-deep dark:text-gold-radiant shrink-0" />
+          <span className="font-kaiti tracking-wide">
+            於畫布上拖曳拉框即可複選多個節點（選取模式按住 Shift 拖曳亦可）
+          </span>
+        </div>
+      )}
+
+      {/* Multi-Select Bulk Action Sub-Bar (Copy / Paste / Delete / Clear — desktop + iPad friendly) */}
+      {showMultiSelectSubBar && (
+        <div
+          key="subbar-multi-select"
+          data-multiselect-bar="true"
+          className="pointer-events-auto max-w-[94vw] flex flex-wrap items-center justify-center gap-1.5 px-3 py-1.5 rounded-full bg-xuan-elevated/95 dark:bg-night-slate/95 backdrop-blur-md border border-gold-radiant/45 shadow-xuan-float text-xs"
+        >
+          <span className="font-kaiti font-medium text-ink-deep dark:text-ink-paper-light px-1">
+            已複選{' '}
+            <span className="font-mono tabular-nums text-gold-deep dark:text-gold-radiant">
+              {selectedCount}
+            </span>{' '}
+            個節點
+          </span>
+          <span aria-hidden="true" className="w-px h-4 bg-bamboo-deep/20 dark:bg-bamboo-mid/20" />
+          {onCopySelected && (
+            <button
+              type="button"
+              onClick={onCopySelected}
+              title="複製選取節點 (Ctrl+C)"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>複製</span>
+            </button>
+          )}
+          {onPasteClipboard && canPaste && (
+            <button
+              type="button"
+              onClick={onPasteClipboard}
+              title="貼上節點 (Ctrl+V)"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>貼上</span>
+            </button>
+          )}
+          {onDeleteSelected && (
+            <button
+              type="button"
+              onClick={onDeleteSelected}
+              title="刪除選取節點 (Delete)"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-cinnabar dark:text-cinnabar-soft hover:bg-cinnabar/10 transition-colors duration-150 tactile-press"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>刪除</span>
+            </button>
+          )}
+          {onClearSelection && (
+            <button
+              type="button"
+              onClick={onClearSelection}
+              aria-label="取消複選"
+              title="取消複選 (Esc)"
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated transition-colors duration-150"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       )}
 

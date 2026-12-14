@@ -1455,6 +1455,25 @@ export async function supabaseSaveMindMap(
   return { updatedAt };
 }
 
+export async function supabaseSaveSubjectPosition(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  subjectId: string,
+  position: { readonly x: number; readonly y: number },
+): Promise<void> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  await fetch(`${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`, {
+    method: 'PATCH',
+    headers: supabaseHeaders(anonKey, user.token),
+    body: JSON.stringify({
+      pos_x: Number(position.x.toFixed(2)),
+      pos_y: Number(position.y.toFixed(2)),
+      updated_at: Date.now(),
+    }),
+  }).catch(() => undefined);
+}
+
 /**
  * Native Phoenix WebSocket Realtime connection for Supabase Broadcast, Presence, and Postgres Changes.
  */

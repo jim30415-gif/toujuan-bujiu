@@ -192,17 +192,32 @@ function packHorizontalChildren(
   return group;
 }
 
+export function findRootNodeId(nodes: readonly MindMapNode[], nodeId: string): string | null {
+  const nodeMap = new Map<string, MindMapNode>();
+  for (const n of nodes) nodeMap.set(n.id, n);
+  let cursor = nodeMap.get(nodeId);
+  const seen = new Set<string>();
+  while (cursor) {
+    if (seen.has(cursor.id)) return cursor.id;
+    seen.add(cursor.id);
+    if (!cursor.parentId || !nodeMap.has(cursor.parentId)) {
+      return cursor.id;
+    }
+    cursor = nodeMap.get(cursor.parentId);
+  }
+  return null;
+}
+
 /**
  * Recursively computes non-overlapping subtree layouts across all 4 cardinal
  * directions and arbitrary depths (level 1, 2, 3, 4+), including orthogonal
- * child branches, guaranteeing zero bounding-box overlaps.
+ * child branches, supporting multiple independent core/root trees on the same canvas.
  */
-export function rebalanceMindMapTree(nodes: readonly MindMapNode[]): readonly MindMapNode[] {
+export function rebalanceMindMapTree(
+  nodes: readonly MindMapNode[],
+  targetRootId?: string | null,
+): readonly MindMapNode[] {
   if (nodes.length <= 1) return nodes;
-
-  const root =
-    nodes.find((n) => n.isRoot) ?? nodes.find((n) => n.parentId === null) ?? nodes[0];
-  if (!root) return nodes;
 
   const nodeMap = new Map<string, MindMapNode>();
   const childrenByParent = new Map<string, MindMapNode[]>();
@@ -221,7 +236,19 @@ export function rebalanceMindMapTree(nodes: readonly MindMapNode[]): readonly Mi
     }
   }
 
-  const visited = new Set<string>([root.id]);
+  const allRoots = nodes.filter(
+    (n) => n.isRoot || n.parentId === null || !nodeMap.has(n.parentId),
+  );
+  const rootsToLayout = targetRootId
+    ? allRoots.filter((r) => r.id === targetRootId)
+    : allRoots.length > 0
+      ? allRoots
+      : [nodes[0]];
+
+  if (rootsToLayout.length === 0) return nodes;
+
+  const visited = new Set<string>();
+  const finalPosMap = new Map<string, { readonly x: number; readonly y: number }>();
 
   const layoutSubtree = (nodeId: string, primaryDir: BranchDirection): SubtreeLayout => {
     const bounds = boundsById.get(nodeId) ?? { width: 156, height: 54 };
@@ -376,103 +403,107 @@ export function rebalanceMindMapTree(nodes: readonly MindMapNode[]): readonly Mi
     };
   };
 
-  // Partition root's direct children into the 4 cardinal directions
-  const rootChildren = (childrenByParent.get(root.id) ?? []).filter((c) => !visited.has(c.id));
-  rootChildren.forEach((c) => visited.add(c.id));
+  for (const root of rootsToLayout) {
+    if (visited.has(root.id)) continue;
+    visited.add(root.id);
 
-  const rootBuckets: Record<BranchDirection, MindMapNode[]> = {
-    right: [],
-    left: [],
-    top: [],
-    bottom: [],
-  };
-  for (const child of rootChildren) {
-    const dir = child.direction ?? 'right';
-    rootBuckets[dir].push(child);
-  }
+    // Partition each root's direct children into the 4 cardinal directions
+    const rootChildren = (childrenByParent.get(root.id) ?? []).filter((c) => !visited.has(c.id));
+    rootChildren.forEach((c) => visited.add(c.id));
 
-  const rootBounds = boundsById.get(root.id) ?? { width: 184, height: 64 };
-  const rootHalfW = rootBounds.width / 2;
-  const rootHalfH = rootBounds.height / 2;
+    const rootBuckets: Record<BranchDirection, MindMapNode[]> = {
+      right: [],
+      left: [],
+      top: [],
+      bottom: [],
+    };
+    for (const child of rootChildren) {
+      const dir = child.direction ?? 'right';
+      rootBuckets[dir].push(child);
+    }
 
-  const rightLayouts = rootBuckets.right.map((c) => layoutSubtree(c.id, 'right'));
-  const leftLayouts = rootBuckets.left.map((c) => layoutSubtree(c.id, 'left'));
-  const topLayouts = rootBuckets.top.map((c) => layoutSubtree(c.id, 'top'));
-  const bottomLayouts = rootBuckets.bottom.map((c) => layoutSubtree(c.id, 'bottom'));
+    const rootBounds = boundsById.get(root.id) ?? { width: 184, height: 64 };
+    const rootHalfW = rootBounds.width / 2;
+    const rootHalfH = rootBounds.height / 2;
 
-  // Place right and left primary trees symmetrically around root.y
-  const rightGroup = packVerticalChildren(
-    rightLayouts,
-    (layout) => root.x + rootHalfW + DEPTH_GAP - layout.tightMinX,
-    root.y,
-  );
-  const leftGroup = packVerticalChildren(
-    leftLayouts,
-    (layout) => root.x - rootHalfW - DEPTH_GAP - layout.tightMaxX,
-    root.y,
-  );
+    const rightLayouts = rootBuckets.right.map((c) => layoutSubtree(c.id, 'right'));
+    const leftLayouts = rootBuckets.left.map((c) => layoutSubtree(c.id, 'left'));
+    const topLayouts = rootBuckets.top.map((c) => layoutSubtree(c.id, 'top'));
+    const bottomLayouts = rootBuckets.bottom.map((c) => layoutSubtree(c.id, 'bottom'));
 
-  const sideNodes: readonly PlacedNodeEntry[] = [...rightGroup.entries, ...leftGroup.entries];
+    // Place right and left primary trees symmetrically around root.y
+    const rightGroup = packVerticalChildren(
+      rightLayouts,
+      (layout) => root.x + rootHalfW + DEPTH_GAP - layout.tightMinX,
+      root.y,
+    );
+    const leftGroup = packVerticalChildren(
+      leftLayouts,
+      (layout) => root.x - rootHalfW - DEPTH_GAP - layout.tightMaxX,
+      root.y,
+    );
 
-  // Place top tree centered around root.x, shifting upward only if it intersects side trees
-  const topGroup = packHorizontalChildren(
-    topLayouts,
-    (layout) => root.y - rootHalfH - DEPTH_GAP - layout.tightMaxY,
-    root.x,
-  );
-  let topUpShift = 0;
-  for (const t of topGroup.entries) {
-    for (const s of sideNodes) {
-      const xOverlap =
-        t.x + t.halfW + QUADRANT_CLEARANCE > s.x - s.halfW &&
-        t.x - t.halfW - QUADRANT_CLEARANCE < s.x + s.halfW;
-      if (xOverlap) {
-        const needed = t.y + t.halfH + QUADRANT_CLEARANCE - (s.y - s.halfH);
-        if (needed > topUpShift) {
-          topUpShift = needed;
+    const sideNodes: readonly PlacedNodeEntry[] = [...rightGroup.entries, ...leftGroup.entries];
+
+    // Place top tree centered around root.x, shifting upward only if it intersects side trees
+    const topGroup = packHorizontalChildren(
+      topLayouts,
+      (layout) => root.y - rootHalfH - DEPTH_GAP - layout.tightMaxY,
+      root.x,
+    );
+    let topUpShift = 0;
+    for (const t of topGroup.entries) {
+      for (const s of sideNodes) {
+        const xOverlap =
+          t.x + t.halfW + QUADRANT_CLEARANCE > s.x - s.halfW &&
+          t.x - t.halfW - QUADRANT_CLEARANCE < s.x + s.halfW;
+        if (xOverlap) {
+          const needed = t.y + t.halfH + QUADRANT_CLEARANCE - (s.y - s.halfH);
+          if (needed > topUpShift) {
+            topUpShift = needed;
+          }
         }
       }
     }
-  }
 
-  // Place bottom tree centered around root.x, shifting downward only if it intersects side trees
-  const bottomGroup = packHorizontalChildren(
-    bottomLayouts,
-    (layout) => root.y + rootHalfH + DEPTH_GAP - layout.tightMinY,
-    root.x,
-  );
-  let bottomDownShift = 0;
-  for (const b of bottomGroup.entries) {
-    for (const s of sideNodes) {
-      const xOverlap =
-        b.x + b.halfW + QUADRANT_CLEARANCE > s.x - s.halfW &&
-        b.x - b.halfW - QUADRANT_CLEARANCE < s.x + s.halfW;
-      if (xOverlap) {
-        const needed = s.y + s.halfH - (b.y - b.halfH - QUADRANT_CLEARANCE);
-        if (needed > bottomDownShift) {
-          bottomDownShift = needed;
+    // Place bottom tree centered around root.x, shifting downward only if it intersects side trees
+    const bottomGroup = packHorizontalChildren(
+      bottomLayouts,
+      (layout) => root.y + rootHalfH + DEPTH_GAP - layout.tightMinY,
+      root.x,
+    );
+    let bottomDownShift = 0;
+    for (const b of bottomGroup.entries) {
+      for (const s of sideNodes) {
+        const xOverlap =
+          b.x + b.halfW + QUADRANT_CLEARANCE > s.x - s.halfW &&
+          b.x - b.halfW - QUADRANT_CLEARANCE < s.x + s.halfW;
+        if (xOverlap) {
+          const needed = s.y + s.halfH - (b.y - b.halfH - QUADRANT_CLEARANCE);
+          if (needed > bottomDownShift) {
+            bottomDownShift = needed;
+          }
         }
       }
     }
-  }
 
-  const finalPosMap = new Map<string, { readonly x: number; readonly y: number }>();
-  finalPosMap.set(root.id, { x: Math.round(root.x), y: Math.round(root.y) });
+    finalPosMap.set(root.id, { x: Math.round(root.x), y: Math.round(root.y) });
 
-  for (const entry of sideNodes) {
-    finalPosMap.set(entry.id, { x: Math.round(entry.x), y: Math.round(entry.y) });
-  }
-  for (const entry of topGroup.entries) {
-    finalPosMap.set(entry.id, {
-      x: Math.round(entry.x),
-      y: Math.round(entry.y - topUpShift),
-    });
-  }
-  for (const entry of bottomGroup.entries) {
-    finalPosMap.set(entry.id, {
-      x: Math.round(entry.x),
-      y: Math.round(entry.y + bottomDownShift),
-    });
+    for (const entry of sideNodes) {
+      finalPosMap.set(entry.id, { x: Math.round(entry.x), y: Math.round(entry.y) });
+    }
+    for (const entry of topGroup.entries) {
+      finalPosMap.set(entry.id, {
+        x: Math.round(entry.x),
+        y: Math.round(entry.y - topUpShift),
+      });
+    }
+    for (const entry of bottomGroup.entries) {
+      finalPosMap.set(entry.id, {
+        x: Math.round(entry.x),
+        y: Math.round(entry.y + bottomDownShift),
+      });
+    }
   }
 
   return nodes.map((node) => {
@@ -484,9 +515,81 @@ export function rebalanceMindMapTree(nodes: readonly MindMapNode[]): readonly Mi
 }
 
 /**
+ * Adds a brand-new independent core/root node near (preferredX, preferredY),
+ * spiraling outward gently if an existing node occupies the exact spot.
+ */
+export function addCoreRootNode(
+  nodes: readonly MindMapNode[],
+  preferredX: number,
+  preferredY: number,
+  textColor?: string,
+  fontSize = 24,
+): { readonly nextNodes: readonly MindMapNode[]; readonly newNodeId: string } {
+  const newNodeId = `node-root-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+  let candidateX = Math.round(preferredX);
+  let candidateY = Math.round(preferredY);
+
+  const isSpotOccupied = (cx: number, cy: number): boolean =>
+    nodes.some((n) => {
+      const b = estimateNodeBounds(n);
+      return Math.abs(n.x - cx) < b.width * 0.65 + 72 && Math.abs(n.y - cy) < b.height * 0.65 + 48;
+    });
+
+  if (isSpotOccupied(candidateX, candidateY)) {
+    const candidateOffsets: readonly (readonly [number, number])[] = [
+      [0, 220],
+      [280, 0],
+      [-280, 0],
+      [0, -220],
+      [260, 200],
+      [-260, 200],
+      [260, -200],
+      [-260, -200],
+      [0, 400],
+      [440, 0],
+      [-440, 0],
+    ];
+    let placed = false;
+    for (const [ox, oy] of candidateOffsets) {
+      const tx = Math.round(preferredX + ox);
+      const ty = Math.round(preferredY + oy);
+      if (!isSpotOccupied(tx, ty)) {
+        candidateX = tx;
+        candidateY = ty;
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      const step = (nodes.filter((n) => n.isRoot || n.parentId === null).length % 6) + 1;
+      candidateX = Math.round(preferredX + step * 76);
+      candidateY = Math.round(preferredY + step * 68);
+    }
+  }
+
+  const newRoot: MindMapNode = {
+    id: newNodeId,
+    text: APP_COPY.defaultRootNodeText,
+    x: candidateX,
+    y: candidateY,
+    parentId: null,
+    direction: null,
+    fontSize: Math.max(20, fontSize),
+    textColor: textColor ?? '#1E1D1B',
+    isRoot: true,
+  };
+
+  return {
+    nextNodes: [...nodes, newRoot],
+    newNodeId,
+  };
+}
+
+/**
  * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left')
- * and runs the recursive subtree-extent layout engine so branches across all depths
- * spread cleanly with zero node overlap.
+ * and runs the recursive subtree-extent layout engine on that root's tree so branches
+ * across all depths spread cleanly with zero node overlap.
  */
 export function addBalancedBranchNode(
   nodes: readonly MindMapNode[],
@@ -512,7 +615,9 @@ export function addBalancedBranchNode(
     textColor: textColor ?? parent.textColor,
   };
 
-  const nextNodes = rebalanceMindMapTree([...nodes, newNode]);
+  const withNewNode = [...nodes, newNode];
+  const affectedRootId = findRootNodeId(withNewNode, parentId);
+  const nextNodes = rebalanceMindMapTree(withNewNode, affectedRootId);
   return {
     nextNodes,
     newNodeId,
@@ -520,27 +625,69 @@ export function addBalancedBranchNode(
 }
 
 /**
- * Deletes a node and its entire descendant subtree, removes any attached relations,
+ * Deletes one or more nodes and their descendant subtrees, cleans attached relations,
+ * and rebalances affected trees while always preserving at least one core root node.
+ */
+export function deleteNodesAndSubtrees(
+  mindMap: SubjectMindMap,
+  nodeIds: readonly string[],
+): SubjectMindMap {
+  if (nodeIds.length === 0) return mindMap;
+
+  const allRoots = mindMap.nodes.filter((n) => n.isRoot || n.parentId === null);
+  const protectedRootId = allRoots[0]?.id ?? mindMap.nodes[0]?.id ?? null;
+
+  // Allow deleting extra roots as long as at least one root remains on the whiteboard
+  const candidateIds = new Set(nodeIds);
+  const rootsRemaining = allRoots.filter((r) => !candidateIds.has(r.id));
+  if (rootsRemaining.length === 0 && protectedRootId) {
+    candidateIds.delete(protectedRootId);
+  }
+
+  if (candidateIds.size === 0) return mindMap;
+
+  const toRemove = new Set<string>();
+  const affectedRootIds = new Set<string>();
+
+  for (const id of candidateIds) {
+    const target = mindMap.nodes.find((n) => n.id === id);
+    if (!target) continue;
+    const rootId = findRootNodeId(mindMap.nodes, id);
+    if (rootId && !candidateIds.has(rootId)) {
+      affectedRootIds.add(rootId);
+    }
+    toRemove.add(id);
+    const descendants = collectDescendantIds(mindMap.nodes, id);
+    descendants.forEach((d) => toRemove.add(d));
+  }
+
+  if (toRemove.size === 0) return mindMap;
+
+  let remainingNodes: readonly MindMapNode[] = mindMap.nodes.filter((n) => !toRemove.has(n.id));
+  for (const rootId of affectedRootIds) {
+    if (remainingNodes.some((n) => n.id === rootId)) {
+      remainingNodes = rebalanceMindMapTree(remainingNodes, rootId);
+    }
+  }
+
+  return {
+    ...mindMap,
+    nodes: remainingNodes,
+    relations: mindMap.relations.filter(
+      (r) => !toRemove.has(r.sourceId) && !toRemove.has(r.targetId),
+    ),
+  };
+}
+
+/**
+ * Deletes a single node and its entire descendant subtree, removes any attached relations,
  * and rebalances remaining branches cleanly.
  */
 export function deleteNodeAndSubtree(
   mindMap: SubjectMindMap,
   nodeId: string,
 ): SubjectMindMap {
-  const target = mindMap.nodes.find((n) => n.id === nodeId);
-  if (!target || target.isRoot) return mindMap;
-
-  const toRemove = collectDescendantIds(mindMap.nodes, nodeId);
-  toRemove.add(nodeId);
-
-  const remainingNodes = mindMap.nodes.filter((n) => !toRemove.has(n.id));
-  return {
-    ...mindMap,
-    nodes: rebalanceMindMapTree(remainingNodes),
-    relations: mindMap.relations.filter(
-      (r) => !toRemove.has(r.sourceId) && !toRemove.has(r.targetId),
-    ),
-  };
+  return deleteNodesAndSubtrees(mindMap, [nodeId]);
 }
 
 /**
@@ -565,12 +712,46 @@ export function getBranchBezierPath(parent: MindMapNode, child: MindMapNode): st
   return `M ${parent.x} ${parent.y} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${child.x} ${child.y}`;
 }
 
+export interface RelationEndpoint {
+  readonly x: number;
+  readonly y: number;
+  readonly halfW?: number;
+  readonly halfH?: number;
+  readonly clipToBorder?: boolean;
+}
+
+function projectPointToRectBorder(
+  endpoint: RelationEndpoint,
+  towardX: number,
+  towardY: number,
+  margin = 6,
+): { readonly x: number; readonly y: number } {
+  if (!endpoint.clipToBorder || !endpoint.halfW || !endpoint.halfH) {
+    return { x: endpoint.x, y: endpoint.y };
+  }
+  const dx = towardX - endpoint.x;
+  const dy = towardY - endpoint.y;
+  if (Math.hypot(dx, dy) < 1) {
+    return { x: endpoint.x, y: endpoint.y };
+  }
+  const rx = endpoint.halfW + margin;
+  const ry = endpoint.halfH + margin;
+  const scaleX = Math.abs(dx) > 1e-4 ? rx / Math.abs(dx) : Infinity;
+  const scaleY = Math.abs(dy) > 1e-4 ? ry / Math.abs(dy) : Infinity;
+  const t = Math.min(scaleX, scaleY, 1);
+  return {
+    x: Number((endpoint.x + dx * t).toFixed(1)),
+    y: Number((endpoint.y + dy * t).toFixed(1)),
+  };
+}
+
 /**
- * Computes quadratic Bezier path and label anchor positioned BELOW the curve midpoint.
+ * Computes quadratic Bezier path and label anchor positioned cleanly relative to
+ * nodes or mounted canvas images (border-anchored for images so arrows land on the frame edge).
  */
 export function getRelationCurveGeometry(
-  source: MindMapNode,
-  target: MindMapNode,
+  source: RelationEndpoint,
+  target: RelationEndpoint,
   curveOffset: number,
   customOffsets?: {
     readonly controlOffsetX?: number;
@@ -580,6 +761,10 @@ export function getRelationCurveGeometry(
   },
 ): {
   readonly path: string;
+  readonly startX: number;
+  readonly startY: number;
+  readonly endX: number;
+  readonly endY: number;
   readonly controlX: number;
   readonly controlY: number;
   readonly controlOffsetX: number;
@@ -611,9 +796,12 @@ export function getRelationCurveGeometry(
   const cx = mx + resolvedControlOffsetX;
   const cy = my + resolvedControlOffsetY;
 
-  // Exact point on quadratic Bezier at t = 0.5
-  const midX = 0.25 * source.x + 0.5 * cx + 0.25 * target.x;
-  const midY = 0.25 * source.y + 0.5 * cy + 0.25 * target.y;
+  const startPt = projectPointToRectBorder(source, cx, cy, 6);
+  const endPt = projectPointToRectBorder(target, cx, cy, 6);
+
+  // Exact point on quadratic Bezier at t = 0.5 using rendered endpoints
+  const midX = 0.25 * startPt.x + 0.5 * cx + 0.25 * endPt.x;
+  const midY = 0.25 * startPt.y + 0.5 * cy + 0.25 * endPt.y;
 
   // For predominantly vertical relations, center label vertically at midY so it stays cleanly clear of lower sibling nodes
   const isPredominantlyVertical = Math.abs(dy) > Math.abs(dx) * 1.15;
@@ -627,7 +815,11 @@ export function getRelationCurveGeometry(
       : defaultLabelOffsetY;
 
   return {
-    path: `M ${source.x} ${source.y} Q ${cx} ${cy} ${target.x} ${target.y}`,
+    path: `M ${startPt.x} ${startPt.y} Q ${cx} ${cy} ${endPt.x} ${endPt.y}`,
+    startX: startPt.x,
+    startY: startPt.y,
+    endX: endPt.x,
+    endY: endPt.y,
     controlX: cx,
     controlY: cy,
     controlOffsetX: resolvedControlOffsetX,

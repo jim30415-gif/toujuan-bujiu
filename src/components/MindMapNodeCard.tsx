@@ -7,12 +7,14 @@ export interface MindMapNodeCardProps {
   readonly node: MindMapNode;
   readonly zoom: number;
   readonly isSelected: boolean;
+  readonly isMultiSelected?: boolean;
+  readonly canDelete?: boolean;
   readonly isEditing: boolean;
   readonly isConnectMode: boolean;
   readonly isConnectSource: boolean;
   readonly isDragging: boolean;
   readonly activeTool: MindMapTool;
-  readonly onSelect: (nodeId: string) => void;
+  readonly onSelect: (nodeId: string, additive?: boolean) => void;
   readonly onStartEdit: (nodeId: string) => void;
   readonly onCommitText: (nodeId: string, nextText: string) => void;
   readonly onCancelEdit: () => void;
@@ -62,6 +64,8 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   node,
   zoom,
   isSelected,
+  isMultiSelected = false,
+  canDelete,
   isEditing,
   isConnectMode,
   isConnectSource,
@@ -98,6 +102,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
 
   const isPlaceholderText =
     node.text === APP_COPY.defaultRootNodeText || node.text === APP_COPY.defaultChildNodeText;
+  const resolvedCanDelete = canDelete ?? !node.isRoot;
 
   useEffect(() => {
     if (isEditing && !prevEditingRef.current) {
@@ -121,7 +126,8 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   }, [activeTool, isEditing]);
 
   const isInteractive = activeTool === 'select' || activeTool === 'connect';
-  const showDirectionButtons = activeTool === 'select' && !isEditing && !isDragging;
+  const showDirectionButtons =
+    activeTool === 'select' && !isEditing && !isDragging && !isMultiSelected;
   const useThemeInk = node.textColor === DEFAULT_INK_HEX;
 
   const commitEditing = () => {
@@ -138,6 +144,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
 
     if (isConnectMode) {
       onConnectClick(node.id);
+      return;
+    }
+
+    // Shift+Click or Ctrl/Cmd+Click toggles additive multi-selection immediately
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      onSelect(node.id, true);
       return;
     }
 
@@ -208,7 +220,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
 
     if (state.mode === 'pending-select-or-pan') {
       if (isCleanRelease) {
-        onSelect(node.id);
+        onSelect(node.id, false);
       }
       return;
     }
@@ -216,14 +228,18 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     if (state.moved) {
       onDragEnd(node.id, true);
     } else if (isCleanRelease) {
-      onStartEdit(node.id);
+      if (isMultiSelected) {
+        onSelect(node.id, false);
+      } else {
+        onStartEdit(node.id);
+      }
     }
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (activeTool !== 'select') return;
     e.stopPropagation();
-    onSelect(node.id);
+    onSelect(node.id, false);
     onStartEdit(node.id);
   };
 
@@ -386,8 +402,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           )}
         </div>
 
-        {/* Discreet Delete Button for non-root nodes when selected */}
-        {!node.isRoot && isSelected && !isEditing && activeTool === 'select' && (
+        {/* Discreet Delete Button for deletable nodes when singly selected */}
+        {resolvedCanDelete &&
+          isSelected &&
+          !isMultiSelected &&
+          !isEditing &&
+          activeTool === 'select' && (
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
@@ -395,8 +415,8 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               e.stopPropagation();
               onDeleteNode(node.id);
             }}
-            aria-label="刪除此分支節點與子分支"
-            title="刪除分支節點"
+            aria-label={node.isRoot ? '刪除此核心節點與其分支' : '刪除此分支節點與子分支'}
+            title={node.isRoot ? '刪除核心節點' : '刪除分支節點'}
             className="pointer-events-auto absolute -top-3 -right-3 w-7 h-7 flex items-center justify-center z-30 tactile-press"
           >
             <span className="w-6 h-6 rounded-full bg-xuan-elevated dark:bg-night-elevated border border-cinnabar/45 text-cinnabar dark:text-cinnabar-soft shadow-xuan-whisper hover:bg-cinnabar hover:text-xuan-elevated hover:border-cinnabar flex items-center justify-center transition-colors duration-150">

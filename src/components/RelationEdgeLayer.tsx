@@ -1,14 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { GripVertical, X } from 'lucide-react';
 import { APP_COPY, INK_TEXT_COLORS } from '../data/mockData';
-import { getBranchBezierPath, getRelationCurveGeometry } from '../hooks/useMindMapLayout';
-import type { MindMapNode, MindMapRelation } from '../types';
+import {
+  getBranchBezierPath,
+  getRelationCurveGeometry,
+  type RelationEndpoint,
+} from '../hooks/useMindMapLayout';
+import type { CanvasImageItem, MindMapNode, MindMapRelation } from '../types';
 
 export interface RelationEdgeLayerProps {
   readonly nodes: readonly MindMapNode[];
+  readonly images?: readonly CanvasImageItem[];
   readonly relations: readonly MindMapRelation[];
   readonly zoom: number;
   readonly selectedNodeId: string | null;
+  readonly selectedNodeIds?: readonly string[];
   readonly selectedRelationId: string | null;
   readonly editingRelationId: string | null;
   readonly interactive: boolean;
@@ -50,9 +56,11 @@ interface ActiveRelationDrag {
 
 export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   nodes,
+  images = [],
   relations,
   zoom,
   selectedNodeId,
+  selectedNodeIds,
   selectedRelationId,
   editingRelationId,
   interactive,
@@ -81,6 +89,38 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
     nodes.forEach((node) => map.set(node.id, node));
     return map;
   }, [nodes]);
+
+  const endpointMap = useMemo(() => {
+    const map = new Map<string, { readonly endpoint: RelationEndpoint; readonly isImage: boolean }>();
+    nodes.forEach((node) => {
+      map.set(node.id, {
+        endpoint: { x: node.x, y: node.y },
+        isImage: false,
+      });
+    });
+    images.forEach((img) => {
+      // CanvasImageFrame renders figure top-left at (img.x, img.y) with width = img.width + 24, height ≈ img.height + 52
+      const halfW = (img.width + 24) / 2;
+      const halfH = (img.height + 52) / 2;
+      map.set(img.id, {
+        endpoint: {
+          x: img.x + halfW,
+          y: img.y + halfH,
+          halfW,
+          halfH,
+          clipToBorder: true,
+        },
+        isImage: true,
+      });
+    });
+    return map;
+  }, [nodes, images]);
+
+  const selectedNodeSet = useMemo(() => {
+    const set = new Set<string>(selectedNodeIds ?? []);
+    if (selectedNodeId) set.add(selectedNodeId);
+    return set;
+  }, [selectedNodeId, selectedNodeIds]);
 
   const editingRelation = useMemo(
     () => relations.find((r) => r.id === editingRelationId) ?? null,
@@ -119,29 +159,42 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
       result.push({
         id: `edge-${parent.id}-${child.id}`,
         path: getBranchBezierPath(parent, child),
-        isHighlighted: selectedNodeId === child.id || selectedNodeId === parent.id,
+        isHighlighted: selectedNodeSet.has(child.id) || selectedNodeSet.has(parent.id),
         childX: child.x,
         childY: child.y,
       });
     });
 
     return result;
-  }, [nodes, nodeMap, selectedNodeId]);
+  }, [nodes, nodeMap, selectedNodeSet]);
 
   const relationGeometries = useMemo(() => {
     return relations
       .map((relation) => {
-        const source = nodeMap.get(relation.sourceId);
-        const target = nodeMap.get(relation.targetId);
-        if (!source || !target) return null;
-        const geom = getRelationCurveGeometry(source, target, relation.curveOffset, relation);
-        // Tangent at t=0.5 of any quadratic Bezier equals (target - source)
-        const angleDeg = (Math.atan2(target.y - source.y, target.x - source.x) * 180) / Math.PI;
+        const sourceEntry = endpointMap.get(relation.sourceId);
+        const targetEntry = endpointMap.get(relation.targetId);
+        if (!sourceEntry || !targetEntry) return null;
+        const geom = getRelationCurveGeometry(
+          sourceEntry.endpoint,
+          targetEntry.endpoint,
+          relation.curveOffset,
+          relation,
+        );
+        // Tangent at t=0.5 of any quadratic Bezier equals (endPt - startPt)
+        const angleDeg =
+          (Math.atan2(geom.endY - geom.startY, geom.endX - geom.startX) * 180) / Math.PI;
         const labelDistFromMid = Math.hypot(geom.labelX - geom.midX, geom.labelY - geom.midY);
-        return { relation, geom, angleDeg, labelDistFromMid };
+        return {
+          relation,
+          geom,
+          angleDeg,
+          labelDistFromMid,
+          sourceIsImage: sourceEntry.isImage,
+          targetIsImage: targetEntry.isImage,
+        };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
-  }, [relations, nodeMap]);
+  }, [relations, endpointMap]);
 
   const commitDraft = (relationId: string) => {
     const trimmed = draftLabel.trim();
@@ -296,95 +349,121 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
           </g>
         ))}
 
-        {/* Cross-branch curved dashed relation arcs with draggable curve path & midpoint bend handle */}
-        {relationGeometries.map(({ relation, geom, angleDeg, labelDistFromMid }) => {
-          const isSelected = selectedRelationId === relation.id || editingRelationId === relation.id;
-          const isHovered = hoveredRelationId === relation.id;
-          const isDraggingCurve = draggingKey === `curve:${relation.id}`;
-          const useThemeInk = relation.color === DEFAULT_INK_HEX;
-          const strokeColor = useThemeInk ? 'currentColor' : relation.color;
-          const showBendHandle = interactive && (isSelected || isHovered || isDraggingCurve);
+        {/* Cross-branch & image-to-node curved dashed relation arcs with draggable curve path & midpoint bend handle */}
+        {relationGeometries.map(
+          ({ relation, geom, angleDeg, labelDistFromMid, sourceIsImage, targetIsImage }) => {
+            const isSelected =
+              selectedRelationId === relation.id || editingRelationId === relation.id;
+            const isHovered = hoveredRelationId === relation.id;
+            const isDraggingCurve = draggingKey === `curve:${relation.id}`;
+            const useThemeInk = relation.color === DEFAULT_INK_HEX;
+            const strokeColor = useThemeInk ? 'currentColor' : relation.color;
+            const showBendHandle = interactive && (isSelected || isHovered || isDraggingCurve);
 
-          return (
-            <g
-              key={relation.id}
-              className={useThemeInk ? 'text-ink-deep dark:text-ink-paper-light' : undefined}
-              onPointerEnter={() => setHoveredRelationId(relation.id)}
-              onPointerLeave={() => {
-                if (!isDraggingCurve) {
-                  setHoveredRelationId((prev) => (prev === relation.id ? null : prev));
-                }
-              }}
-            >
-              {/* Whisper-thin dotted leader line when label has been dragged far from its curve */}
-              {labelDistFromMid > 46 && (
-                <line
-                  x1={geom.midX}
-                  y1={geom.midY}
-                  x2={geom.labelX}
-                  y2={geom.labelY}
-                  stroke={strokeColor}
-                  strokeWidth={1.15}
-                  strokeDasharray="3 4"
-                  opacity={isSelected || isHovered ? 0.52 : 0.28}
-                />
-              )}
-
-              {/* Wide invisible hit target: drag anywhere on the arc to bend/reposition, click to select */}
-              {interactive && (
-                <path
-                  d={geom.path}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth={22}
-                  className={
-                    isDraggingCurve
-                      ? 'pointer-events-auto cursor-grabbing'
-                      : 'pointer-events-auto cursor-grab'
-                  }
-                  onPointerDown={(e) =>
-                    beginDrag(e, 'curve', relation.id, geom.controlOffsetX, geom.controlOffsetY)
-                  }
-                  onPointerMove={moveDrag}
-                  onPointerUp={(e) => endDrag(e)}
-                  onPointerCancel={(e) => endDrag(e)}
-                  onClick={(e) => e.stopPropagation()}
-                />
-              )}
-
-              {/* Subtle glow behind selected or actively dragged relation curve */}
-              {(isSelected || isDraggingCurve) && (
-                <path
-                  d={geom.path}
-                  fill="none"
-                  stroke={strokeColor}
-                  strokeWidth={6}
-                  strokeLinecap="round"
-                  opacity={0.2}
-                />
-              )}
-
-              {/* Calligraphic dashed relation arc */}
-              <path
-                d={geom.path}
-                fill="none"
-                stroke={strokeColor}
-                strokeWidth={isSelected || isDraggingCurve ? 2.6 : 2}
-                strokeDasharray="7 5"
-                strokeLinecap="round"
-                opacity={isSelected || isDraggingCurve ? 0.98 : 0.85}
-              />
-
-              {/* Directional arrowhead anchored right at curve midpoint */}
+            return (
               <g
-                transform={`translate(${geom.midX.toFixed(1)}, ${geom.midY.toFixed(1)}) rotate(${angleDeg.toFixed(1)})`}
+                key={relation.id}
+                className={useThemeInk ? 'text-ink-deep dark:text-ink-paper-light' : undefined}
+                onPointerEnter={() => setHoveredRelationId(relation.id)}
+                onPointerLeave={() => {
+                  if (!isDraggingCurve) {
+                    setHoveredRelationId((prev) => (prev === relation.id ? null : prev));
+                  }
+                }}
               >
+                {/* Whisper-thin dotted leader line when label has been dragged far from its curve */}
+                {labelDistFromMid > 46 && (
+                  <line
+                    x1={geom.midX}
+                    y1={geom.midY}
+                    x2={geom.labelX}
+                    y2={geom.labelY}
+                    stroke={strokeColor}
+                    strokeWidth={1.15}
+                    strokeDasharray="3 4"
+                    opacity={isSelected || isHovered ? 0.52 : 0.28}
+                  />
+                )}
+
+                {/* Wide invisible hit target: drag anywhere on the arc to bend/reposition, click to select */}
+                {interactive && (
+                  <path
+                    d={geom.path}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={22}
+                    className={
+                      isDraggingCurve
+                        ? 'pointer-events-auto cursor-grabbing'
+                        : 'pointer-events-auto cursor-grab'
+                    }
+                    onPointerDown={(e) =>
+                      beginDrag(e, 'curve', relation.id, geom.controlOffsetX, geom.controlOffsetY)
+                    }
+                    onPointerMove={moveDrag}
+                    onPointerUp={(e) => endDrag(e)}
+                    onPointerCancel={(e) => endDrag(e)}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                )}
+
+                {/* Subtle glow behind selected or actively dragged relation curve */}
+                {(isSelected || isDraggingCurve) && (
+                  <path
+                    d={geom.path}
+                    fill="none"
+                    stroke={strokeColor}
+                    strokeWidth={6}
+                    strokeLinecap="round"
+                    opacity={0.2}
+                  />
+                )}
+
+                {/* Calligraphic dashed relation arc */}
                 <path
-                  d="M -6 -4.5 L 5 0 L -6 4.5 L -3.5 0 Z"
-                  fill={strokeColor}
-                  opacity={showBendHandle ? 0.4 : 0.95}
+                  d={geom.path}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth={isSelected || isDraggingCurve ? 2.6 : 2}
+                  strokeDasharray="7 5"
+                  strokeLinecap="round"
+                  opacity={isSelected || isDraggingCurve ? 0.98 : 0.85}
                 />
-              </g>
+
+                {/* Crisp border anchor beads where a relation connects to a mounted painting frame */}
+                {sourceIsImage && (
+                  <circle
+                    cx={geom.startX}
+                    cy={geom.startY}
+                    r={4}
+                    fill={strokeColor}
+                    stroke="var(--xuan-elevated)"
+                    strokeWidth={1.6}
+                    opacity={0.95}
+                  />
+                )}
+                {targetIsImage && (
+                  <circle
+                    cx={geom.endX}
+                    cy={geom.endY}
+                    r={4}
+                    fill={strokeColor}
+                    stroke="var(--xuan-elevated)"
+                    strokeWidth={1.6}
+                    opacity={0.95}
+                  />
+                )}
+
+                {/* Directional arrowhead anchored right at curve midpoint */}
+                <g
+                  transform={`translate(${geom.midX.toFixed(1)}, ${geom.midY.toFixed(1)}) rotate(${angleDeg.toFixed(1)})`}
+                >
+                  <path
+                    d="M -6 -4.5 L 5 0 L -6 4.5 L -3.5 0 Z"
+                    fill={strokeColor}
+                    opacity={showBendHandle ? 0.4 : 0.95}
+                  />
+                </g>
 
               {/* Tactile Midpoint Bend Handle — drag to freely curve/reposition the arc; double-click to reset */}
               {showBendHandle && (

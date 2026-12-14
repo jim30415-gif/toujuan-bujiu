@@ -7,7 +7,10 @@ export interface CanvasImageFrameProps {
   readonly zoom: number;
   readonly isSelected: boolean;
   readonly interactive: boolean;
+  readonly isConnectMode?: boolean;
+  readonly isConnectSource?: boolean;
   readonly onSelect: (id: string) => void;
+  readonly onConnectClick?: (id: string) => void;
   readonly onMoveStart: () => void;
   readonly onMove: (id: string, nextX: number, nextY: number) => void;
   readonly onMoveEnd: (moved: boolean) => void;
@@ -63,7 +66,10 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
   zoom,
   isSelected,
   interactive,
+  isConnectMode = false,
+  isConnectSource = false,
   onSelect,
+  onConnectClick,
   onMoveStart,
   onMove,
   onMoveEnd,
@@ -127,6 +133,12 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     e.stopPropagation();
+
+    if (isConnectMode) {
+      onConnectClick?.(item.id);
+      return;
+    }
+
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
       mode: isSelected ? 'selected-drag' : 'pending-select-or-pan',
@@ -274,17 +286,19 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
     setIsEditingCaption(false);
   };
 
-  const controlsVisible = isSelected || isHovered || isResizing;
+  const controlsVisible = !isConnectMode && (isSelected || isHovered || isResizing);
   const canScaleDown = item.width > MIN_WIDTH && item.height > MIN_HEIGHT;
   const canScaleUp = item.width < MAX_WIDTH && item.height < MAX_HEIGHT;
 
   const frameCursorClass = !interactive
     ? 'pointer-events-none'
-    : isDragging || isPanningFromFrame
-      ? 'pointer-events-auto cursor-grabbing'
-      : isSelected
-        ? 'pointer-events-auto cursor-move'
-        : 'pointer-events-auto cursor-pointer';
+    : isConnectMode
+      ? 'pointer-events-auto cursor-crosshair'
+      : isDragging || isPanningFromFrame
+        ? 'pointer-events-auto cursor-grabbing'
+        : isSelected
+          ? 'pointer-events-auto cursor-move'
+          : 'pointer-events-auto cursor-pointer';
 
   return (
     <div
@@ -300,15 +314,17 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
       className={`group absolute left-0 top-0 p-4 -m-4 select-none pointer-events-none ${
         isDragging || isResizing
           ? 'z-[28]'
-          : isHovered
-            ? 'z-[22]'
-            : isSelected
-              ? 'z-[18]'
-              : 'z-[9]'
+          : isConnectSource
+            ? 'z-[24]'
+            : isHovered
+              ? 'z-[22]'
+              : isSelected
+                ? 'z-[18]'
+                : 'z-[9]'
       }`}
     >
       {/* Seamless hover bridge covering the painting frame, top-right pill, and corner resize grip */}
-      {interactive && (
+      {interactive && !isConnectMode && (
         <div
           aria-hidden="true"
           className={`absolute inset-0 rounded-2xl ${
@@ -329,11 +345,22 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
         onPointerUp={handleFramePointerUp}
         onPointerCancel={handleFramePointerUp}
         className={`relative z-10 m-0 mounted-canvas-frame rounded-lg p-3 pb-2.5 transition-[box-shadow,border-color] duration-150 ${
-          isSelected || isResizing
-            ? 'ring-2 ring-gold-radiant/80 dark:ring-gold-radiant/75'
-            : 'hover:ring-1 hover:ring-bamboo-deep/45 dark:hover:ring-bamboo-mid/45'
+          isConnectSource
+            ? 'ring-4 ring-mineral-cyan/45 border-mineral-cyan dark:border-mineral-cyan-soft shadow-xuan-float'
+            : isConnectMode
+              ? 'hover:ring-2 hover:ring-mineral-cyan/50'
+              : isSelected || isResizing
+                ? 'ring-2 ring-gold-radiant/80 dark:ring-gold-radiant/75'
+                : 'hover:ring-1 hover:ring-bamboo-deep/45 dark:hover:ring-bamboo-mid/45'
         } ${frameCursorClass}`}
       >
+        {/* Connect Source Indicator Badge */}
+        {isConnectSource && (
+          <span className="pointer-events-none absolute -top-3.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full bg-mineral-cyan text-xuan-elevated text-[11px] font-sans tracking-wide whitespace-nowrap shadow-sm">
+            關聯起點
+          </span>
+        )}
+
         {/* Traditional silk-brocade corner mounting accents */}
         <span
           aria-hidden="true"
@@ -375,9 +402,11 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
         {/* Editable Regular Script calligraphy caption underneath the painting */}
         <figcaption
           className="mt-2 px-1 text-center"
-          onPointerDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => {
+            if (!isConnectMode) e.stopPropagation();
+          }}
         >
-          {isEditingCaption ? (
+          {isEditingCaption && !isConnectMode ? (
             <input
               ref={captionInputRef}
               type="text"
@@ -402,8 +431,9 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
           ) : (
             <button
               type="button"
-              disabled={!interactive}
+              disabled={!interactive || isConnectMode}
               onClick={(e) => {
+                if (isConnectMode) return;
                 e.stopPropagation();
                 onSelect(item.id);
                 setIsEditingCaption(true);
@@ -413,7 +443,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
                   ? 'text-ink-wash dark:text-bamboo-light hover:text-ink-deep dark:hover:text-ink-paper-light'
                   : 'text-ink-mist/80 hover:text-ink-wash dark:hover:text-bamboo-light'
               }`}
-              title="點擊編輯題跋"
+              title={isConnectMode ? '點擊畫框建立關聯線' : '點擊編輯題跋'}
             >
               {item.caption || (isSelected ? '點擊撰寫題跋⋯' : '無題墨畫')}
             </button>
@@ -421,7 +451,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
         </figcaption>
 
         {/* Top-right Floating Micro-Control Pill: Zoom Out (-15%), Zoom In (+15%), Delete */}
-        {interactive && (
+        {interactive && !isConnectMode && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className={`absolute -top-3.5 right-1 z-30 flex items-center gap-0.5 rounded-full px-1 py-0.5 bg-xuan-elevated/95 dark:bg-night-elevated/95 border border-bamboo-deep/40 dark:border-bamboo-mid/45 shadow-xuan-float backdrop-blur-sm transition-opacity duration-150 ${
@@ -476,7 +506,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
         )}
 
         {/* Bottom-right Corner Resize Grip (32x32 hit area, aspect-ratio preserved by default) */}
-        {interactive && (
+        {interactive && !isConnectMode && (
           <button
             type="button"
             style={{ touchAction: 'none' }}

@@ -2,7 +2,7 @@ export type SceneView = 'landing' | 'group' | 'subject';
 
 export type BranchDirection = 'top' | 'right' | 'bottom' | 'left';
 
-export type MindMapTool = 'select' | 'brush' | 'highlighter' | 'eraser' | 'connect';
+export type MindMapTool = 'select' | 'marquee' | 'brush' | 'highlighter' | 'eraser' | 'connect';
 
 export interface CollaboratorPresence {
   readonly id: string;
@@ -84,9 +84,10 @@ export interface SubjectIsland {
   readonly name: string;
   readonly variantIndex: number; // 0..14 (15 unique ink-wash island silhouettes)
   readonly position: {
-    readonly x: number; // percentage 10..90
-    readonly y: number; // percentage 16..82
+    readonly x: number; // percentage 6..94
+    readonly y: number; // percentage 12..88
   };
+  readonly scale?: number; // per-island custom display scale (0.65..1.85, default 1)
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly mindMap: SubjectMindMap;

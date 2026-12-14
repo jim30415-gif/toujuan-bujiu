@@ -23,6 +23,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
     deleteGroup,
     joinGroupByCode,
     addSubjectIsland,
+    updateSubjectIslandLayout,
+    resetGroupIslandsLayout,
     updateSubjectMindMap,
     toggleCloudConnection,
     triggerCloudSync,
@@ -285,6 +287,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 cloud={workspace.cloud}
                 onBackToLanding={handleBackToLanding}
                 onAddSubject={addSubjectIsland}
+                onUpdateIslandLayout={updateSubjectIslandLayout}
+                onResetIslandsLayout={resetGroupIslandsLayout}
                 onEnterSubject={handleEnterSubject}
               />
             </motion.div>
