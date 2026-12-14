@@ -35,8 +35,11 @@ import {
   backendRegister,
   backendSaveMindMap,
   checkBackendHealth,
+  consumeSupabaseOAuthCallbackIfPresent,
   createBackendRealtimeConnection,
   createSupabaseRealtimeConnection,
+  getBuildInjectedSupabaseConfig,
+  startSupabaseGoogleOAuth,
   supabaseAddSubject,
   supabaseCreateGroup,
   supabaseDeleteGroup,
@@ -50,6 +53,7 @@ import {
   testSupabaseConnection,
   type CollabRealtimeEvent,
   type RealtimeConnectionHandle,
+  type SupabaseOAuthCallbackPayload,
 } from '../services/collabClient';
 import type {
   AppWorkspaceState,
@@ -156,13 +160,23 @@ function hydratePersonalDrive(raw?: Partial<PersonalDriveState>): PersonalDriveS
 
 function hydrateCloudState(rawCloud?: Partial<CloudSyncState>): CloudSyncState {
   const base = INITIAL_WORKSPACE_STATE.cloud;
+  const buildSupabase = getBuildInjectedSupabaseConfig();
+  const resolvedSupabaseUrl =
+    (typeof rawCloud?.supabaseUrl === 'string' && rawCloud.supabaseUrl.trim()) ||
+    buildSupabase.supabaseUrl;
+  const resolvedSupabaseAnonKey =
+    (typeof rawCloud?.supabaseAnonKey === 'string' && rawCloud.supabaseAnonKey.trim()) ||
+    buildSupabase.supabaseAnonKey;
+
   const mode: CloudBackendMode =
     rawCloud?.mode === 'personal-drive' ||
     rawCloud?.mode === 'supabase' ||
     rawCloud?.mode === 'local' ||
     rawCloud?.mode === 'backend'
       ? rawCloud.mode
-      : 'backend';
+      : buildSupabase.configured
+        ? 'supabase'
+        : 'backend';
   return {
     ...base,
     ...rawCloud,
@@ -171,8 +185,8 @@ function hydrateCloudState(rawCloud?: Partial<CloudSyncState>): CloudSyncState {
     user: rawCloud?.user ?? null,
     accountEmail: rawCloud?.user?.email ?? rawCloud?.accountEmail ?? '',
     serverUrl: typeof rawCloud?.serverUrl === 'string' ? rawCloud.serverUrl : '',
-    supabaseUrl: typeof rawCloud?.supabaseUrl === 'string' ? rawCloud.supabaseUrl : '',
-    supabaseAnonKey: typeof rawCloud?.supabaseAnonKey === 'string' ? rawCloud.supabaseAnonKey : '',
+    supabaseUrl: resolvedSupabaseUrl,
+    supabaseAnonKey: resolvedSupabaseAnonKey,
     geminiApiKey:
       typeof rawCloud?.aiApiKey === 'string' && rawCloud.aiApiKey
         ? rawCloud.aiApiKey
@@ -199,14 +213,18 @@ function hydrateCloudState(rawCloud?: Partial<CloudSyncState>): CloudSyncState {
 }
 
 function loadInitialState(): AppWorkspaceState {
+  const defaultState: AppWorkspaceState = {
+    ...INITIAL_WORKSPACE_STATE,
+    cloud: hydrateCloudState(INITIAL_WORKSPACE_STATE.cloud),
+  };
   try {
     const raw =
       window.localStorage.getItem(STORAGE_KEY) ||
       window.localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (!raw) return INITIAL_WORKSPACE_STATE;
+    if (!raw) return defaultState;
     const parsed = JSON.parse(raw) as Partial<AppWorkspaceState>;
     if (!parsed || !Array.isArray(parsed.groups)) {
-      return INITIAL_WORKSPACE_STATE;
+      return defaultState;
     }
     return {
       groups: parsed.groups,
@@ -215,7 +233,7 @@ function loadInitialState(): AppWorkspaceState {
       updatedAt: Number(parsed.updatedAt || Date.now()),
     };
   } catch {
-    return INITIAL_WORKSPACE_STATE;
+    return defaultState;
   }
 }
 
@@ -251,9 +269,15 @@ export function useRealtimeSync() {
     Map<string, { readonly groupId: string; readonly subjectId: string; readonly mindMap: SubjectMindMap }>
   >(new Map());
 
-  // Consume Google Drive OAuth popup callback immediately if this window is an OAuth popup
+  const pendingRedirectOAuthRef = useRef<ReturnType<typeof consumeSupabaseOAuthCallbackIfPresent>>(null);
+
+  // Consume Google Drive / Supabase OAuth popup callbacks immediately on mount
   useEffect(() => {
     consumeOAuthPopupCallbackIfPresent();
+    const consumed = consumeSupabaseOAuthCallbackIfPresent();
+    if (consumed && !consumed.handledAsPopup) {
+      pendingRedirectOAuthRef.current = consumed;
+    }
   }, []);
 
   // Sync dark mode class on <html>
@@ -1301,6 +1325,174 @@ export function useRealtimeSync() {
     [commitState, patchWorkspace],
   );
 
+  const completeSupabaseOAuthSession = useCallback(
+    async (
+      supabaseUrl: string,
+      supabaseAnonKey: string,
+      payload: SupabaseOAuthCallbackPayload,
+      includeDriveScope: boolean,
+    ): Promise<AuthActionResult> => {
+      if (!payload.ok || !payload.accessToken) {
+        return {
+          ok: false,
+          error: payload.error || 'Google 登入未完成，請確認 Supabase Google Provider 設定。',
+        };
+      }
+
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: { ...prev.cloud, syncStatus: 'syncing' },
+      }));
+
+      try {
+        const session = await supabaseGetMe(
+          supabaseUrl,
+          supabaseAnonKey,
+          payload.accessToken,
+          payload.refreshToken,
+        );
+
+        let driveConnectedPatch: Partial<PersonalDriveState> | null = null;
+        if (includeDriveScope && payload.providerToken) {
+          try {
+            const driveOutcome = await connectGoogleDriveWithToken(payload.providerToken);
+            if (driveOutcome.ok) {
+              driveConnectedPatch = {
+                provider: 'google-drive',
+                connected: true,
+                accountLabel: driveOutcome.accountLabel,
+                userName: driveOutcome.userName ?? session.user.displayName,
+                userEmail: driveOutcome.userEmail ?? session.user.email,
+                userAvatar: driveOutcome.userAvatar ?? session.user.avatarUrl ?? '',
+                tokenExpiresAt: driveOutcome.tokenExpiresAt ?? null,
+                folderName: driveOutcome.folderName,
+                folderId: driveOutcome.folderId,
+              };
+            }
+          } catch {
+            // Soft fallback: Google Drive scope is optional; Supabase co-editing still succeeds
+          }
+        }
+
+        commitState(
+          (prev) => ({
+            ...prev,
+            groups: ensureTrailingEmptySlip(session.groups),
+            cloud: {
+              ...prev.cloud,
+              connected: true,
+              mode: 'supabase',
+              providerName: providerNameForMode('supabase'),
+              supabaseUrl,
+              supabaseAnonKey,
+              user: session.user,
+              accountEmail: session.user.email,
+              lastSyncedAt: Date.now(),
+              syncStatus: 'synced',
+              personalDrive: driveConnectedPatch
+                ? {
+                    ...prev.cloud.personalDrive,
+                    ...driveConnectedPatch,
+                  }
+                : prev.cloud.personalDrive,
+            },
+          }),
+          true,
+          true,
+        );
+
+        return {
+          ok: true,
+          notice: driveConnectedPatch
+            ? '已使用 Google 帳號登入 Supabase 共編，並同步連結 Google 雲端硬碟備份！'
+            : '已使用 Google 帳號登入並開啟 Supabase 即時共編！',
+        };
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Google 登入驗證失敗，請確認已執行建表 SQL 且 Supabase 設定正確。';
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: { ...prev.cloud, syncStatus: 'error' },
+        }));
+        return { ok: false, error: message };
+      }
+    },
+    [commitState, patchWorkspace],
+  );
+
+  // Finish full-page redirect Supabase Google OAuth fallback (e.g. mobile / Safari when popups are blocked)
+  useEffect(() => {
+    const pending = pendingRedirectOAuthRef.current;
+    if (!pending || pending.handledAsPopup || !pending.result) return;
+    pendingRedirectOAuthRef.current = null;
+
+    const cloud = workspaceRef.current.cloud;
+    const targetUrl = (pending.supabaseUrl || cloud.supabaseUrl).trim();
+    const targetKey = (pending.supabaseAnonKey || cloud.supabaseAnonKey).trim();
+    if (!targetUrl || !targetKey || !pending.result.ok) return;
+
+    void completeSupabaseOAuthSession(
+      targetUrl,
+      targetKey,
+      pending.result,
+      pending.includeDriveScope !== false,
+    );
+  }, [completeSupabaseOAuthSession]);
+
+  const loginWithGoogleSupabase = useCallback(
+    async (options?: {
+      readonly supabaseUrl?: string;
+      readonly supabaseAnonKey?: string;
+      readonly includeDriveScope?: boolean;
+    }): Promise<AuthActionResult> => {
+      const cloud = workspaceRef.current.cloud;
+      const targetUrl = (options?.supabaseUrl ?? cloud.supabaseUrl).trim();
+      const targetKey = (options?.supabaseAnonKey ?? cloud.supabaseAnonKey).trim();
+      if (!targetUrl || !targetKey) {
+        return { ok: false, error: '請先填入 Supabase Project URL 與 Anon Key。' };
+      }
+
+      const includeDriveScope = options?.includeDriveScope !== false;
+      const loginHint = cloud.personalDrive.userEmail || cloud.accountEmail || undefined;
+
+      // Persist chosen Supabase coordinates before launching OAuth
+      commitState(
+        (prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            supabaseUrl: targetUrl,
+            supabaseAnonKey: targetKey,
+          },
+        }),
+        false,
+        true,
+      );
+
+      const oauthResult = await startSupabaseGoogleOAuth(targetUrl, targetKey, {
+        includeDriveScope,
+        loginHint,
+      });
+
+      if (oauthResult.status === 'redirected') {
+        return { ok: true, notice: '正在前往 Google 登入頁面⋯' };
+      }
+      if (oauthResult.status === 'error') {
+        return { ok: false, error: oauthResult.error };
+      }
+
+      return completeSupabaseOAuthSession(
+        targetUrl,
+        targetKey,
+        oauthResult.payload,
+        includeDriveScope,
+      );
+    },
+    [commitState, completeSupabaseOAuthSession],
+  );
+
   const logoutAccount = useCallback(async (): Promise<void> => {
     const cloud = workspaceRef.current.cloud;
     realtimeConnRef.current?.close();
@@ -2161,6 +2353,7 @@ export function useRealtimeSync() {
     exportWorkspaceBackup,
     registerAccount,
     loginAccount,
+    loginWithGoogleSupabase,
     logoutAccount,
     saveCloudConfig,
     testSupabaseProject,

@@ -32,6 +32,10 @@ import {
   type BindDriveOutcome,
   type GoogleOAuthOptions,
 } from '../services/cloudDriveService';
+import {
+  getBuildInjectedSupabaseConfig,
+  getSupabaseOAuthCallbackUrl,
+} from '../services/collabClient';
 import { SUPABASE_SCHEMA_SQL } from '../services/supabaseSchema';
 import type {
   AuthActionResult,
@@ -54,6 +58,11 @@ export interface CloudSyncWidgetProps {
     sealChar: string,
   ) => Promise<AuthActionResult>;
   readonly onAuthLogin?: (email: string, password: string) => Promise<AuthActionResult>;
+  readonly onAuthGoogleLogin?: (options?: {
+    readonly supabaseUrl?: string;
+    readonly supabaseAnonKey?: string;
+    readonly includeDriveScope?: boolean;
+  }) => Promise<AuthActionResult>;
   readonly onAuthLogout?: () => Promise<void>;
   readonly onSaveCloudConfig?: (patch: CloudConfigPatch) => void;
   readonly onTestSupabase?: (url: string, anonKey: string) => Promise<SupabaseTestResult>;
@@ -128,6 +137,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   onTriggerCloudSync,
   onAuthRegister,
   onAuthLogin,
+  onAuthGoogleLogin,
   onAuthLogout,
   onSaveCloudConfig,
   onTestSupabase,
@@ -150,14 +160,20 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const [cidSavedToast, setCidSavedToast] = useState(false);
 
   // Tab 2: Supabase collab state
+  const buildSupabase = getBuildInjectedSupabaseConfig();
   const [supabaseUrlDraft, setSupabaseUrlDraft] = useState(cloud.supabaseUrl);
   const [supabaseKeyDraft, setSupabaseKeyDraft] = useState(cloud.supabaseAnonKey);
   const [showSupabaseKey, setShowSupabaseKey] = useState(false);
+  const [showSupabaseConfigDetails, setShowSupabaseConfigDetails] = useState(!buildSupabase.configured);
+  const [showCallbackHelp, setShowCallbackHelp] = useState(false);
+  const [copiedCallbackUrl, setCopiedCallbackUrl] = useState(false);
   const [testingSupabase, setTestingSupabase] = useState(false);
   const [supabaseTestResult, setSupabaseTestResult] = useState<SupabaseTestResult | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
 
-  // Supabase Auth form state
+  // Supabase Auth state (Google One-Click primary + collapsible email fallback)
+  const [includeDriveWithSupabase, setIncludeDriveWithSupabase] = useState(true);
+  const [showEmailAuthForm, setShowEmailAuthForm] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -177,11 +193,13 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const aiSavedTimerRef = useRef<number | null>(null);
   const sqlCopyTimerRef = useRef<number | null>(null);
   const cidSavedTimerRef = useRef<number | null>(null);
+  const callbackCopyTimerRef = useRef<number | null>(null);
 
   const drive = cloud.personalDrive;
   const effectiveGoogle = resolveEffectiveGoogleClientId(googleClientIdDraft || drive.googleClientId);
   const googleApiReady = isValidGoogleClientId(effectiveGoogle.clientId);
   const buildCidStatus = getBuildGoogleClientIdStatus();
+  const supabaseCallbackUrl = getSupabaseOAuthCallbackUrl(supabaseUrlDraft || cloud.supabaseUrl);
   const hasRememberedGoogleUser = Boolean(drive.userEmail || drive.userName);
   const isGoogleExpired = hasRememberedGoogleUser && !drive.connected;
   const isPersonalDriveActive = drive.connected;
@@ -201,6 +219,8 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     setAiModelDraft(cloud.aiModel);
     setActiveTab(cloud.mode === 'supabase' && !drive.connected ? 'supabase' : 'drive');
     setShowApiConfigDetails(false);
+    setShowSupabaseConfigDetails(!buildSupabase.configured);
+    setShowEmailAuthForm(false);
     setAuthError(null);
     setAuthSuccess(null);
     setDriveError(null);
@@ -208,6 +228,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     setSupabaseTestResult(null);
     setAiSaved(false);
     setCidSavedToast(false);
+    setCopiedCallbackUrl(false);
     // Sync modal drafts only on open
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
@@ -217,6 +238,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
       if (aiSavedTimerRef.current !== null) window.clearTimeout(aiSavedTimerRef.current);
       if (sqlCopyTimerRef.current !== null) window.clearTimeout(sqlCopyTimerRef.current);
       if (cidSavedTimerRef.current !== null) window.clearTimeout(cidSavedTimerRef.current);
+      if (callbackCopyTimerRef.current !== null) window.clearTimeout(callbackCopyTimerRef.current);
     };
   }, []);
 
@@ -378,6 +400,55 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
       setSupabaseTestResult(res);
     } finally {
       setTestingSupabase(false);
+    }
+  };
+
+  const handleCopyCallbackUrl = async () => {
+    if (!supabaseCallbackUrl) return;
+    try {
+      await navigator.clipboard.writeText(supabaseCallbackUrl);
+      setCopiedCallbackUrl(true);
+      if (callbackCopyTimerRef.current !== null) window.clearTimeout(callbackCopyTimerRef.current);
+      callbackCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedCallbackUrl(false);
+        callbackCopyTimerRef.current = null;
+      }, 2200);
+    } catch {
+      setAuthError('無法自動複製回呼網址，請手動選取複製。');
+    }
+  };
+
+  const handleGoogleSupabaseLogin = async () => {
+    setAuthError(null);
+    setAuthSuccess(null);
+
+    const cleanUrl = supabaseUrlDraft.trim();
+    const cleanKey = supabaseKeyDraft.trim();
+    if (!cleanUrl || !cleanKey) {
+      setShowSupabaseConfigDetails(true);
+      setAuthError('請先填入 Supabase Project URL 與 Anon Key。');
+      return;
+    }
+
+    if (!onAuthGoogleLogin) {
+      setAuthError('尚未連接 Google 共編驗證服務。');
+      return;
+    }
+
+    setAuthLoading(true);
+    try {
+      const result = await onAuthGoogleLogin({
+        supabaseUrl: cleanUrl,
+        supabaseAnonKey: cleanKey,
+        includeDriveScope: includeDriveWithSupabase,
+      });
+      if (!result.ok) {
+        setAuthError(result.error || 'Google 一鍵登入共編失敗，請檢查 Supabase Google Provider 設定。');
+        return;
+      }
+      setAuthSuccess(result.notice || '已使用 Google 帳號登入並開啟 Supabase 即時共編！');
+    } finally {
+      setAuthLoading(false);
     }
   };
 
@@ -926,103 +997,193 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                 )}
 
                 {/* ========================================================= */}
-                {/* TAB 2: Supabase 共編 (Single Clean Supabase Window)       */}
+                {/* TAB 2: Supabase 共編 (Google One-Click Primary + Clean UI) */}
                 {/* ========================================================= */}
                 {activeTab === 'supabase' && (
                   <div className="space-y-3.5">
-                    {/* Direct Supabase Project Connection Inputs */}
+                    {/* Supabase Connection Card (collapses neatly when Vercel env defaults are ready) */}
                     <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-ink-deep/10 dark:border-ink-paper-light/15 p-4 space-y-2.5">
-                      <div className="space-y-1">
-                        <label
-                          htmlFor="supabase-url"
-                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
-                        >
-                          Supabase Project URL
-                        </label>
-                        <input
-                          id="supabase-url"
-                          type="url"
-                          value={supabaseUrlDraft}
-                          onChange={(e) => setSupabaseUrlDraft(e.target.value)}
-                          placeholder="https://xxxxx.supabase.co"
-                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label
-                          htmlFor="supabase-key"
-                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
-                        >
-                          Supabase Anon Key
-                        </label>
-                        <div className="relative">
-                          <input
-                            id="supabase-key"
-                            type={showSupabaseKey ? 'text' : 'password'}
-                            value={supabaseKeyDraft}
-                            onChange={(e) => setSupabaseKeyDraft(e.target.value)}
-                            placeholder="eyJhbGciOiJIUzI1NiIs..."
-                            className="w-full min-h-[40px] pl-3 pr-10 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
-                          />
+                      {buildSupabase.configured && !showSupabaseConfigDetails ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-pine-jade dark:text-highlight-celadon min-w-0">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span className="truncate">
+                              Supabase 共編書庫已就緒（Vercel 環境變數）
+                            </span>
+                          </span>
                           <button
                             type="button"
-                            onClick={() => setShowSupabaseKey((prev) => !prev)}
-                            aria-label={showSupabaseKey ? '隱藏 Key' : '顯示 Key'}
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light p-1"
+                            onClick={() => setShowSupabaseConfigDetails(true)}
+                            className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-ink-wash dark:text-ink-paper-light/75 hover:bg-xuan-elevated dark:hover:bg-night-slate transition-colors duration-150"
                           >
-                            {showSupabaseKey ? (
-                              <EyeOff className="w-3.5 h-3.5" />
-                            ) : (
-                              <Eye className="w-3.5 h-3.5" />
-                            )}
+                            <Settings2 className="w-3.5 h-3.5" />
+                            <span>自訂</span>
                           </button>
                         </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-2 pt-0.5">
-                        <button
-                          type="button"
-                          disabled={testingSupabase || !supabaseUrlDraft.trim() || !supabaseKeyDraft.trim()}
-                          onClick={() => void handleSaveAndTestSupabase()}
-                          className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-mineral-cyan text-xuan-elevated text-xs font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>{testingSupabase ? '檢測中⋯' : '連線並測試'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleCopySupabaseSql()}
-                          className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/20 bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light text-xs font-medium hover:border-gold-radiant transition-colors duration-150 tactile-press"
-                        >
-                          {copiedSql ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-pine-jade" />
-                              <span>已複製 SQL</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>複製建表 SQL</span>
-                            </>
+                      ) : (
+                        <>
+                          {buildSupabase.configured && (
+                            <div className="flex items-center justify-between gap-2 pb-1 border-b border-ink-deep/10 dark:border-ink-paper-light/10">
+                              <span className="text-xs font-medium text-ink-deep dark:text-ink-paper-light">
+                                Supabase 連線設定
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setShowSupabaseConfigDetails(false)}
+                                className="text-xs text-ink-wash hover:text-ink-deep dark:text-ink-mist dark:hover:text-ink-paper-light"
+                              >
+                                收起
+                              </button>
+                            </div>
                           )}
-                        </button>
-                      </div>
 
-                      {supabaseTestResult && (
-                        <p
-                          role="status"
-                          className={`text-xs rounded-lg px-3 py-2 border leading-relaxed ${
-                            supabaseTestResult.ok && supabaseTestResult.tablesReady
-                              ? 'bg-pine-jade/10 border-pine-jade/30 text-pine-jade dark:text-highlight-celadon'
-                              : supabaseTestResult.ok
-                                ? 'bg-gold-radiant/15 border-gold-radiant/40 text-gold-deep dark:text-gold-radiant'
-                                : 'bg-cinnabar/10 border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft'
-                          }`}
-                        >
-                          {supabaseTestResult.message}
-                        </p>
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="supabase-url"
+                              className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                            >
+                              Supabase Project URL
+                            </label>
+                            <input
+                              id="supabase-url"
+                              type="url"
+                              value={supabaseUrlDraft}
+                              onChange={(e) => setSupabaseUrlDraft(e.target.value)}
+                              placeholder="https://xxxxx.supabase.co"
+                              className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="supabase-key"
+                              className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                            >
+                              Supabase Anon / Publishable Key
+                            </label>
+                            <div className="relative">
+                              <input
+                                id="supabase-key"
+                                type={showSupabaseKey ? 'text' : 'password'}
+                                value={supabaseKeyDraft}
+                                onChange={(e) => setSupabaseKeyDraft(e.target.value)}
+                                placeholder="sb_publishable_... 或 eyJhbGciOi..."
+                                className="w-full min-h-[40px] pl-3 pr-10 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowSupabaseKey((prev) => !prev)}
+                                aria-label={showSupabaseKey ? '隱藏 Key' : '顯示 Key'}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light p-1"
+                              >
+                                {showSupabaseKey ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={
+                                testingSupabase ||
+                                !supabaseUrlDraft.trim() ||
+                                !supabaseKeyDraft.trim()
+                              }
+                              onClick={() => void handleSaveAndTestSupabase()}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-mineral-cyan text-xuan-elevated text-xs font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>{testingSupabase ? '檢測中⋯' : '連線並測試'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySupabaseSql()}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/20 bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light text-xs font-medium hover:border-gold-radiant transition-colors duration-150 tactile-press"
+                            >
+                              {copiedSql ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-pine-jade" />
+                                  <span>已複製 SQL</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>複製建表 SQL</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          {supabaseTestResult && (
+                            <p
+                              role="status"
+                              className={`text-xs rounded-lg px-3 py-2 border leading-relaxed ${
+                                supabaseTestResult.ok &&
+                                supabaseTestResult.tablesReady &&
+                                supabaseTestResult.googleOAuthEnabled !== false
+                                  ? 'bg-pine-jade/10 border-pine-jade/30 text-pine-jade dark:text-highlight-celadon'
+                                  : supabaseTestResult.ok
+                                    ? 'bg-gold-radiant/15 border-gold-radiant/40 text-gold-deep dark:text-gold-radiant'
+                                    : 'bg-cinnabar/10 border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft'
+                              }`}
+                            >
+                              {supabaseTestResult.message}
+                            </p>
+                          )}
+
+                          {/* Collapsible Google OAuth Callback URL Helper */}
+                          {supabaseCallbackUrl && (
+                            <div className="pt-1 border-t border-ink-deep/10 dark:border-ink-paper-light/10">
+                              <button
+                                type="button"
+                                onClick={() => setShowCallbackHelp((prev) => !prev)}
+                                className="w-full flex items-center gap-1.5 py-0.5 text-left text-xs text-ink-wash dark:text-ink-paper-light/75 hover:text-ink-deep dark:hover:text-ink-paper-light transition-colors duration-150"
+                              >
+                                <ChevronRight
+                                  className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                                    showCallbackHelp ? 'rotate-90' : ''
+                                  }`}
+                                />
+                                <span>Google 登入回呼網址（第一次設定用）</span>
+                              </button>
+
+                              {showCallbackHelp && (
+                                <div className="mt-2 space-y-1.5">
+                                  <div className="flex items-center gap-1.5">
+                                    <code className="flex-1 min-w-0 truncate px-2.5 py-1.5 rounded-lg bg-xuan-elevated dark:bg-night-slate border border-ink-deep/15 dark:border-ink-paper-light/15 text-[11px] font-mono text-ink-deep dark:text-ink-paper-light select-all">
+                                      {supabaseCallbackUrl}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyCallbackUrl()}
+                                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-ink-deep dark:bg-bamboo-mid text-xuan-elevated dark:text-night-ink text-xs font-medium hover:opacity-90 transition-opacity duration-150 tactile-press"
+                                    >
+                                      {copiedCallbackUrl ? (
+                                        <>
+                                          <Check className="w-3.5 h-3.5" />
+                                          <span>已複製</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3.5 h-3.5" />
+                                          <span>複製</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <p className="text-[11px] text-ink-mist leading-relaxed">
+                                    將此網址新增至 Google Cloud Console 的「已授權重新導向 URI」，並在 Supabase → Authentication → Providers → Google 啟用即可。
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
 
@@ -1031,13 +1192,22 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                       <div className="rounded-xl bg-xuan-warm/60 dark:bg-night-elevated/75 border border-ink-deep/10 dark:border-ink-paper-light/10 p-4 space-y-3">
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex items-center gap-3 min-w-0">
-                            <span
-                              className={`inline-flex items-center justify-center w-10 h-10 rounded-[4px] font-kaiti text-lg shrink-0 ${getSealBadgeClass(
-                                cloud.user.accentToken,
-                              )}`}
-                            >
-                              {cloud.user.sealChar}
-                            </span>
+                            {cloud.user.avatarUrl ? (
+                              <img
+                                src={cloud.user.avatarUrl}
+                                alt={cloud.user.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-10 h-10 rounded-full object-cover border border-ink-deep/15 dark:border-ink-paper-light/20 shrink-0 bg-xuan-elevated"
+                              />
+                            ) : (
+                              <span
+                                className={`inline-flex items-center justify-center w-10 h-10 rounded-[4px] font-kaiti text-lg shrink-0 ${getSealBadgeClass(
+                                  cloud.user.accentToken,
+                                )}`}
+                              >
+                                {cloud.user.sealChar}
+                              </span>
+                            )}
                             <div className="min-w-0">
                               <p className="font-kaiti text-base font-semibold text-ink-deep dark:text-ink-paper-light truncate">
                                 {cloud.user.displayName}
@@ -1090,96 +1260,41 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
-                        <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-3">
+                        {/* Primary One-Click Google Sign-In for Supabase Co-Editing */}
+                        <div className="space-y-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              setAuthMode('login');
-                              setAuthError(null);
-                            }}
-                            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border transition-colors duration-150 ${
-                              authMode === 'login'
-                                ? 'bg-ink-deep text-xuan-elevated border-ink-deep dark:bg-bamboo-mid dark:text-night-ink dark:border-bamboo-mid'
-                                : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-paper-light/75 border-ink-deep/15 dark:border-ink-paper-light/15'
-                            }`}
+                            data-supabase-google-login="true"
+                            disabled={authLoading}
+                            onClick={() => void handleGoogleSupabaseLogin()}
+                            className="w-full inline-flex items-center justify-center gap-2.5 min-h-[46px] px-4 py-2.5 rounded-xl bg-xuan-elevated text-ink-deep border border-ink-deep/15 shadow-xuan-whisper text-sm font-semibold hover:opacity-95 disabled:opacity-55 transition-opacity duration-150 tactile-press"
                           >
-                            <LogIn className="w-3.5 h-3.5" />
-                            <span>登入帳號</span>
+                            <GoogleBrandMark />
+                            <span>
+                              {authLoading ? '連線 Google 登入中⋯' : '使用 Google 一鍵登入共編'}
+                            </span>
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAuthMode('register');
-                              setAuthError(null);
-                            }}
-                            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border transition-colors duration-150 ${
-                              authMode === 'register'
-                                ? 'bg-ink-deep text-xuan-elevated border-ink-deep dark:bg-bamboo-mid dark:text-night-ink dark:border-bamboo-mid'
-                                : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-paper-light/75 border-ink-deep/15 dark:border-ink-paper-light/15'
-                            }`}
-                          >
-                            <UserPlus className="w-3.5 h-3.5" />
-                            <span>註冊帳號</span>
-                          </button>
-                        </div>
-
-                        {authMode === 'register' && (
-                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2.5">
+                          <label className="flex items-center gap-2 px-1 text-xs text-ink-wash dark:text-ink-paper-light/75 cursor-pointer select-none">
                             <input
-                              id="auth-display-name"
-                              type="text"
-                              value={displayName}
-                              onChange={(e) => setDisplayName(e.target.value)}
-                              placeholder="稱號（例：林墨涵）"
-                              maxLength={20}
-                              className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm font-kaiti text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                              type="checkbox"
+                              checked={includeDriveWithSupabase}
+                              onChange={(e) => setIncludeDriveWithSupabase(e.target.checked)}
+                              className="w-3.5 h-3.5 rounded accent-mineral-cyan"
                             />
-                            <div className="flex items-center gap-1">
-                              {SEAL_PRESETS.map((preset) => (
-                                <button
-                                  key={preset}
-                                  type="button"
-                                  onClick={() => setSealChar(preset)}
-                                  className={`w-9 h-10 rounded-xl font-kaiti text-sm border transition-colors duration-150 ${
-                                    sealChar === preset
-                                      ? 'bg-cinnabar/15 border-cinnabar/50 text-cinnabar dark:text-cinnabar-soft font-semibold'
-                                      : 'bg-xuan-paper dark:bg-night-ink border-ink-deep/10 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/70'
-                                  }`}
-                                >
-                                  {preset}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <input
-                            id="auth-email"
-                            type="email"
-                            required
-                            autoComplete="email"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            placeholder="電子信箱"
-                            className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
-                          />
-                          <input
-                            id="auth-password"
-                            type="password"
-                            required
-                            minLength={6}
-                            autoComplete={
-                              authMode === 'register' ? 'new-password' : 'current-password'
-                            }
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="密碼（至少 6 碼）"
-                            className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
-                          />
+                            <span>同時連結 Google 雲端硬碟備份（一次登入兩邊同步）</span>
+                          </label>
                         </div>
+
+                        {authSuccess && (
+                          <p
+                            role="status"
+                            className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2 leading-relaxed"
+                          >
+                            {authSuccess}
+                          </p>
+                        )}
 
                         {authError && (
                           <p
@@ -1190,25 +1305,141 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                           </p>
                         )}
 
-                        <button
-                          type="submit"
-                          disabled={authLoading}
-                          className="w-full inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
-                        >
-                          {authMode === 'register' ? (
-                            <UserPlus className="w-4 h-4" />
-                          ) : (
-                            <LogIn className="w-4 h-4" />
+                        {/* Optional Collapsible Email/Password Fallback */}
+                        <div className="pt-1 border-t border-ink-deep/10 dark:border-ink-paper-light/10">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowEmailAuthForm((prev) => !prev);
+                              setAuthError(null);
+                            }}
+                            className="w-full flex items-center justify-center gap-1.5 py-1 text-xs text-ink-wash dark:text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light transition-colors duration-150"
+                          >
+                            <ChevronRight
+                              className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                                showEmailAuthForm ? 'rotate-90' : ''
+                              }`}
+                            />
+                            <span>改用電子信箱與密碼登入／註冊</span>
+                          </button>
+
+                          {showEmailAuthForm && (
+                            <form
+                              onSubmit={(e) => void handleAuthSubmit(e)}
+                              className="mt-2.5 space-y-2.5"
+                            >
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAuthMode('login');
+                                    setAuthError(null);
+                                  }}
+                                  className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border transition-colors duration-150 ${
+                                    authMode === 'login'
+                                      ? 'bg-ink-deep text-xuan-elevated border-ink-deep dark:bg-bamboo-mid dark:text-night-ink dark:border-bamboo-mid'
+                                      : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-paper-light/75 border-ink-deep/15 dark:border-ink-paper-light/15'
+                                  }`}
+                                >
+                                  <LogIn className="w-3.5 h-3.5" />
+                                  <span>登入帳號</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAuthMode('register');
+                                    setAuthError(null);
+                                  }}
+                                  className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border transition-colors duration-150 ${
+                                    authMode === 'register'
+                                      ? 'bg-ink-deep text-xuan-elevated border-ink-deep dark:bg-bamboo-mid dark:text-night-ink dark:border-bamboo-mid'
+                                      : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-paper-light/75 border-ink-deep/15 dark:border-ink-paper-light/15'
+                                  }`}
+                                >
+                                  <UserPlus className="w-3.5 h-3.5" />
+                                  <span>註冊帳號</span>
+                                </button>
+                              </div>
+
+                              {authMode === 'register' && (
+                                <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
+                                  <input
+                                    id="auth-display-name"
+                                    type="text"
+                                    value={displayName}
+                                    onChange={(e) => setDisplayName(e.target.value)}
+                                    placeholder="稱號（例：林墨涵）"
+                                    maxLength={20}
+                                    className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm font-kaiti text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                                  />
+                                  <div className="flex items-center gap-1">
+                                    {SEAL_PRESETS.map((preset) => (
+                                      <button
+                                        key={preset}
+                                        type="button"
+                                        onClick={() => setSealChar(preset)}
+                                        className={`w-9 h-10 rounded-xl font-kaiti text-sm border transition-colors duration-150 ${
+                                          sealChar === preset
+                                            ? 'bg-cinnabar/15 border-cinnabar/50 text-cinnabar dark:text-cinnabar-soft font-semibold'
+                                            : 'bg-xuan-paper dark:bg-night-ink border-ink-deep/10 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/70'
+                                        }`}
+                                      >
+                                        {preset}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <input
+                                  id="auth-email"
+                                  type="email"
+                                  required
+                                  autoComplete="email"
+                                  value={email}
+                                  onChange={(e) => setEmail(e.target.value)}
+                                  placeholder="電子信箱"
+                                  className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                                />
+                                <input
+                                  id="auth-password"
+                                  type="password"
+                                  required
+                                  minLength={6}
+                                  autoComplete={
+                                    authMode === 'register' ? 'new-password' : 'current-password'
+                                  }
+                                  value={password}
+                                  onChange={(e) => setPassword(e.target.value)}
+                                  placeholder="密碼（至少 6 碼）"
+                                  className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                                />
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={authLoading}
+                                className="w-full inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                              >
+                                {authMode === 'register' ? (
+                                  <UserPlus className="w-4 h-4" />
+                                ) : (
+                                  <LogIn className="w-4 h-4" />
+                                )}
+                                <span>
+                                  {authLoading
+                                    ? '驗證中⋯'
+                                    : authMode === 'register'
+                                      ? '註冊並開啟共編'
+                                      : '登入並同步共編'}
+                                </span>
+                              </button>
+                            </form>
                           )}
-                          <span>
-                            {authLoading
-                              ? '驗證中⋯'
-                              : authMode === 'register'
-                                ? '註冊並開啟共編'
-                                : '登入並同步共編'}
-                          </span>
-                        </button>
-                      </form>
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}

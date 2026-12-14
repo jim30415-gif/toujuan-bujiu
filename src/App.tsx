@@ -33,6 +33,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
     exportWorkspaceBackup,
     registerAccount,
     loginAccount,
+    loginWithGoogleSupabase,
     logoutAccount,
     saveCloudConfig,
     testSupabaseProject,
@@ -217,6 +218,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 onToggleDarkMode={toggleDarkMode}
                 onAuthRegister={registerAccount}
                 onAuthLogin={loginAccount}
+                onAuthGoogleLogin={loginWithGoogleSupabase}
                 onAuthLogout={logoutAccount}
                 onSaveCloudConfig={saveCloudConfig}
                 onTestSupabase={testSupabaseProject}

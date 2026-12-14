@@ -926,7 +926,40 @@ export function createBackendRealtimeConnection(
 // =============================================================================
 
 function normalizeSupabaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, '');
+  return url
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .replace(/\/+$/, '');
+}
+
+export function getBuildInjectedSupabaseConfig(): {
+  readonly supabaseUrl: string;
+  readonly supabaseAnonKey: string;
+  readonly configured: boolean;
+} {
+  let supabaseUrl = '';
+  let supabaseAnonKey = '';
+  try {
+    if (typeof __BUILD_SUPABASE_URL__ === 'string') {
+      supabaseUrl = normalizeSupabaseUrl(__BUILD_SUPABASE_URL__);
+    }
+    if (typeof __BUILD_SUPABASE_ANON_KEY__ === 'string') {
+      supabaseAnonKey = __BUILD_SUPABASE_ANON_KEY__.trim();
+    }
+  } catch {
+    // Ignore when running outside Vite define context
+  }
+  return {
+    supabaseUrl,
+    supabaseAnonKey,
+    configured: Boolean(supabaseUrl && supabaseAnonKey),
+  };
+}
+
+export function getSupabaseOAuthCallbackUrl(supabaseUrl: string): string {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!/^https:\/\/[^\s"'<>]+$/i.test(base)) return '';
+  return `${base}/auth/v1/callback`;
 }
 
 function supabaseHeaders(anonKey: string, token?: string): Record<string, string> {
@@ -940,6 +973,11 @@ function supabaseHeaders(anonKey: string, token?: string): Record<string, string
   return headers;
 }
 
+function sanitizeAvatarUrl(url?: unknown): string | undefined {
+  const s = typeof url === 'string' ? url.trim() : '';
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s.slice(0, 512) : undefined;
+}
+
 function mapSupabaseUser(
   rawUser: Record<string, unknown>,
   token: string,
@@ -947,24 +985,381 @@ function mapSupabaseUser(
 ): AuthUser {
   const meta = (rawUser.user_metadata as Record<string, unknown> | undefined) ?? {};
   const email = String(rawUser.email || '');
-  const displayName = String(meta.display_name || email.split('@')[0] || '書生').slice(0, 20);
+  const displayName = String(
+    meta.display_name || meta.full_name || meta.name || email.split('@')[0] || '書生',
+  ).slice(0, 20);
   const sealChar = Array.from(String(meta.seal_char || displayName || '卷'))[0] || '卷';
   const accentToken =
     (meta.accent_token as AuthUser['accentToken']) || 'cinnabar';
+  const avatarUrl = sanitizeAvatarUrl(meta.avatar_url || meta.picture);
   return {
     id: String(rawUser.id || ''),
     email,
     displayName,
     sealChar,
     accentToken,
+    ...(avatarUrl ? { avatarUrl } : {}),
     token,
     ...(refreshToken ? { refreshToken } : {}),
   };
 }
 
+const LS_SUPABASE_OAUTH_PENDING = 'toujuan_supabase_oauth_pending_v1';
+const LS_SUPABASE_OAUTH_RESULT = 'toujuan_supabase_oauth_result_v1';
+const SUPABASE_OAUTH_MSG_TYPE = 'TOUJUAN_SUPABASE_OAUTH_RESULT_V1';
+const SUPABASE_DRIVE_APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+
+export interface SupabaseOAuthCallbackPayload {
+  readonly ok: boolean;
+  readonly accessToken?: string;
+  readonly refreshToken?: string;
+  readonly providerToken?: string;
+  readonly expiresIn?: number;
+  readonly error?: string;
+}
+
+interface PendingSupabaseOAuthMeta {
+  readonly mode: 'popup' | 'redirect';
+  readonly includeDriveScope: boolean;
+  readonly supabaseUrl: string;
+  readonly supabaseAnonKey: string;
+  readonly startedAt: number;
+}
+
+export type SupabaseGoogleOAuthStartResult =
+  | { readonly status: 'success'; readonly payload: SupabaseOAuthCallbackPayload }
+  | { readonly status: 'redirected' }
+  | { readonly status: 'error'; readonly error: string };
+
+export interface ConsumedSupabaseOAuthCallback {
+  readonly handledAsPopup: boolean;
+  readonly result?: SupabaseOAuthCallbackPayload;
+  readonly includeDriveScope?: boolean;
+  readonly supabaseUrl?: string;
+  readonly supabaseAnonKey?: string;
+}
+
+function readPendingSupabaseOAuth(): PendingSupabaseOAuthMeta | null {
+  try {
+    const raw = window.localStorage.getItem(LS_SUPABASE_OAUTH_PENDING);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingSupabaseOAuthMeta>;
+    if (!parsed || typeof parsed.startedAt !== 'number') return null;
+    if (Date.now() - parsed.startedAt > 5 * 60 * 1000) {
+      window.localStorage.removeItem(LS_SUPABASE_OAUTH_PENDING);
+      return null;
+    }
+    return {
+      mode: parsed.mode === 'popup' ? 'popup' : 'redirect',
+      includeDriveScope: parsed.includeDriveScope !== false,
+      supabaseUrl: typeof parsed.supabaseUrl === 'string' ? parsed.supabaseUrl : '',
+      supabaseAnonKey: typeof parsed.supabaseAnonKey === 'string' ? parsed.supabaseAnonKey : '',
+      startedAt: parsed.startedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingSupabaseOAuth(): void {
+  try {
+    window.localStorage.removeItem(LS_SUPABASE_OAUTH_PENDING);
+  } catch {
+    // ignore
+  }
+}
+
 /**
- * Verifies Supabase Project URL, Anon Key, Auth reachability, and whether
- * `study_groups` / `study_subjects` tables from supabase-schema.sql exist.
+ * Inspects window.location.hash / search on boot for a Supabase OAuth redirect.
+ * If this tab is the OAuth popup, relays tokens back to the opener and closes itself;
+ * if full-page redirect fallback was used, returns the parsed payload for immediate sign-in.
+ */
+export function consumeSupabaseOAuthCallbackIfPresent(): ConsumedSupabaseOAuthCallback | null {
+  if (typeof window === 'undefined' || !window.location) return null;
+
+  const rawHash = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(rawHash);
+  const queryParams = new URLSearchParams(window.location.search);
+
+  const accessToken = hashParams.get('access_token') || '';
+  const refreshToken = hashParams.get('refresh_token') || '';
+  const providerToken = hashParams.get('provider_token') || '';
+  const expiresInRaw = hashParams.get('expires_in');
+  const expiresIn = expiresInRaw ? Number(expiresInRaw) : undefined;
+
+  const oauthError =
+    hashParams.get('error_description') ||
+    hashParams.get('error') ||
+    queryParams.get('error_description') ||
+    queryParams.get('error') ||
+    '';
+
+  const pending = readPendingSupabaseOAuth();
+  const hasSupabaseSession = Boolean(accessToken && refreshToken);
+  const hasSupabaseError = Boolean(oauthError && (pending || hashParams.has('error') || queryParams.has('error_code')));
+
+  if (!hasSupabaseSession && !hasSupabaseError) {
+    return null;
+  }
+
+  // Strip sensitive tokens / OAuth params from the visible URL immediately
+  try {
+    const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+    window.history.replaceState(null, document.title, cleanUrl);
+  } catch {
+    // ignore history restriction
+  }
+
+  const payload: SupabaseOAuthCallbackPayload = hasSupabaseSession
+    ? {
+        ok: true,
+        accessToken,
+        refreshToken,
+        ...(providerToken ? { providerToken } : {}),
+        ...(typeof expiresIn === 'number' && Number.isFinite(expiresIn) ? { expiresIn } : {}),
+      }
+    : {
+        ok: false,
+        error: oauthError || 'Google 登入未完成，請再試一次。',
+      };
+
+  let hasOpener = false;
+  try {
+    hasOpener = Boolean(window.opener && window.opener !== window);
+  } catch {
+    hasOpener = false;
+  }
+
+  const isPopup = hasOpener || pending?.mode === 'popup';
+  if (isPopup) {
+    clearPendingSupabaseOAuth();
+    try {
+      window.localStorage.setItem(
+        LS_SUPABASE_OAUTH_RESULT,
+        JSON.stringify({ ts: Date.now(), payload }),
+      );
+    } catch {
+      // ignore storage errors
+    }
+    if (hasOpener) {
+      try {
+        window.opener.postMessage(
+          { type: SUPABASE_OAUTH_MSG_TYPE, payload },
+          window.location.origin,
+        );
+      } catch {
+        // COOP fallback already written to localStorage above
+      }
+    }
+    try {
+      window.close();
+    } catch {
+      // ignore
+    }
+    return { handledAsPopup: true };
+  }
+
+  clearPendingSupabaseOAuth();
+  return {
+    handledAsPopup: false,
+    result: payload,
+    includeDriveScope: pending?.includeDriveScope ?? true,
+    supabaseUrl: pending?.supabaseUrl || undefined,
+    supabaseAnonKey: pending?.supabaseAnonKey || undefined,
+  };
+}
+
+/**
+ * Initiates Supabase Google OAuth via a clean centered popup (with automatic
+ * full-page redirect fallback when popups are blocked on mobile/Safari).
+ */
+export function startSupabaseGoogleOAuth(
+  supabaseUrl: string,
+  supabaseAnonKey: string,
+  options?: {
+    readonly includeDriveScope?: boolean;
+    readonly loginHint?: string;
+  },
+): Promise<SupabaseGoogleOAuthStartResult> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const cleanKey = supabaseAnonKey.trim();
+  if (!base || !cleanKey) {
+    return Promise.resolve({
+      status: 'error',
+      error: '請先填入 Supabase Project URL 與 Anon Key。',
+    });
+  }
+  if (typeof window === 'undefined' || !window.location) {
+    return Promise.resolve({
+      status: 'error',
+      error: '目前環境不支援瀏覽器 OAuth 登入。',
+    });
+  }
+
+  const includeDriveScope = options?.includeDriveScope !== false;
+  const redirectTo = window.location.origin;
+  const params = new URLSearchParams({
+    provider: 'google',
+    redirect_to: redirectTo,
+    prompt: 'select_account',
+  });
+  if (includeDriveScope) {
+    params.set('scopes', SUPABASE_DRIVE_APPDATA_SCOPE);
+  }
+  if (options?.loginHint) {
+    params.set('login_hint', options.loginHint);
+  }
+
+  const authUrl = `${base}/auth/v1/authorize?${params.toString()}`;
+  const startedAt = Date.now();
+
+  try {
+    window.localStorage.removeItem(LS_SUPABASE_OAUTH_RESULT);
+    window.localStorage.setItem(
+      LS_SUPABASE_OAUTH_PENDING,
+      JSON.stringify({
+        mode: 'popup',
+        includeDriveScope,
+        supabaseUrl: base,
+        supabaseAnonKey: cleanKey,
+        startedAt,
+      } satisfies PendingSupabaseOAuthMeta),
+    );
+  } catch {
+    // ignore storage restriction
+  }
+
+  const popupWidth = 520;
+  const popupHeight = 660;
+  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - popupWidth) / 2));
+  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - popupHeight) / 2));
+  const popup = window.open(
+    authUrl,
+    'toujuan_supabase_google_oauth',
+    `width=${popupWidth},height=${popupHeight},left=${left},top=${top},resizable=yes,scrollbars=yes`,
+  );
+
+  // Seamless full-page redirect fallback when popup is blocked (e.g. iOS Safari / mobile)
+  if (!popup) {
+    try {
+      window.localStorage.setItem(
+        LS_SUPABASE_OAUTH_PENDING,
+        JSON.stringify({
+          mode: 'redirect',
+          includeDriveScope,
+          supabaseUrl: base,
+          supabaseAnonKey: cleanKey,
+          startedAt,
+        } satisfies PendingSupabaseOAuthMeta),
+      );
+    } catch {
+      // ignore
+    }
+    window.location.assign(authUrl);
+    return Promise.resolve({ status: 'redirected' });
+  }
+
+  return new Promise<SupabaseGoogleOAuthStartResult>((resolve) => {
+    let settled = false;
+    let closedSince: number | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener('message', handleMessage);
+      window.removeEventListener('storage', handleStorage);
+      window.clearInterval(pollTimer);
+      window.clearTimeout(timeoutTimer);
+    };
+
+    const finish = (outcome: SupabaseGoogleOAuthStartResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      clearPendingSupabaseOAuth();
+      try {
+        window.localStorage.removeItem(LS_SUPABASE_OAUTH_RESULT);
+      } catch {
+        // ignore
+      }
+      resolve(outcome);
+    };
+
+    const handlePayload = (payload: SupabaseOAuthCallbackPayload) => {
+      if (payload.ok && payload.accessToken) {
+        finish({ status: 'success', payload });
+      } else {
+        finish({
+          status: 'error',
+          error: payload.error || 'Google 登入失敗，請確認 Supabase 已啟用 Google Provider 並設定正確的 Callback URL。',
+        });
+      }
+    };
+
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as {
+        readonly type?: string;
+        readonly payload?: SupabaseOAuthCallbackPayload;
+      } | null;
+      if (data?.type === SUPABASE_OAUTH_MSG_TYPE && data.payload) {
+        handlePayload(data.payload);
+      }
+    };
+
+    const checkLocalStorageResult = (): boolean => {
+      try {
+        const raw = window.localStorage.getItem(LS_SUPABASE_OAUTH_RESULT);
+        if (!raw) return false;
+        const parsed = JSON.parse(raw) as {
+          readonly ts?: number;
+          readonly payload?: SupabaseOAuthCallbackPayload;
+        };
+        if (parsed?.payload && (!parsed.ts || parsed.ts >= startedAt - 2000)) {
+          handlePayload(parsed.payload);
+          return true;
+        }
+      } catch {
+        // ignore
+      }
+      return false;
+    };
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === LS_SUPABASE_OAUTH_RESULT) {
+        checkLocalStorageResult();
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    window.addEventListener('storage', handleStorage);
+
+    const pollTimer = window.setInterval(() => {
+      if (checkLocalStorageResult()) return;
+      try {
+        if (popup.closed) {
+          if (closedSince === null) {
+            closedSince = Date.now();
+          } else if (Date.now() - closedSince > 1500) {
+            finish({ status: 'error', error: '已關閉 Google 登入視窗，尚未完成登入。' });
+          }
+        } else {
+          closedSince = null;
+        }
+      } catch {
+        // Ignore cross-origin popup inspection quirks
+      }
+    }, 350);
+
+    const timeoutTimer = window.setTimeout(() => {
+      finish({ status: 'error', error: 'Google 登入逾時，請再試一次。' });
+    }, 120000);
+  });
+}
+
+/**
+ * Verifies Supabase Project URL, Anon Key, Auth reachability (including Google Provider status),
+ * and whether `study_groups` / `study_subjects` tables from supabase-schema.sql exist.
  */
 export async function testSupabaseConnection(
   supabaseUrl: string,
@@ -976,7 +1371,7 @@ export async function testSupabaseConnection(
     return {
       ok: false,
       tablesReady: false,
-      message: '請先填入 Supabase Project URL 與 Anon Public Key。',
+      message: '請先填入 Supabase Project URL 與 Anon Key。',
     };
   }
   try {
@@ -994,10 +1389,17 @@ export async function testSupabaseConnection(
     }
 
     let emailConfirmEnabled: boolean | undefined;
+    let googleOAuthEnabled: boolean | undefined;
     try {
-      const settings = (await authRes.json()) as { mailer_autoconfirm?: boolean };
+      const settings = (await authRes.json()) as {
+        mailer_autoconfirm?: boolean;
+        external?: { google?: boolean };
+      };
       if (typeof settings.mailer_autoconfirm === 'boolean') {
         emailConfirmEnabled = !settings.mailer_autoconfirm;
+      }
+      if (typeof settings.external?.google === 'boolean') {
+        googleOAuthEnabled = settings.external.google;
       }
     } catch {
       // Ignore settings JSON parsing issues
@@ -1009,15 +1411,18 @@ export async function testSupabaseConnection(
     });
 
     if (tableRes.ok) {
-      const confirmHint =
-        emailConfirmEnabled === true
-          ? '（提示：專案目前開啟信箱驗證，註冊後需收信確認或於 Authentication → Providers → Email 關閉 Confirm Email）'
-          : '';
+      const googleHint =
+        googleOAuthEnabled === true
+          ? 'Supabase 連線、資料表與 Google 登入皆已就緒，點下方「使用 Google 一鍵登入共編」即可開始！'
+          : googleOAuthEnabled === false
+            ? 'Supabase 連線與資料表皆已就緒！若要使用 Google 一鍵登入，請於 Supabase → Authentication → Providers → Google 開啟並填入 Client ID 與 Secret。'
+            : 'Supabase 連線與資料表皆已就緒，點下方按鈕即可登入啟用多人即時共編！';
       return {
         ok: true,
         tablesReady: true,
         emailConfirmEnabled,
-        message: `Supabase 連線與資料表皆已就緒，可直接註冊／登入啟用多人即時共編！${confirmHint}`,
+        googleOAuthEnabled,
+        message: googleHint,
       };
     }
 
@@ -1034,8 +1439,9 @@ export async function testSupabaseConnection(
         ok: true,
         tablesReady: false,
         emailConfirmEnabled,
+        googleOAuthEnabled,
         message:
-          '已成功連上 Supabase，但尚未建立「偷卷不揪」資料表！請點擊下方「一鍵複製 SQL」並貼到 Supabase SQL Editor 執行。',
+          '已成功連上 Supabase，但尚未建立「偷卷不揪」資料表！請點擊「複製建表 SQL」並貼到 Supabase SQL Editor（確認目標為 Postgres）執行。',
       };
     }
 
@@ -1043,7 +1449,13 @@ export async function testSupabaseConnection(
       ok: true,
       tablesReady: true,
       emailConfirmEnabled,
-      message: '已成功連上 Supabase 專案，可直接註冊或登入帳號！',
+      googleOAuthEnabled,
+      message:
+        googleOAuthEnabled === true
+          ? '已成功連上 Supabase 且 Google 登入已啟用，點下方即可一鍵共編！'
+          : googleOAuthEnabled === false
+            ? '已成功連上 Supabase！請於 Supabase → Authentication → Providers → Google 開啟後，即可一鍵用 Google 登入共編。'
+            : '已成功連上 Supabase 專案，點下方按鈕即可一鍵登入共編！',
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : '網路無法連線至 Supabase';

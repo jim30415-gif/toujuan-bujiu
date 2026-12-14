@@ -110,6 +110,7 @@ export interface AuthUser {
   readonly displayName: string;
   readonly sealChar: string;
   readonly accentToken: CollaboratorPresence['accentToken'];
+  readonly avatarUrl?: string;
   readonly token: string;
   readonly refreshToken?: string;
 }
@@ -201,6 +202,7 @@ export interface SupabaseTestResult {
   readonly ok: boolean;
   readonly tablesReady: boolean;
   readonly emailConfirmEnabled?: boolean;
+  readonly googleOAuthEnabled?: boolean;
   readonly message: string;
 }
 

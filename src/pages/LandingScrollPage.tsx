@@ -35,6 +35,7 @@ export interface LandingScrollPageProps {
     sealChar: string,
   ) => Promise<AuthActionResult>;
   readonly onAuthLogin?: (email: string, password: string) => Promise<AuthActionResult>;
+  readonly onAuthGoogleLogin?: CloudSyncWidgetProps['onAuthGoogleLogin'];
   readonly onAuthLogout?: () => Promise<void>;
   readonly onSaveCloudConfig?: (patch: CloudConfigPatch) => void;
   readonly onTestSupabase?: CloudSyncWidgetProps['onTestSupabase'];
@@ -275,6 +276,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   onToggleDarkMode,
   onAuthRegister,
   onAuthLogin,
+  onAuthGoogleLogin,
   onAuthLogout,
   onSaveCloudConfig,
   onTestSupabase,
@@ -1001,6 +1003,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
           onExportBackup={onExportBackup}
           onAuthRegister={onAuthRegister}
           onAuthLogin={onAuthLogin}
+          onAuthGoogleLogin={onAuthGoogleLogin}
           onAuthLogout={onAuthLogout}
           onSaveCloudConfig={onSaveCloudConfig}
           onTestSupabase={onTestSupabase}
