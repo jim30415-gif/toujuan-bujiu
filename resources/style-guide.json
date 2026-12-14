@@ -1,0 +1,100 @@
+{
+  "name": "toujuan-bujiu-design-system",
+  "project": "偷卷不揪 (Tōu Juǎn Bù Jiū)",
+  "version": "1.0.0",
+  "theme": {
+    "colors": {
+      "xuan-paper": "#FAF6EE",
+      "xuan-warm": "#F2EBDC",
+      "xuan-elevated": "#FFFDF9",
+      "night-ink": "#161614",
+      "night-slate": "#21201D",
+      "ink-deep": "#1E1D1B",
+      "ink-wash": "#5C5A54",
+      "ink-mist": "#8F8B82",
+      "bamboo-light": "#DFCCA2",
+      "bamboo-mid": "#C8AE78",
+      "bamboo-deep": "#8E7342",
+      "gold-radiant": "#D4A23A",
+      "gold-glow": "#F5DC8B",
+      "cinnabar": "#B33A2B",
+      "mineral-cyan": "#346273",
+      "pine-jade": "#3B6B52",
+      "border-hairline": "rgba(30, 29, 27, 0.10)"
+    },
+    "fontFamily": {
+      "kaiti": [
+        "LXGW WenKai TC",
+        "BiauKai",
+        "DFKai-SB",
+        "Kaiti TC",
+        "STKaiti",
+        "KaiTi",
+        "Noto Serif TC",
+        "serif"
+      ],
+      "editorial": [
+        "Noto Serif TC",
+        "Songti TC",
+        "PMingLiU",
+        "serif"
+      ],
+      "sans": [
+        "Noto Sans TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "sans-serif"
+      ],
+      "mono": [
+        "JetBrains Mono",
+        "ui-monospace",
+        "monospace"
+      ]
+    },
+    "spacing": {
+      "desk-inset": "28px",
+      "toolbar-h": "52px",
+      "fab-size": "56px",
+      "slip-w": "60px",
+      "slip-h": "340px",
+      "touch-min": "44px",
+      "stage-max": "1600px"
+    },
+    "borderRadius": {
+      "slip": "4px",
+      "node": "8px",
+      "control": "8px",
+      "toolbar": "14px",
+      "modal": "16px",
+      "pill": "9999px"
+    },
+    "boxShadow": {
+      "whisper": "0 4px 16px -4px rgba(30, 29, 27, 0.08)",
+      "floating": "0 12px 32px -10px rgba(30, 29, 27, 0.14)",
+      "bamboo-rest": "0 14px 30px -10px rgba(92, 72, 39, 0.24)",
+      "bamboo-lift": "0 22px 36px -8px rgba(92, 72, 39, 0.30)",
+      "gold-focus": "0 0 0 4px rgba(212, 162, 58, 0.18)",
+      "gold-portal": "0 0 44px rgba(212, 162, 58, 0.65)"
+    },
+    "transitionTimingFunction": {
+      "ease-out-ink": "cubic-bezier(0.23, 1, 0.32, 1)",
+      "ease-in-out-scroll": "cubic-bezier(0.77, 0, 0.175, 1)",
+      "ease-drawer": "cubic-bezier(0.32, 0.72, 0, 1)"
+    },
+    "motion": {
+      "spring": {
+        "stiffness": 140,
+        "damping": 20
+      },
+      "appleSpring": {
+        "duration": 0.45,
+        "bounce": 0.18
+      },
+      "easings": {
+        "--ease-out": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "--ease-in-out": "cubic-bezier(0.77, 0, 0.175, 1)",
+        "--ease-drawer": "cubic-bezier(0.32, 0.72, 0, 1)"
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-singlefile/
+*.tsbuildinfo
+
+# Local database & scratch files
+server/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Editor / OS / local design cache
+.DS_Store
+.stitch/
+.vercel/

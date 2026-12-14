@@ -1,0 +1,1713 @@
+import type {
+  AuthUser,
+  CollaboratorPresence,
+  RemoteCursor,
+  StudyGroup,
+  SubjectIsland,
+  SubjectMindMap,
+  SupabaseTestResult,
+} from '../types';
+import { createBlankSubjectMindMap, ISLAND_SLOTS } from '../data/mockData';
+
+export interface AiOutlineSection {
+  readonly heading: string;
+  readonly points: readonly string[];
+}
+
+export interface AiOutlineRelation {
+  readonly fromIndex: number;
+  readonly toIndex: number;
+  readonly label: string;
+}
+
+export interface AiPdfOutline {
+  readonly title: string;
+  readonly sections: readonly AiOutlineSection[];
+  readonly relations: readonly AiOutlineRelation[];
+}
+
+export interface AiPdfParseResult {
+  readonly ok: true;
+  readonly source: 'gemini-ai';
+  readonly model: string;
+  readonly outline: AiPdfOutline;
+}
+
+export interface BackendHealthStatus {
+  readonly online: boolean;
+  readonly aiConfigured: boolean;
+  readonly onlineConnections: number;
+}
+
+export interface AuthSessionPayload {
+  readonly token: string;
+  readonly user: AuthUser;
+  readonly groups: readonly StudyGroup[];
+}
+
+export type CollabRealtimeEvent =
+  | { readonly type: 'CONNECTED' }
+  | { readonly type: 'DISCONNECTED' }
+  | {
+      readonly type: 'ROOM_PRESENCE';
+      readonly groupId: string;
+      readonly members: readonly CollaboratorPresence[];
+      readonly onlineCount: number;
+    }
+  | { readonly type: 'REMOTE_CURSOR'; readonly cursor: RemoteCursor }
+  | {
+      readonly type: 'CURSOR_LEAVE';
+      readonly userId: string;
+      readonly groupId?: string;
+      readonly subjectId?: string;
+    }
+  | {
+      readonly type: 'MINDMAP_UPDATED';
+      readonly groupId: string;
+      readonly subjectId: string;
+      readonly mindMap: SubjectMindMap;
+      readonly updatedAt: number;
+      readonly updatedBy?: {
+        readonly id: string;
+        readonly name: string;
+        readonly sealChar: string;
+      };
+    }
+  | {
+      readonly type: 'SUBJECT_ADDED';
+      readonly groupId: string;
+      readonly subject: SubjectIsland;
+    }
+  | { readonly type: 'GROUP_UPDATED'; readonly group: StudyGroup }
+  | {
+      readonly type: 'MINDMAP_ACK';
+      readonly groupId: string;
+      readonly subjectId: string;
+      readonly updatedAt: number;
+    };
+
+export interface RealtimeConnectionHandle {
+  readonly joinRoom: (groupId: string | null, subjectId: string | null) => void;
+  readonly sendCursor: (groupId: string, subjectId: string, x: number, y: number) => void;
+  readonly sendMindMapPatch: (groupId: string, subjectId: string, mindMap: SubjectMindMap) => void;
+  readonly close: () => void;
+}
+
+/**
+ * Resolves the HTTP base URL for the real Node backend.
+ * Returns empty string ('') for same-origin http(s) deployments (works with Vite proxy),
+ * explicit normalized URL when user supplies one, or null inside standalone file:// / srcdoc sandboxes.
+ */
+export function resolveApiBaseUrl(customServerUrl: string): string | null {
+  const trimmed = customServerUrl.trim().replace(/\/+$/, '');
+  if (trimmed) {
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    return `http://${trimmed}`;
+  }
+  if (typeof window === 'undefined') return null;
+  const host = window.location.hostname;
+  if (host === 'localhost' || host === '127.0.0.1') {
+    return '';
+  }
+  return null;
+}
+
+export function resolveWsUrl(customServerUrl: string, token: string, clientId: string): string | null {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) return null;
+  const qs = `token=${encodeURIComponent(token)}&clientId=${encodeURIComponent(clientId)}`;
+  if (!base) {
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${wsProto}//${window.location.host}/ws?${qs}`;
+  }
+  const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  return `${wsBase}/ws?${qs}`;
+}
+
+async function parseErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await response.json()) as { message?: string; error?: string; msg?: string; error_description?: string };
+    return data.message || data.error_description || data.msg || data.error || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function checkBackendHealth(customServerUrl: string): Promise<BackendHealthStatus> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) {
+    return { online: false, aiConfigured: false, onlineConnections: 0 };
+  }
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 2800);
+  try {
+    const res = await fetch(`${base}/api/health`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { online: false, aiConfigured: false, onlineConnections: 0 };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      aiConfigured?: boolean;
+      onlineConnections?: number;
+    };
+    return {
+      online: Boolean(data.ok),
+      aiConfigured: Boolean(data.aiConfigured),
+      onlineConnections: Number(data.onlineConnections || 0),
+    };
+  } catch {
+    return { online: false, aiConfigured: false, onlineConnections: 0 };
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export async function backendRegister(
+  customServerUrl: string,
+  payload: {
+    readonly email: string;
+    readonly password: string;
+    readonly displayName: string;
+    readonly sealChar: string;
+  },
+): Promise<AuthSessionPayload> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) {
+    throw new Error('尚未設定遠端共編伺服器網址，請於「連線與 AI 設定」填入伺服器位址或切換至 Supabase 雲端同步。');
+  }
+  const res = await fetch(`${base}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '註冊書生帳號失敗'));
+  }
+  return (await res.json()) as AuthSessionPayload;
+}
+
+export async function backendLogin(
+  customServerUrl: string,
+  payload: { readonly email: string; readonly password: string },
+): Promise<AuthSessionPayload> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) {
+    throw new Error('尚未設定遠端共編伺服器網址，請於「連線與 AI 設定」填入伺服器位址或切換至 Supabase 雲端同步。');
+  }
+  const res = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '登入帳號失敗'));
+  }
+  return (await res.json()) as AuthSessionPayload;
+}
+
+export async function backendGetMe(
+  customServerUrl: string,
+  token: string,
+): Promise<{ readonly user: AuthUser; readonly groups: readonly StudyGroup[] }> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) {
+    throw new Error('BACKEND_UNAVAILABLE');
+  }
+  const res = await fetch(`${base}/api/auth/me`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const err = new Error(await parseErrorMessage(res, '無法載入帳號資料')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+  return (await res.json()) as { readonly user: AuthUser; readonly groups: readonly StudyGroup[] };
+}
+
+export async function backendLogout(customServerUrl: string, token: string): Promise<void> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) return;
+  await fetch(`${base}/api/auth/logout`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => undefined);
+}
+
+export async function backendCreateGroup(
+  customServerUrl: string,
+  token: string,
+  payload: {
+    readonly id?: string;
+    readonly code?: string;
+    readonly name: string;
+    readonly sealText: string;
+  },
+): Promise<StudyGroup> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) throw new Error('BACKEND_UNAVAILABLE');
+  const res = await fetch(`${base}/api/groups`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '建立群組失敗'));
+  }
+  const data = (await res.json()) as { readonly group: StudyGroup };
+  return data.group;
+}
+
+export async function backendJoinGroup(
+  customServerUrl: string,
+  token: string,
+  code: string,
+): Promise<StudyGroup> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) throw new Error('BACKEND_UNAVAILABLE');
+  const res = await fetch(`${base}/api/groups/join`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ code }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '找不到對應的群組代碼'));
+  }
+  const data = (await res.json()) as { readonly group: StudyGroup };
+  return data.group;
+}
+
+export async function backendAddSubject(
+  customServerUrl: string,
+  token: string,
+  groupId: string,
+  payload: {
+    readonly id?: string;
+    readonly name: string;
+    readonly variantIndex?: number;
+    readonly position?: { readonly x: number; readonly y: number };
+    readonly mindMap?: SubjectMindMap;
+  },
+): Promise<SubjectIsland> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) throw new Error('BACKEND_UNAVAILABLE');
+  const res = await fetch(`${base}/api/groups/${encodeURIComponent(groupId)}/subjects`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '新增科目空島失敗'));
+  }
+  const data = (await res.json()) as { readonly subject: SubjectIsland };
+  return data.subject;
+}
+
+export async function backendSaveMindMap(
+  customServerUrl: string,
+  token: string,
+  clientId: string,
+  groupId: string,
+  subjectId: string,
+  mindMap: SubjectMindMap,
+  keepalive = false,
+): Promise<{ readonly updatedAt: number }> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) throw new Error('BACKEND_UNAVAILABLE');
+  const res = await fetch(
+    `${base}/api/groups/${encodeURIComponent(groupId)}/subjects/${encodeURIComponent(subjectId)}/mindmap`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Client-Id': clientId,
+      },
+      body: JSON.stringify({ mindMap }),
+      keepalive,
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '儲存心智圖失敗'));
+  }
+  return (await res.json()) as { readonly updatedAt: number };
+}
+
+export async function backendParsePdfWithAi(
+  customServerUrl: string,
+  pdfBase64: string,
+  filename: string,
+  clientApiKey?: string,
+): Promise<AiPdfParseResult> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) {
+    throw new Error('BACKEND_UNAVAILABLE');
+  }
+  const res = await fetch(`${base}/api/ai/pdf-to-mindmap`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pdfBase64,
+      filename,
+      clientApiKey: clientApiKey?.trim() || undefined,
+    }),
+  });
+  if (!res.ok) {
+    const err = new Error(await parseErrorMessage(res, 'AI PDF 解析失敗')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+  return (await res.json()) as AiPdfParseResult;
+}
+
+const PDF_MINDMAP_SYSTEM_PROMPT = `你是專業的繁體中文學術閱讀與心智圖架構師。請仔細閱讀這份上傳的 PDF 講義/論文內容，理解其文字、章節標題、公式、表格與核心脈絡，萃取出一份邏輯清晰的心智圖大綱。
+
+請嚴格只回傳純 JSON 物件（繁體中文），不得包含多餘解釋文字，符合以下結構：
+{
+  "title": "主旨核心標題（18字內）",
+  "sections": [
+    {
+      "heading": "第一層主分支標題（14字內）",
+      "points": ["精要子節點1（22字內）", "精要子節點2（22字內）", "精要子節點3（22字內）"]
+    }
+  ],
+  "relations": [
+    {
+      "fromIndex": 0,
+      "toIndex": 1,
+      "label": "跨分支因果或比較關聯說明（14字內）"
+    }
+  ]
+}
+
+要求：
+1. sections 數量為 3 至 6 個，每個 section 包含 2 至 3 個高資訊密度重點。
+2. relations 數量為 1 至 3 條，精準指出不同主分支（依 sections 陣列 0-based 索引）之間的深層邏輯連結。
+3. 所有內容必須忠實於上傳的 PDF 實際內容，不得捏造。`;
+
+function parseAiOutlineJson(rawText: string, filename: string): AiPdfOutline {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  const jsonSlice =
+    firstBrace >= 0 && lastBrace > firstBrace ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
+
+  const parsed = JSON.parse(jsonSlice) as {
+    title?: string;
+    sections?: Array<{ heading?: string; points?: string[] }>;
+    relations?: Array<{ fromIndex?: number; toIndex?: number; label?: string }>;
+  };
+
+  const sections: AiOutlineSection[] = (Array.isArray(parsed.sections) ? parsed.sections : [])
+    .filter(
+      (s): s is { heading: string; points?: string[] } =>
+        typeof s?.heading === 'string' && s.heading.trim().length > 0,
+    )
+    .slice(0, 6)
+    .map((s) => ({
+      heading: s.heading.trim().slice(0, 24),
+      points: (Array.isArray(s.points) ? s.points : [])
+        .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        .slice(0, 4)
+        .map((p) => p.trim().slice(0, 32)),
+    }));
+
+  if (sections.length === 0) {
+    throw new Error('AI 未能從此份 PDF 萃取出有效章節結構。');
+  }
+
+  const relations: AiOutlineRelation[] = (Array.isArray(parsed.relations) ? parsed.relations : [])
+    .filter(
+      (r): r is { fromIndex: number; toIndex: number; label: string } =>
+        Number.isInteger(r?.fromIndex) &&
+        Number.isInteger(r?.toIndex) &&
+        (r.fromIndex as number) >= 0 &&
+        (r.toIndex as number) >= 0 &&
+        (r.fromIndex as number) < sections.length &&
+        (r.toIndex as number) < sections.length &&
+        r.fromIndex !== r.toIndex &&
+        typeof r?.label === 'string' &&
+        r.label.trim().length > 0,
+    )
+    .slice(0, 4)
+    .map((r) => ({
+      fromIndex: r.fromIndex,
+      toIndex: r.toIndex,
+      label: r.label.trim().slice(0, 22),
+    }));
+
+  return {
+    title:
+      typeof parsed.title === 'string' && parsed.title.trim()
+        ? parsed.title.trim().slice(0, 28)
+        : filename.replace(/\.pdf$/i, '').slice(0, 24),
+    sections,
+    relations,
+  };
+}
+
+export type DetectedAiProvider = 'gemini' | 'anthropic' | 'openai-compatible';
+
+export function detectAiProvider(apiKey: string, baseUrl?: string): DetectedAiProvider {
+  const cleanUrl = (baseUrl || '').trim().toLowerCase();
+  const cleanKey = apiKey.trim();
+  if (cleanUrl.includes('generativelanguage.googleapis.com')) return 'gemini';
+  if (cleanUrl.includes('api.anthropic.com')) return 'anthropic';
+  if (!cleanUrl && cleanKey.startsWith('AIza')) return 'gemini';
+  if (!cleanUrl && cleanKey.startsWith('sk-ant-')) return 'anthropic';
+  return 'openai-compatible';
+}
+
+export interface UniversalAiPdfRequest {
+  readonly pdfBase64: string;
+  readonly extractedText?: string;
+  readonly filename: string;
+  readonly apiKey: string;
+  readonly baseUrl?: string;
+  readonly model?: string;
+}
+
+/**
+ * Direct Browser Gemini Multimodal PDF parser.
+ */
+export async function callGeminiPdfDirect(
+  pdfBase64: string,
+  filename: string,
+  apiKey: string,
+  customModel?: string,
+  customBaseUrl?: string,
+): Promise<AiPdfParseResult> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    throw new Error('請先填入 AI API Key。');
+  }
+  const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/, '').trim();
+  const model = customModel?.trim() || 'gemini-2.5-flash';
+  const baseHost =
+    customBaseUrl?.trim().replace(/\/+$/, '') || 'https://generativelanguage.googleapis.com/v1beta';
+  const endpoint = baseHost.includes(':generateContent')
+    ? `${baseHost}${baseHost.includes('?') ? '&' : '?'}key=${encodeURIComponent(trimmedKey)}`
+    : `${baseHost}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(
+        trimmedKey,
+      )}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            {
+              inline_data: {
+                mime_type: 'application/pdf',
+                data: cleanBase64,
+              },
+            },
+            { text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${filename || 'document.pdf'}` },
+          ],
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: 0.2,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const errJson = (await response.json()) as { error?: { message?: string } };
+      detail = errJson.error?.message || '';
+    } catch {
+      detail = '';
+    }
+    throw new Error(
+      detail
+        ? `AI API 呼叫失敗（HTTP ${response.status}）：${detail}`
+        : `AI API 呼叫失敗（HTTP ${response.status}），請檢查您的 API Key 與設定。`,
+    );
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!rawText) {
+    throw new Error('AI 未回傳有效結構文字，請稍後再試。');
+  }
+
+  return {
+    ok: true,
+    source: 'gemini-ai',
+    model,
+    outline: parseAiOutlineJson(rawText, filename),
+  };
+}
+
+/**
+ * Provider-agnostic browser AI PDF-to-MindMap caller.
+ * Automatically supports:
+ * - Google Gemini (AIza...): native multimodal PDF
+ * - Anthropic Claude (sk-ant-...): native PDF document block
+ * - OpenAI, OpenRouter, DeepSeek, Groq, xAI, Ollama, or any OpenAI-compatible API endpoint
+ */
+export async function callUniversalAiPdfDirect(
+  req: UniversalAiPdfRequest,
+): Promise<AiPdfParseResult> {
+  const apiKey = req.apiKey.trim();
+  const baseUrl = (req.baseUrl || '').trim();
+  const customModel = (req.model || '').trim();
+  if (!apiKey && !baseUrl) {
+    throw new Error('請先設定 AI API Key。');
+  }
+
+  const provider = detectAiProvider(apiKey, baseUrl);
+
+  if (provider === 'gemini') {
+    return callGeminiPdfDirect(req.pdfBase64, req.filename, apiKey, customModel, baseUrl);
+  }
+
+  if (provider === 'anthropic') {
+    const model = customModel || 'claude-sonnet-4-20250514';
+    const cleanBase64 = req.pdfBase64.replace(/^data:application\/pdf;base64,/, '').trim();
+    const endpoint = baseUrl
+      ? baseUrl.endsWith('/messages')
+        ? baseUrl
+        : `${baseUrl.replace(/\/+$/, '')}/messages`
+      : 'https://api.anthropic.com/v1/messages';
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 2048,
+        temperature: 0.2,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'document',
+                source: {
+                  type: 'base64',
+                  media_type: 'application/pdf',
+                  data: cleanBase64,
+                },
+              },
+              {
+                type: 'text',
+                text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}`,
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    if (!response.ok) {
+      const detail = await parseErrorMessage(response, `HTTP ${response.status}`);
+      throw new Error(`AI API 呼叫失敗（${detail}）`);
+    }
+
+    const data = (await response.json()) as {
+      content?: Array<{ type?: string; text?: string }>;
+    };
+    const rawText = data.content?.find((item) => typeof item.text === 'string')?.text;
+    if (!rawText) {
+      throw new Error('AI 未回傳有效結構文字，請稍後再試。');
+    }
+
+    return {
+      ok: true,
+      source: 'gemini-ai',
+      model,
+      outline: parseAiOutlineJson(rawText, req.filename),
+    };
+  }
+
+  // OpenAI-compatible (OpenAI, OpenRouter, DeepSeek, Groq, xAI, Ollama, custom proxy)
+  const isOpenRouter = !baseUrl && apiKey.startsWith('sk-or-');
+  const resolvedBase = (
+    baseUrl || (isOpenRouter ? 'https://openrouter.ai/api/v1' : 'https://api.openai.com/v1')
+  ).replace(/\/+$/, '');
+  const endpoint = resolvedBase.endsWith('/chat/completions')
+    ? resolvedBase
+    : `${resolvedBase}/chat/completions`;
+  const model = customModel || (isOpenRouter ? 'google/gemini-2.5-flash' : 'gpt-4o-mini');
+
+  const textBody = (req.extractedText || '').trim().slice(0, 28000);
+  if (!textBody) {
+    throw new Error(
+      '此份 PDF 為純圖片掃描檔，未能擷取文字層；若使用 OpenAI 相容文字接口請上傳含文字層 PDF，或改用支援原生 PDF 的 Gemini / Claude API。',
+    );
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model,
+      temperature: 0.2,
+      messages: [
+        { role: 'system', content: PDF_MINDMAP_SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content: `請根據以下 PDF（檔名：${req.filename || 'document.pdf'}）擷取的內文，回傳純 JSON 心智圖結構：\n\n${textBody}`,
+        },
+      ],
+    }),
+  });
+
+  if (!response.ok) {
+    const detail = await parseErrorMessage(response, `HTTP ${response.status}`);
+    throw new Error(`AI API 呼叫失敗（${detail}）`);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const rawText = data.choices?.[0]?.message?.content;
+  if (!rawText) {
+    throw new Error('AI 未回傳有效結構文字，請稍後再試。');
+  }
+
+  return {
+    ok: true,
+    source: 'gemini-ai',
+    model,
+    outline: parseAiOutlineJson(rawText, req.filename),
+  };
+}
+
+/**
+ * Real Backend WebSocket Client with auto-reconnect and automatic room rejoin.
+ */
+export function createBackendRealtimeConnection(
+  customServerUrl: string,
+  token: string,
+  clientId: string,
+  onEvent: (event: CollabRealtimeEvent) => void,
+): RealtimeConnectionHandle {
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: number | null = null;
+  let pingTimer: number | null = null;
+  let currentGroupId: string | null = null;
+  let currentSubjectId: string | null = null;
+
+  const sendRaw = (payload: Record<string, unknown>) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    const url = resolveWsUrl(customServerUrl, token, clientId);
+    if (!url) return;
+
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = () => {
+      reconnectAttempt = 0;
+      onEvent({ type: 'CONNECTED' });
+      if (currentGroupId) {
+        sendRaw({
+          type: 'JOIN_ROOM',
+          groupId: currentGroupId,
+          subjectId: currentSubjectId,
+        });
+      }
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      pingTimer = window.setInterval(() => {
+        sendRaw({ type: 'PING' });
+      }, 25000);
+    };
+
+    ws.onmessage = (event) => {
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(String(event.data)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (data.type === 'ROOM_PRESENCE' && typeof data.groupId === 'string') {
+        onEvent({
+          type: 'ROOM_PRESENCE',
+          groupId: data.groupId,
+          members: Array.isArray(data.members) ? (data.members as CollaboratorPresence[]) : [],
+          onlineCount: Number(data.onlineCount || 0),
+        });
+      } else if (data.type === 'REMOTE_CURSOR' && typeof data.userId === 'string') {
+        onEvent({
+          type: 'REMOTE_CURSOR',
+          cursor: {
+            userId: data.userId,
+            name: String(data.name || '共讀書友'),
+            sealChar: String(data.sealChar || '墨'),
+            accentToken: (data.accentToken as RemoteCursor['accentToken']) || 'mineral-cyan',
+            groupId: String(data.groupId || ''),
+            subjectId: String(data.subjectId || ''),
+            x: Number(data.x || 0),
+            y: Number(data.y || 0),
+            updatedAt: Number(data.updatedAt || Date.now()),
+          },
+        });
+      } else if (data.type === 'CURSOR_LEAVE' && typeof data.userId === 'string') {
+        onEvent({
+          type: 'CURSOR_LEAVE',
+          userId: data.userId,
+          groupId: typeof data.groupId === 'string' ? data.groupId : undefined,
+          subjectId: typeof data.subjectId === 'string' ? data.subjectId : undefined,
+        });
+      } else if (
+        data.type === 'MINDMAP_UPDATED' &&
+        typeof data.groupId === 'string' &&
+        typeof data.subjectId === 'string' &&
+        data.mindMap
+      ) {
+        onEvent({
+          type: 'MINDMAP_UPDATED',
+          groupId: data.groupId,
+          subjectId: data.subjectId,
+          mindMap: data.mindMap as SubjectMindMap,
+          updatedAt: Number(data.updatedAt || Date.now()),
+          updatedBy: data.updatedBy as {
+            readonly id: string;
+            readonly name: string;
+            readonly sealChar: string;
+          } | undefined,
+        });
+      } else if (
+        data.type === 'SUBJECT_ADDED' &&
+        typeof data.groupId === 'string' &&
+        data.subject
+      ) {
+        onEvent({
+          type: 'SUBJECT_ADDED',
+          groupId: data.groupId,
+          subject: data.subject as SubjectIsland,
+        });
+      } else if (data.type === 'GROUP_UPDATED' && data.group) {
+        onEvent({
+          type: 'GROUP_UPDATED',
+          group: data.group as StudyGroup,
+        });
+      } else if (
+        data.type === 'MINDMAP_ACK' &&
+        typeof data.groupId === 'string' &&
+        typeof data.subjectId === 'string'
+      ) {
+        onEvent({
+          type: 'MINDMAP_ACK',
+          groupId: data.groupId,
+          subjectId: data.subjectId,
+          updatedAt: Number(data.updatedAt || Date.now()),
+        });
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      onEvent({ type: 'DISCONNECTED' });
+      // Do not auto-reconnect on explicit logout or unauthorized token
+      if (!closed && ev.code !== 4001 && ev.code !== 4002) {
+        scheduleReconnect();
+      }
+    };
+
+    ws.onerror = () => {
+      // onclose handles reconnect
+    };
+  };
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    const delay = Math.min(12000, 1000 * Math.pow(2, reconnectAttempt));
+    reconnectAttempt += 1;
+    reconnectTimer = window.setTimeout(connect, delay);
+  };
+
+  connect();
+
+  return {
+    joinRoom(groupId, subjectId) {
+      currentGroupId = groupId;
+      currentSubjectId = subjectId;
+      sendRaw({ type: 'JOIN_ROOM', groupId, subjectId });
+    },
+    sendCursor(groupId, subjectId, x, y) {
+      sendRaw({ type: 'CURSOR_MOVE', groupId, subjectId, x, y });
+    },
+    sendMindMapPatch(groupId, subjectId, mindMap) {
+      sendRaw({ type: 'MINDMAP_PATCH', groupId, subjectId, mindMap });
+    },
+    close() {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      if (ws) {
+        try {
+          ws.close(1000, 'Client disconnect');
+        } catch {
+          // ignore
+        }
+        ws = null;
+      }
+    },
+  };
+}
+
+// =============================================================================
+// Optional Serverless Supabase Adapter (GoTrue + PostgREST + Phoenix Realtime)
+// =============================================================================
+
+function normalizeSupabaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+function supabaseHeaders(anonKey: string, token?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: anonKey.trim(),
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function mapSupabaseUser(
+  rawUser: Record<string, unknown>,
+  token: string,
+  refreshToken?: string,
+): AuthUser {
+  const meta = (rawUser.user_metadata as Record<string, unknown> | undefined) ?? {};
+  const email = String(rawUser.email || '');
+  const displayName = String(meta.display_name || email.split('@')[0] || '書生').slice(0, 20);
+  const sealChar = Array.from(String(meta.seal_char || displayName || '卷'))[0] || '卷';
+  const accentToken =
+    (meta.accent_token as AuthUser['accentToken']) || 'cinnabar';
+  return {
+    id: String(rawUser.id || ''),
+    email,
+    displayName,
+    sealChar,
+    accentToken,
+    token,
+    ...(refreshToken ? { refreshToken } : {}),
+  };
+}
+
+/**
+ * Verifies Supabase Project URL, Anon Key, Auth reachability, and whether
+ * `study_groups` / `study_subjects` tables from supabase-schema.sql exist.
+ */
+export async function testSupabaseConnection(
+  supabaseUrl: string,
+  anonKey: string,
+): Promise<SupabaseTestResult> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const cleanKey = anonKey.trim();
+  if (!base || !cleanKey) {
+    return {
+      ok: false,
+      tablesReady: false,
+      message: '請先填入 Supabase Project URL 與 Anon Public Key。',
+    };
+  }
+  try {
+    const authRes = await fetch(`${base}/auth/v1/settings`, {
+      method: 'GET',
+      headers: supabaseHeaders(cleanKey),
+    });
+    if (!authRes.ok) {
+      const detail = await parseErrorMessage(authRes, '無法驗證 Supabase Anon Key');
+      return {
+        ok: false,
+        tablesReady: false,
+        message: `Supabase 連線驗證失敗：${detail}`,
+      };
+    }
+
+    let emailConfirmEnabled: boolean | undefined;
+    try {
+      const settings = (await authRes.json()) as { mailer_autoconfirm?: boolean };
+      if (typeof settings.mailer_autoconfirm === 'boolean') {
+        emailConfirmEnabled = !settings.mailer_autoconfirm;
+      }
+    } catch {
+      // Ignore settings JSON parsing issues
+    }
+
+    const tableRes = await fetch(`${base}/rest/v1/study_groups?select=id&limit=1`, {
+      method: 'GET',
+      headers: supabaseHeaders(cleanKey),
+    });
+
+    if (tableRes.ok) {
+      const confirmHint =
+        emailConfirmEnabled === true
+          ? '（提示：專案目前開啟信箱驗證，註冊後需收信確認或於 Authentication → Providers → Email 關閉 Confirm Email）'
+          : '';
+      return {
+        ok: true,
+        tablesReady: true,
+        emailConfirmEnabled,
+        message: `Supabase 連線與資料表皆已就緒，可直接註冊／登入啟用多人即時共編！${confirmHint}`,
+      };
+    }
+
+    const tableText = await tableRes.text().catch(() => '');
+    const missingTable =
+      tableRes.status === 404 ||
+      tableText.includes('42P01') ||
+      tableText.includes('PGRST205') ||
+      tableText.toLowerCase().includes('does not exist') ||
+      tableText.toLowerCase().includes('could not find the table');
+
+    if (missingTable) {
+      return {
+        ok: true,
+        tablesReady: false,
+        emailConfirmEnabled,
+        message:
+          '已成功連上 Supabase，但尚未建立「偷卷不揪」資料表！請點擊下方「一鍵複製 SQL」並貼到 Supabase SQL Editor 執行。',
+      };
+    }
+
+    return {
+      ok: true,
+      tablesReady: true,
+      emailConfirmEnabled,
+      message: '已成功連上 Supabase 專案，可直接註冊或登入帳號！',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '網路無法連線至 Supabase';
+    return {
+      ok: false,
+      tablesReady: false,
+      message: `連線失敗（請確認 Project URL 格式如 https://xxxxx.supabase.co）：${msg}`,
+    };
+  }
+}
+
+interface SupabaseGroupRow {
+  readonly id: string;
+  readonly code: string;
+  readonly name: string;
+  readonly seal_text: string;
+  readonly created_at: number;
+}
+
+interface SupabaseMemberRow {
+  readonly group_id: string;
+  readonly user_id: string;
+  readonly display_name: string;
+  readonly seal_char: string;
+  readonly accent_token: CollaboratorPresence['accentToken'];
+  readonly joined_at: number;
+}
+
+interface SupabaseSubjectRow {
+  readonly id: string;
+  readonly group_id: string;
+  readonly name: string;
+  readonly variant_index: number;
+  readonly pos_x: number;
+  readonly pos_y: number;
+  readonly mind_map_json: SubjectMindMap;
+  readonly created_at: number;
+  readonly updated_at: number;
+}
+
+async function fetchSupabaseGroups(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+): Promise<readonly StudyGroup[]> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const headers = supabaseHeaders(anonKey, token);
+
+  const [groupsRes, membersRes, subjectsRes] = await Promise.all([
+    fetch(`${base}/rest/v1/study_groups?select=*&order=created_at.asc`, { headers }),
+    fetch(`${base}/rest/v1/study_group_members?select=*&order=joined_at.asc`, { headers }),
+    fetch(`${base}/rest/v1/study_subjects?select=*&order=created_at.asc`, { headers }),
+  ]);
+
+  if (!groupsRes.ok) {
+    throw new Error(await parseErrorMessage(groupsRes, '無法讀取 Supabase 書院群組，請確認已執行建表 SQL'));
+  }
+
+  const groupRows = (await groupsRes.json()) as SupabaseGroupRow[];
+  const memberRows = membersRes.ok ? ((await membersRes.json()) as SupabaseMemberRow[]) : [];
+  const subjectRows = subjectsRes.ok ? ((await subjectsRes.json()) as SupabaseSubjectRow[]) : [];
+
+  return groupRows.map((g) => ({
+    id: g.id,
+    code: g.code,
+    name: g.name,
+    isEmpty: false,
+    sealText: g.seal_text,
+    createdAt: Number(g.created_at || Date.now()),
+    members: memberRows
+      .filter((m) => m.group_id === g.id)
+      .map((m) => ({
+        id: m.user_id,
+        name: m.display_name,
+        sealChar: m.seal_char,
+        accentToken: m.accent_token || 'mineral-cyan',
+        lastSeen: Number(m.joined_at || Date.now()),
+      })),
+    subjects: subjectRows
+      .filter((s) => s.group_id === g.id)
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        variantIndex: Number(s.variant_index || 0),
+        position: { x: Number(s.pos_x || 50), y: Number(s.pos_y || 46) },
+        createdAt: Number(s.created_at || Date.now()),
+        updatedAt: Number(s.updated_at || Date.now()),
+        mindMap: s.mind_map_json || createBlankSubjectMindMap(),
+      })),
+  }));
+}
+
+export async function supabaseRegister(
+  supabaseUrl: string,
+  anonKey: string,
+  payload: {
+    readonly email: string;
+    readonly password: string;
+    readonly displayName: string;
+    readonly sealChar: string;
+  },
+): Promise<AuthSessionPayload> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!base || !anonKey.trim()) {
+    throw new Error('請先填寫 Supabase Project URL 與 Anon Key。');
+  }
+  const res = await fetch(`${base}/auth/v1/signup`, {
+    method: 'POST',
+    headers: supabaseHeaders(anonKey),
+    body: JSON.stringify({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+      data: {
+        display_name: payload.displayName.trim() || '書生',
+        seal_char: Array.from(payload.sealChar.trim() || '卷')[0] || '卷',
+        accent_token: 'cinnabar',
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, 'Supabase 註冊失敗'));
+  }
+  const data = (await res.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+    user?: Record<string, unknown>;
+  };
+  if (!data.access_token || !data.user) {
+    throw new Error('已送出驗證信，請至信箱點擊確認連結後再登入（或在 Supabase Auth → Providers → Email 關閉 Confirm Email）。');
+  }
+  const user = mapSupabaseUser(data.user, data.access_token, data.refresh_token);
+  const groups = await fetchSupabaseGroups(base, anonKey, data.access_token);
+  return { token: data.access_token, user, groups };
+}
+
+export async function supabaseLogin(
+  supabaseUrl: string,
+  anonKey: string,
+  payload: { readonly email: string; readonly password: string },
+): Promise<AuthSessionPayload> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!base || !anonKey.trim()) {
+    throw new Error('請先填寫 Supabase Project URL 與 Anon Key。');
+  }
+  const res = await fetch(`${base}/auth/v1/token?grant_type=password`, {
+    method: 'POST',
+    headers: supabaseHeaders(anonKey),
+    body: JSON.stringify({
+      email: payload.email.trim().toLowerCase(),
+      password: payload.password,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, 'Supabase 登入失敗'));
+  }
+  const data = (await res.json()) as {
+    access_token: string;
+    refresh_token?: string;
+    user: Record<string, unknown>;
+  };
+  const user = mapSupabaseUser(data.user, data.access_token, data.refresh_token);
+  const groups = await fetchSupabaseGroups(base, anonKey, data.access_token);
+  return { token: data.access_token, user, groups };
+}
+
+async function supabaseRefreshSession(
+  supabaseUrl: string,
+  anonKey: string,
+  refreshToken: string,
+): Promise<AuthSessionPayload> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const res = await fetch(`${base}/auth/v1/token?grant_type=refresh_token`, {
+    method: 'POST',
+    headers: supabaseHeaders(anonKey),
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  });
+  if (!res.ok) {
+    const err = new Error(await parseErrorMessage(res, 'Supabase 憑證已過期')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+  const data = (await res.json()) as {
+    access_token: string;
+    refresh_token?: string;
+    user: Record<string, unknown>;
+  };
+  const user = mapSupabaseUser(
+    data.user,
+    data.access_token,
+    data.refresh_token ?? refreshToken,
+  );
+  const groups = await fetchSupabaseGroups(base, anonKey, data.access_token);
+  return { token: data.access_token, user, groups };
+}
+
+export async function supabaseGetMe(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+  refreshToken?: string,
+): Promise<{ readonly user: AuthUser; readonly groups: readonly StudyGroup[] }> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const res = await fetch(`${base}/auth/v1/user`, {
+    method: 'GET',
+    headers: supabaseHeaders(anonKey, token),
+  });
+  if (!res.ok) {
+    if (res.status === 401 && refreshToken) {
+      const refreshed = await supabaseRefreshSession(base, anonKey, refreshToken);
+      return { user: refreshed.user, groups: refreshed.groups };
+    }
+    const err = new Error(await parseErrorMessage(res, 'Supabase 憑證失效')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
+  }
+  const rawUser = (await res.json()) as Record<string, unknown>;
+  const user = mapSupabaseUser(rawUser, token, refreshToken);
+  const groups = await fetchSupabaseGroups(base, anonKey, token);
+  return { user, groups };
+}
+
+export async function supabaseLogout(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+): Promise<void> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!base || !anonKey.trim()) return;
+  await fetch(`${base}/auth/v1/logout`, {
+    method: 'POST',
+    headers: supabaseHeaders(anonKey, token),
+  }).catch(() => undefined);
+}
+
+export async function supabaseCreateGroup(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  payload: { readonly id: string; readonly code: string; readonly name: string; readonly sealText: string },
+): Promise<StudyGroup> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const headers = { ...supabaseHeaders(anonKey, user.token), Prefer: 'return=representation' };
+  const now = Date.now();
+  const groupRes = await fetch(`${base}/rest/v1/study_groups`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      id: payload.id,
+      code: payload.code,
+      name: payload.name,
+      seal_text: payload.sealText,
+      owner_id: user.id,
+      created_at: now,
+    }),
+  });
+  if (!groupRes.ok) {
+    throw new Error(await parseErrorMessage(groupRes, '建立 Supabase 群組失敗'));
+  }
+
+  const memberRes = await fetch(`${base}/rest/v1/study_group_members`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      group_id: payload.id,
+      user_id: user.id,
+      display_name: user.displayName,
+      seal_char: user.sealChar,
+      accent_token: user.accentToken,
+      joined_at: now,
+    }),
+  });
+  if (!memberRes.ok) {
+    throw new Error(await parseErrorMessage(memberRes, '寫入群組成員紀錄失敗'));
+  }
+
+  return {
+    id: payload.id,
+    code: payload.code,
+    name: payload.name,
+    isEmpty: false,
+    sealText: payload.sealText,
+    createdAt: now,
+    members: [
+      {
+        id: user.id,
+        name: user.displayName,
+        sealChar: user.sealChar,
+        accentToken: user.accentToken,
+        lastSeen: now,
+      },
+    ],
+    subjects: [],
+  };
+}
+
+export async function supabaseJoinGroup(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  code: string,
+): Promise<StudyGroup> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const rpcRes = await fetch(`${base}/rest/v1/rpc/join_study_group_by_code`, {
+    method: 'POST',
+    headers: supabaseHeaders(anonKey, user.token),
+    body: JSON.stringify({
+      p_code: code.trim().toUpperCase(),
+      p_display_name: user.displayName,
+      p_seal_char: user.sealChar,
+      p_accent_token: user.accentToken,
+    }),
+  });
+  if (!rpcRes.ok) {
+    throw new Error(await parseErrorMessage(rpcRes, '無法透過代碼加入 Supabase 群組'));
+  }
+  const groupId = (await rpcRes.json()) as string | null;
+  if (!groupId) {
+    throw new Error(`找不到代碼「${code.trim().toUpperCase()}」的共讀群組。`);
+  }
+  const groups = await fetchSupabaseGroups(base, anonKey, user.token);
+  const found = groups.find((g) => g.id === groupId);
+  if (!found) {
+    throw new Error('已加入群組但無法讀取群組內容。');
+  }
+  return found;
+}
+
+export async function supabaseAddSubject(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+  groupId: string,
+  subject: SubjectIsland,
+): Promise<SubjectIsland> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const slot = subject.position || ISLAND_SLOTS[0];
+  const res = await fetch(`${base}/rest/v1/study_subjects`, {
+    method: 'POST',
+    headers: { ...supabaseHeaders(anonKey, token), Prefer: 'return=representation' },
+    body: JSON.stringify({
+      id: subject.id,
+      group_id: groupId,
+      name: subject.name,
+      variant_index: subject.variantIndex,
+      pos_x: slot.x,
+      pos_y: slot.y,
+      mind_map_json: subject.mindMap,
+      created_at: subject.createdAt,
+      updated_at: subject.updatedAt,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '新增 Supabase 科目失敗'));
+  }
+  return subject;
+}
+
+export async function supabaseSaveMindMap(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+  groupId: string,
+  subjectId: string,
+  mindMap: SubjectMindMap,
+  keepalive = false,
+): Promise<{ readonly updatedAt: number }> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const updatedAt = Date.now();
+  const res = await fetch(
+    `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}&group_id=eq.${encodeURIComponent(groupId)}`,
+    {
+      method: 'PATCH',
+      headers: supabaseHeaders(anonKey, token),
+      keepalive,
+      body: JSON.stringify({
+        mind_map_json: mindMap,
+        updated_at: updatedAt,
+      }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, '儲存 Supabase 心智圖失敗'));
+  }
+  return { updatedAt };
+}
+
+/**
+ * Native Phoenix WebSocket Realtime connection for Supabase Broadcast, Presence, and Postgres Changes.
+ */
+export function createSupabaseRealtimeConnection(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  onEvent: (event: CollabRealtimeEvent) => void,
+): RealtimeConnectionHandle {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const wsUrl = `${base.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')}/realtime/v1/websocket?apikey=${encodeURIComponent(
+    anonKey.trim(),
+  )}&vsn=1.0.0`;
+
+  let ws: WebSocket | null = null;
+  let closed = false;
+  let refCounter = 1;
+  let heartbeatTimer: number | null = null;
+  let reconnectTimer: number | null = null;
+  let currentGroupId: string | null = null;
+  let currentSubjectId: string | null = null;
+  let joinedTopic: string | null = null;
+  const presenceByKey = new Map<string, CollaboratorPresence>();
+
+  const nextRef = () => String(refCounter++);
+
+  const sendPhoenix = (topic: string, event: string, payload: Record<string, unknown>) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ topic, event, payload, ref: nextRef() }));
+    }
+  };
+
+  const emitPresence = () => {
+    if (!currentGroupId) return;
+    const members = Array.from(presenceByKey.values());
+    onEvent({
+      type: 'ROOM_PRESENCE',
+      groupId: currentGroupId,
+      members,
+      onlineCount: members.length,
+    });
+  };
+
+  const extractPresenceMeta = (
+    key: string,
+    entry: { metas?: Array<Record<string, unknown>> },
+  ): CollaboratorPresence | null => {
+    const meta = entry?.metas?.[0];
+    if (!meta) return null;
+    return {
+      id: String(meta.id || key),
+      name: String(meta.name || '共讀書友'),
+      sealChar: String(meta.sealChar || '墨'),
+      accentToken: (meta.accentToken as CollaboratorPresence['accentToken']) || 'mineral-cyan',
+      activeSubjectId:
+        typeof meta.activeSubjectId === 'string' ? meta.activeSubjectId : undefined,
+      lastSeen: Number(meta.onlineAt || Date.now()),
+    };
+  };
+
+  const trackSelfPresence = () => {
+    if (!joinedTopic || !currentGroupId) return;
+    sendPhoenix(joinedTopic, 'presence', {
+      type: 'presence',
+      event: 'track',
+      payload: {
+        id: user.id,
+        name: user.displayName,
+        sealChar: user.sealChar,
+        accentToken: user.accentToken,
+        activeSubjectId: currentSubjectId ?? undefined,
+        onlineAt: Date.now(),
+      },
+    });
+  };
+
+  const subscribeGroupTopic = (groupId: string | null) => {
+    if (joinedTopic && joinedTopic !== (groupId ? `realtime:toujuan:${groupId}` : null)) {
+      sendPhoenix(joinedTopic, 'phx_leave', {});
+      joinedTopic = null;
+      presenceByKey.clear();
+    }
+    if (!groupId || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const topic = `realtime:toujuan:${groupId}`;
+    if (joinedTopic === topic) {
+      trackSelfPresence();
+      return;
+    }
+    joinedTopic = topic;
+    presenceByKey.clear();
+    sendPhoenix(topic, 'phx_join', {
+      config: {
+        broadcast: { self: false },
+        presence: { key: user.id },
+        postgres_changes: [
+          {
+            event: '*',
+            schema: 'public',
+            table: 'study_subjects',
+            filter: `group_id=eq.${groupId}`,
+          },
+        ],
+      },
+      access_token: user.token,
+    });
+  };
+
+  const connect = () => {
+    if (closed) return;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      return;
+    }
+
+    ws.onopen = () => {
+      onEvent({ type: 'CONNECTED' });
+      if (currentGroupId) {
+        subscribeGroupTopic(currentGroupId);
+      }
+      if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
+      heartbeatTimer = window.setInterval(() => {
+        sendPhoenix('phoenix', 'heartbeat', {});
+      }, 25000);
+    };
+
+    ws.onmessage = (ev) => {
+      let frame: { topic?: string; event?: string; payload?: Record<string, unknown> };
+      try {
+        frame = JSON.parse(String(ev.data)) as typeof frame;
+      } catch {
+        return;
+      }
+
+      if (frame.event === 'phx_reply' && frame.topic === joinedTopic && frame.payload?.status === 'ok') {
+        trackSelfPresence();
+        return;
+      }
+
+      if (frame.event === 'presence_state' && frame.payload) {
+        presenceByKey.clear();
+        for (const [key, value] of Object.entries(frame.payload)) {
+          const parsed = extractPresenceMeta(
+            key,
+            value as { metas?: Array<Record<string, unknown>> },
+          );
+          if (parsed) presenceByKey.set(key, parsed);
+        }
+        emitPresence();
+        return;
+      }
+
+      if (frame.event === 'presence_diff' && frame.payload) {
+        const joins = (frame.payload.joins as Record<string, { metas?: Array<Record<string, unknown>> }>) ?? {};
+        const leaves = (frame.payload.leaves as Record<string, { metas?: Array<Record<string, unknown>> }>) ?? {};
+        for (const key of Object.keys(leaves)) {
+          presenceByKey.delete(key);
+          onEvent({ type: 'CURSOR_LEAVE', userId: key });
+        }
+        for (const [key, value] of Object.entries(joins)) {
+          const parsed = extractPresenceMeta(key, value);
+          if (parsed) presenceByKey.set(key, parsed);
+        }
+        emitPresence();
+        return;
+      }
+
+      if (frame.event === 'broadcast' && frame.payload) {
+        const innerEvent = frame.payload.event;
+        const innerPayload = frame.payload.payload as Record<string, unknown> | undefined;
+        if (innerEvent === 'cursor_move' && innerPayload && typeof innerPayload.userId === 'string') {
+          onEvent({
+            type: 'REMOTE_CURSOR',
+            cursor: {
+              userId: innerPayload.userId,
+              name: String(innerPayload.name || '共讀書友'),
+              sealChar: String(innerPayload.sealChar || '墨'),
+              accentToken: (innerPayload.accentToken as RemoteCursor['accentToken']) || 'mineral-cyan',
+              groupId: String(innerPayload.groupId || ''),
+              subjectId: String(innerPayload.subjectId || ''),
+              x: Number(innerPayload.x || 0),
+              y: Number(innerPayload.y || 0),
+              updatedAt: Number(innerPayload.updatedAt || Date.now()),
+            },
+          });
+        } else if (innerEvent === 'mindmap_patch' && innerPayload && innerPayload.mindMap) {
+          onEvent({
+            type: 'MINDMAP_UPDATED',
+            groupId: String(innerPayload.groupId || ''),
+            subjectId: String(innerPayload.subjectId || ''),
+            mindMap: innerPayload.mindMap as SubjectMindMap,
+            updatedAt: Number(innerPayload.updatedAt || Date.now()),
+          });
+        }
+      } else if (frame.event === 'postgres_changes' && frame.payload) {
+        const data = (frame.payload.data as Record<string, unknown> | undefined) ?? {};
+        const record = data.record as SupabaseSubjectRow | undefined;
+        if (record && record.id && record.group_id) {
+          if (data.type === 'INSERT') {
+            onEvent({
+              type: 'SUBJECT_ADDED',
+              groupId: record.group_id,
+              subject: {
+                id: record.id,
+                name: record.name,
+                variantIndex: Number(record.variant_index || 0),
+                position: { x: Number(record.pos_x || 50), y: Number(record.pos_y || 46) },
+                createdAt: Number(record.created_at || Date.now()),
+                updatedAt: Number(record.updated_at || Date.now()),
+                mindMap: record.mind_map_json || createBlankSubjectMindMap(),
+              },
+            });
+          } else if (data.type === 'UPDATE' && record.mind_map_json) {
+            onEvent({
+              type: 'MINDMAP_UPDATED',
+              groupId: record.group_id,
+              subjectId: record.id,
+              mindMap: record.mind_map_json,
+              updatedAt: Number(record.updated_at || Date.now()),
+            });
+          }
+        }
+      }
+    };
+
+    ws.onclose = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      presenceByKey.clear();
+      onEvent({ type: 'DISCONNECTED' });
+      if (!closed) {
+        reconnectTimer = window.setTimeout(connect, 3500);
+      }
+    };
+  };
+
+  connect();
+
+  return {
+    joinRoom(groupId, subjectId) {
+      currentGroupId = groupId;
+      currentSubjectId = subjectId;
+      subscribeGroupTopic(groupId);
+    },
+    sendCursor(groupId, subjectId, x, y) {
+      if (!joinedTopic || currentGroupId !== groupId) return;
+      sendPhoenix(joinedTopic, 'broadcast', {
+        type: 'broadcast',
+        event: 'cursor_move',
+        payload: {
+          userId: user.id,
+          name: user.displayName,
+          sealChar: user.sealChar,
+          accentToken: user.accentToken,
+          groupId,
+          subjectId: subjectId || currentSubjectId,
+          x,
+          y,
+          updatedAt: Date.now(),
+        },
+      });
+    },
+    sendMindMapPatch(groupId, subjectId, mindMap) {
+      if (!joinedTopic || currentGroupId !== groupId) return;
+      sendPhoenix(joinedTopic, 'broadcast', {
+        type: 'broadcast',
+        event: 'mindmap_patch',
+        payload: {
+          groupId,
+          subjectId,
+          mindMap,
+          updatedAt: Date.now(),
+        },
+      });
+    },
+    close() {
+      closed = true;
+      if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        ws = null;
+      }
+    },
+  };
+}

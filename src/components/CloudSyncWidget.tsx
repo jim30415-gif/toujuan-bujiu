@@ -1,0 +1,1222 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import {
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  HardDrive,
+  KeyRound,
+  Link2,
+  LogIn,
+  LogOut,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Unlink,
+  UploadCloud,
+  UserPlus,
+  Users,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { APP_COPY } from '../data/mockData';
+import type { BindDriveOutcome } from '../services/cloudDriveService';
+import { isLocalFolderPickerSupported } from '../services/cloudDriveService';
+import { SUPABASE_SCHEMA_SQL } from '../services/supabaseSchema';
+import type {
+  AuthActionResult,
+  CloudConfigPatch,
+  CloudSyncState,
+  CollaboratorPresence,
+  SupabaseTestResult,
+} from '../types';
+
+export interface CloudSyncWidgetProps {
+  readonly cloud: CloudSyncState;
+  readonly onToggleCloud: () => void;
+  readonly onTriggerCloudSync: () => void;
+  readonly onToggleDemoCollab: () => void;
+  readonly onExportBackup: () => void;
+  readonly onAuthRegister?: (
+    email: string,
+    password: string,
+    displayName: string,
+    sealChar: string,
+  ) => Promise<AuthActionResult>;
+  readonly onAuthLogin?: (email: string, password: string) => Promise<AuthActionResult>;
+  readonly onAuthLogout?: () => Promise<void>;
+  readonly onSaveCloudConfig?: (patch: CloudConfigPatch) => void;
+  readonly onTestSupabase?: (url: string, anonKey: string) => Promise<SupabaseTestResult>;
+  readonly onBindLocalFolder?: () => Promise<BindDriveOutcome>;
+  readonly onReconnectSavedLocalFolder?: () => Promise<BindDriveOutcome>;
+  readonly onBindGoogleDriveOAuth?: (clientId: string) => Promise<BindDriveOutcome>;
+  readonly onBindGoogleDriveToken?: (accessToken: string) => Promise<BindDriveOutcome>;
+  readonly onUnbindDrive?: () => void;
+  readonly onSaveNowToDrive?: () => Promise<{ readonly ok: boolean; readonly error?: string }>;
+  readonly onReloadFromDrive?: () => Promise<{ readonly ok: boolean; readonly error?: string }>;
+  readonly className?: string;
+}
+
+type ModalTab = 'drive' | 'supabase' | 'ai';
+type AuthFormMode = 'login' | 'register';
+
+const SEAL_PRESETS: readonly string[] = ['卷', '墨', '硯', '書'];
+
+function formatSyncTime(timestamp: number | null): string {
+  if (!timestamp) return '尚未備份';
+  try {
+    return new Intl.DateTimeFormat('zh-Hant', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(new Date(timestamp));
+  } catch {
+    return '--:--:--';
+  }
+}
+
+function getSealBadgeClass(token: CollaboratorPresence['accentToken']): string {
+  switch (token) {
+    case 'cinnabar':
+      return 'bg-cinnabar dark:bg-cinnabar-soft text-xuan-elevated';
+    case 'mineral-cyan':
+      return 'bg-mineral-cyan dark:bg-mineral-cyan-soft text-xuan-elevated dark:text-night-ink';
+    case 'pine-jade':
+      return 'bg-pine-jade text-xuan-elevated';
+    case 'gold-radiant':
+      return 'bg-gold-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink';
+  }
+}
+
+export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
+  cloud,
+  onTriggerCloudSync,
+  onAuthRegister,
+  onAuthLogin,
+  onAuthLogout,
+  onSaveCloudConfig,
+  onTestSupabase,
+  onBindLocalFolder,
+  onReconnectSavedLocalFolder,
+  onBindGoogleDriveOAuth,
+  onBindGoogleDriveToken,
+  onUnbindDrive,
+  onSaveNowToDrive,
+  onReloadFromDrive,
+  className = '',
+}) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<ModalTab>('drive');
+  const [authMode, setAuthMode] = useState<AuthFormMode>('login');
+
+  // Tab 1: Personal Cloud Drive backup state
+  const [driveBusy, setDriveBusy] = useState(false);
+  const [driveNotice, setDriveNotice] = useState<string | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [googleClientIdDraft, setGoogleClientIdDraft] = useState(cloud.personalDrive.googleClientId);
+  const [googleTokenDraft, setGoogleTokenDraft] = useState('');
+  const [showTokenLogin, setShowTokenLogin] = useState(false);
+  const [showGoogleToken, setShowGoogleToken] = useState(false);
+
+  // Tab 2: Supabase collab state
+  const [supabaseUrlDraft, setSupabaseUrlDraft] = useState(cloud.supabaseUrl);
+  const [supabaseKeyDraft, setSupabaseKeyDraft] = useState(cloud.supabaseAnonKey);
+  const [showSupabaseKey, setShowSupabaseKey] = useState(false);
+  const [testingSupabase, setTestingSupabase] = useState(false);
+  const [supabaseTestResult, setSupabaseTestResult] = useState<SupabaseTestResult | null>(null);
+  const [copiedSql, setCopiedSql] = useState(false);
+
+  // Supabase Auth form state
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [sealChar, setSealChar] = useState('卷');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSuccess, setAuthSuccess] = useState<string | null>(null);
+
+  // Tab 3: Universal AI API state
+  const [aiKeyDraft, setAiKeyDraft] = useState(cloud.aiApiKey || cloud.geminiApiKey);
+  const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState(cloud.aiApiBaseUrl);
+  const [aiModelDraft, setAiModelDraft] = useState(cloud.aiModel);
+  const [showAiKey, setShowAiKey] = useState(false);
+  const [aiSaved, setAiSaved] = useState(false);
+
+  const reduceMotion = useReducedMotion();
+  const aiSavedTimerRef = useRef<number | null>(null);
+  const sqlCopyTimerRef = useRef<number | null>(null);
+
+  const drive = cloud.personalDrive;
+  const localFolderSupported = isLocalFolderPickerSupported();
+  const isPersonalDriveActive = drive.connected;
+  const isCollabLoggedIn = Boolean(cloud.user && cloud.connected);
+  const isSyncing = cloud.syncStatus === 'syncing' || driveBusy || testingSupabase;
+  const aiReady = Boolean(
+    cloud.aiBackendConfigured || (cloud.aiApiKey || cloud.geminiApiKey).trim() || cloud.aiApiBaseUrl.trim(),
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setGoogleClientIdDraft(cloud.personalDrive.googleClientId);
+    setSupabaseUrlDraft(cloud.supabaseUrl);
+    setSupabaseKeyDraft(cloud.supabaseAnonKey);
+    setAiKeyDraft(cloud.aiApiKey || cloud.geminiApiKey);
+    setAiBaseUrlDraft(cloud.aiApiBaseUrl);
+    setAiModelDraft(cloud.aiModel);
+    setActiveTab(cloud.mode === 'supabase' && !drive.connected ? 'supabase' : 'drive');
+    setAuthError(null);
+    setAuthSuccess(null);
+    setDriveError(null);
+    setDriveNotice(null);
+    setSupabaseTestResult(null);
+    setAiSaved(false);
+    // Sync modal drafts only on open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (aiSavedTimerRef.current !== null) window.clearTimeout(aiSavedTimerRef.current);
+      if (sqlCopyTimerRef.current !== null) window.clearTimeout(sqlCopyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !authLoading && !driveBusy) {
+        setIsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, authLoading, driveBusy]);
+
+  const statusBadgeText = isCollabLoggedIn
+    ? 'Supabase 共編中'
+    : isPersonalDriveActive
+      ? '雲端硬碟已連線'
+      : '本機暫存';
+
+  const statusAriaLabel = `${APP_COPY.cloudModal.title}（${statusBadgeText}）`;
+
+  const triggerDotClass =
+    isPersonalDriveActive || isCollabLoggedIn
+      ? isSyncing
+        ? 'bg-gold-radiant opacity-95'
+        : 'bg-pine-jade opacity-95'
+      : Boolean(cloud.supabaseUrl.trim()) || aiReady
+        ? 'bg-mineral-cyan dark:bg-mineral-cyan-soft opacity-90'
+        : 'border border-ink-mist/70 bg-xuan-paper dark:bg-night-ink opacity-70';
+
+  // ===========================================================================
+  // Tab 1: Personal Cloud Drive Backup Handlers
+  // ===========================================================================
+  const runDriveBind = async (action?: () => Promise<BindDriveOutcome>) => {
+    if (!action) return;
+    setDriveBusy(true);
+    setDriveError(null);
+    setDriveNotice(null);
+    try {
+      const outcome = await action();
+      if (!outcome.ok) {
+        setDriveError(outcome.error);
+        if (outcome.blockedByIframe) {
+          setShowTokenLogin(true);
+        }
+        return;
+      }
+      setDriveNotice(outcome.message);
+      setGoogleTokenDraft('');
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleSaveDriveNow = async () => {
+    if (!onSaveNowToDrive) return;
+    setDriveBusy(true);
+    setDriveError(null);
+    setDriveNotice(null);
+    try {
+      const res = await onSaveNowToDrive();
+      if (res.ok) {
+        setDriveNotice('已將最新筆記資料備份至您的雲端硬碟。');
+      } else {
+        setDriveError(res.error || '備份失敗，請重新確認雲端硬碟連線狀態。');
+      }
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  const handleReloadDrive = async () => {
+    if (!onReloadFromDrive) return;
+    setDriveBusy(true);
+    setDriveError(null);
+    setDriveNotice(null);
+    try {
+      const res = await onReloadFromDrive();
+      if (res.ok) {
+        setDriveNotice('已從您的雲端硬碟還原最新筆記備份。');
+      } else {
+        setDriveError(res.error || '讀取雲端硬碟備份失敗。');
+      }
+    } finally {
+      setDriveBusy(false);
+    }
+  };
+
+  // ===========================================================================
+  // Tab 2: Supabase Collab Handlers
+  // ===========================================================================
+  const handleCopySupabaseSql = async () => {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_SCHEMA_SQL);
+      setCopiedSql(true);
+      if (sqlCopyTimerRef.current !== null) window.clearTimeout(sqlCopyTimerRef.current);
+      sqlCopyTimerRef.current = window.setTimeout(() => {
+        setCopiedSql(false);
+        sqlCopyTimerRef.current = null;
+      }, 2200);
+    } catch {
+      setAuthError('無法自動複製，請查看專案內 server/supabase-schema.sql。');
+    }
+  };
+
+  const handleSaveAndTestSupabase = async () => {
+    const cleanUrl = supabaseUrlDraft.trim();
+    const cleanKey = supabaseKeyDraft.trim();
+    onSaveCloudConfig?.({
+      mode: 'supabase',
+      supabaseUrl: cleanUrl,
+      supabaseAnonKey: cleanKey,
+    });
+    if (!onTestSupabase) return;
+    setTestingSupabase(true);
+    setSupabaseTestResult(null);
+    setAuthError(null);
+    try {
+      const res = await onTestSupabase(cleanUrl, cleanKey);
+      setSupabaseTestResult(res);
+    } finally {
+      setTestingSupabase(false);
+    }
+  };
+
+  const handleAuthSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthError(null);
+    setAuthSuccess(null);
+
+    if (!supabaseUrlDraft.trim() || !supabaseKeyDraft.trim()) {
+      setAuthError('請先填入 Supabase Project URL 與 Anon Key。');
+      return;
+    }
+
+    onSaveCloudConfig?.({
+      mode: 'supabase',
+      supabaseUrl: supabaseUrlDraft.trim(),
+      supabaseAnonKey: supabaseKeyDraft.trim(),
+    });
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !password) {
+      setAuthError('請輸入電子信箱與密碼。');
+      return;
+    }
+
+    if (authMode === 'register' && password.length < 6) {
+      setAuthError('密碼長度至少需要 6 個字元。');
+      return;
+    }
+
+    setAuthLoading(true);
+    try {
+      const result =
+        authMode === 'register'
+          ? await onAuthRegister?.(
+              trimmedEmail,
+              password,
+              displayName.trim() || trimmedEmail.split('@')[0] || '書生',
+              sealChar.trim() || '卷',
+            )
+          : await onAuthLogin?.(trimmedEmail, password);
+
+      if (!result) {
+        setAuthError('尚未連接驗證服務。');
+        return;
+      }
+      if (!result.ok) {
+        setAuthError(result.error || '登入失敗，請檢查帳號密碼與 Supabase 連線設定。');
+        return;
+      }
+      setPassword('');
+      setAuthSuccess(
+        authMode === 'register'
+          ? '帳號已建立，已開啟 Supabase 即時共編。'
+          : '已登入並載入 Supabase 共編書庫。',
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogoutClick = async () => {
+    setAuthLoading(true);
+    setAuthError(null);
+    setAuthSuccess(null);
+    try {
+      await onAuthLogout?.();
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  // ===========================================================================
+  // Tab 3: Universal AI API Handler
+  // ===========================================================================
+  const handleSaveAiSettings = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const cleanKey = aiKeyDraft.trim();
+    onSaveCloudConfig?.({
+      aiApiKey: cleanKey,
+      geminiApiKey: cleanKey,
+      aiApiBaseUrl: aiBaseUrlDraft.trim(),
+      aiModel: aiModelDraft.trim(),
+    });
+    setAiSaved(true);
+    if (aiSavedTimerRef.current !== null) window.clearTimeout(aiSavedTimerRef.current);
+    aiSavedTimerRef.current = window.setTimeout(() => {
+      setAiSaved(false);
+      aiSavedTimerRef.current = null;
+    }, 2000);
+  };
+
+  return (
+    <>
+      {/* Zero-text minimalist ink-outlined drifting cloud trigger */}
+      <button
+        type="button"
+        onClick={() => setIsOpen(true)}
+        aria-label={statusAriaLabel}
+        aria-haspopup="dialog"
+        aria-expanded={isOpen}
+        className={`group relative inline-flex items-center justify-center min-w-[52px] min-h-[48px] p-2 rounded-full tactile-press focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant/70 ${className}`}
+      >
+        <span className="relative inline-flex items-center justify-center">
+          <svg
+            viewBox="0 0 64 38"
+            className="w-12 h-7 sm:w-14 sm:h-8 overflow-visible text-ink-wash/80 dark:text-ink-paper-light/75 group-hover:text-ink-deep dark:group-hover:text-ink-paper-light transition-colors duration-150"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M16.5 29.5H47.5C53.2 29.5 57.5 25.4 57.5 20.2C57.5 15.5 53.9 11.7 49.1 11.1C47.7 6.1 43.1 2.5 37.5 2.5C32.4 2.5 28 5.6 26.2 10.1C24.9 9.5 23.4 9.2 21.8 9.2C16.7 9.2 12.6 13.1 12.2 18C8.3 18.7 5.5 21.8 5.5 25.5C5.5 28 8.3 29.5 16.5 29.5Z"
+              className="fill-ink-wash/5 dark:fill-ink-paper-light/10"
+            />
+            <path
+              d="M14.5 29.2C9.4 29.2 6.2 26.8 6.2 23.5C6.2 20.1 9.1 17.5 12.8 17.2C13.6 12.5 17.6 9.1 22.5 9.1C24.1 9.1 25.6 9.5 26.9 10.2C28.8 5.8 33.1 3 38.1 3C43.8 3 48.5 6.8 49.7 12C54.1 12.7 57.4 16.2 57.4 20.4C57.4 25.2 53.2 29.2 47.6 29.2H22.2"
+              stroke="currentColor"
+              strokeWidth="1.45"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M27.8 22.4C29.4 20.1 32.8 19.8 34.9 21.6C36.6 23.1 36.2 25.8 34.1 26.5"
+              stroke="currentColor"
+              strokeWidth="1.1"
+              strokeLinecap="round"
+              className="opacity-55"
+            />
+            <path
+              d="M19.5 33.2C26.5 33.8 36.5 33.6 44.5 32.8"
+              stroke="currentColor"
+              strokeWidth="1"
+              strokeLinecap="round"
+              className="opacity-35"
+            />
+          </svg>
+
+          <span
+            aria-hidden="true"
+            className={`absolute bottom-0.5 right-0.5 w-2.5 h-2.5 rounded-full transition-opacity duration-200 ${triggerDotClass}`}
+          />
+        </span>
+      </button>
+
+      {/* Streamlined 3-Tab Settings Modal: Cloud Backup | Supabase Collab | Universal AI API */}
+      <AnimatePresence>
+        {isOpen && (
+          <motion.div
+            key="cloud-sync-backdrop"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-night-ink/35 dark:bg-night-ink/65 backdrop-blur-[4px]"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+            onClick={(event) => {
+              if (event.target === event.currentTarget && !authLoading && !driveBusy) {
+                setIsOpen(false);
+              }
+            }}
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="cloud-sync-modal-title"
+              className="relative w-full max-w-[500px] max-h-[88dvh] flex flex-col rounded-2xl bg-xuan-elevated dark:bg-night-slate border border-ink-deep/10 dark:border-ink-paper-light/15 shadow-xuan-float overflow-hidden"
+              initial={{
+                opacity: 0,
+                scale: reduceMotion ? 1 : 0.95,
+                y: reduceMotion ? 0 : 10,
+              }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{
+                opacity: 0,
+                scale: reduceMotion ? 1 : 0.96,
+                y: reduceMotion ? 0 : 6,
+              }}
+              transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+            >
+              {/* Subtle syncing shimmer bar */}
+              <div className="h-1 w-full bg-xuan-warm/80 dark:bg-night-elevated overflow-hidden shrink-0">
+                {(isSyncing || authLoading) && (
+                  <motion.div
+                    className="h-full w-1/2 bg-gradient-to-r from-transparent via-gold-radiant to-mineral-cyan"
+                    initial={{ transform: 'translate3d(-100%, 0, 0)' }}
+                    animate={
+                      reduceMotion
+                        ? { transform: 'translate3d(50%, 0, 0)' }
+                        : {
+                            transform: [
+                              'translate3d(-100%, 0, 0)',
+                              'translate3d(220%, 0, 0)',
+                            ],
+                          }
+                    }
+                    transition={
+                      reduceMotion
+                        ? { duration: 0.15 }
+                        : { duration: 1.1, repeat: Infinity, ease: 'linear' }
+                    }
+                  />
+                )}
+              </div>
+
+              <div className="p-5 space-y-4 overflow-y-auto overscroll-contain">
+                {/* Clean Header */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+                    <h2
+                      id="cloud-sync-modal-title"
+                      className="font-kaiti text-lg sm:text-xl font-semibold tracking-wide text-ink-deep dark:text-ink-paper-light"
+                    >
+                      青雲書庫
+                    </h2>
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${
+                        isPersonalDriveActive || isCollabLoggedIn
+                          ? 'bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border-pine-jade/30'
+                          : 'bg-xuan-warm dark:bg-night-elevated text-ink-wash dark:text-ink-mist border-ink-deep/10 dark:border-ink-paper-light/10'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          isPersonalDriveActive || isCollabLoggedIn ? 'bg-pine-jade' : 'bg-ink-mist'
+                        }`}
+                      />
+                      {statusBadgeText}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsOpen(false)}
+                    disabled={authLoading || driveBusy}
+                    aria-label="關閉視窗"
+                    className="shrink-0 inline-flex items-center justify-center w-9 h-9 -mr-1 rounded-xl text-ink-wash dark:text-ink-paper-light/70 hover:bg-xuan-warm dark:hover:bg-night-elevated hover:text-ink-deep dark:hover:text-ink-paper-light transition-colors duration-150 tactile-press"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {/* 3 Direct Equal Tabs: Cloud Backup | Supabase Collab | AI API */}
+                <div
+                  role="tablist"
+                  aria-label="書庫設定分頁"
+                  className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-xuan-warm/80 dark:bg-night-elevated border border-ink-deep/10 dark:border-ink-paper-light/10"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    data-cloud-tab="drive"
+                    aria-selected={activeTab === 'drive'}
+                    onClick={() => setActiveTab('drive')}
+                    className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors duration-150 ${
+                      activeTab === 'drive'
+                        ? 'bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light shadow-xuan-whisper'
+                        : 'text-ink-wash dark:text-ink-paper-light/65 hover:text-ink-deep dark:hover:text-ink-paper-light'
+                    }`}
+                  >
+                    <HardDrive className="w-4 h-4 shrink-0" />
+                    <span>雲端備份</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    data-cloud-tab="supabase"
+                    aria-selected={activeTab === 'supabase'}
+                    onClick={() => setActiveTab('supabase')}
+                    className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors duration-150 ${
+                      activeTab === 'supabase'
+                        ? 'bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light shadow-xuan-whisper'
+                        : 'text-ink-wash dark:text-ink-paper-light/65 hover:text-ink-deep dark:hover:text-ink-paper-light'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 shrink-0" />
+                    <span>Supabase 共編</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    data-cloud-tab="ai"
+                    aria-selected={activeTab === 'ai'}
+                    onClick={() => setActiveTab('ai')}
+                    className={`inline-flex items-center justify-center gap-1.5 min-h-[38px] px-2 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors duration-150 ${
+                      activeTab === 'ai'
+                        ? 'bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light shadow-xuan-whisper'
+                        : 'text-ink-wash dark:text-ink-paper-light/65 hover:text-ink-deep dark:hover:text-ink-paper-light'
+                    }`}
+                  >
+                    <Sparkles className="w-4 h-4 shrink-0" />
+                    <span>AI 設定</span>
+                  </button>
+                </div>
+
+                {/* ========================================================= */}
+                {/* TAB 1: 雲端備份 (Personal Cloud Drive Login & Backup)     */}
+                {/* ========================================================= */}
+                {activeTab === 'drive' && (
+                  <div className="space-y-3.5">
+                    {drive.connected ? (
+                      <div className="rounded-xl bg-xuan-warm/60 dark:bg-night-elevated/75 border border-pine-jade/35 p-4 space-y-3.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border border-pine-jade/30 shrink-0">
+                              {drive.provider === 'google-drive' ? (
+                                <UploadCloud className="w-5 h-5" />
+                              ) : (
+                                <FolderOpen className="w-5 h-5" />
+                              )}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-ink-deep dark:text-ink-paper-light truncate">
+                                {drive.folderName || '偷卷不揪書院'}
+                              </p>
+                              <p className="text-xs text-ink-wash dark:text-ink-mist truncate">
+                                {drive.accountLabel}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <p className="text-[11px] text-ink-mist">最近備份</p>
+                            <p className="text-xs font-mono tabular-nums text-ink-deep dark:text-ink-paper-light/90">
+                              {formatSyncTime(drive.lastSavedAt)}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveDriveNow()}
+                            disabled={driveBusy}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-xs sm:text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                          >
+                            <Save className="w-4 h-4" />
+                            <span>{driveBusy ? '備份中⋯' : '立即備份'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleReloadDrive()}
+                            disabled={driveBusy}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-deep dark:text-ink-paper-light hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs sm:text-sm font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
+                          >
+                            <RefreshCw className="w-4 h-4" />
+                            <span>從雲端還原</span>
+                          </button>
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUnbindDrive?.();
+                              setDriveNotice('已登出雲端硬碟連線（已備份的檔案仍保留於您的雲端中）。');
+                            }}
+                            className="inline-flex items-center gap-1 text-xs text-cinnabar dark:text-cinnabar-soft hover:underline"
+                          >
+                            <Unlink className="w-3.5 h-3.5" />
+                            <span>解除連線</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {drive.hasSavedFolderHandle && onReconnectSavedLocalFolder && (
+                          <div className="rounded-xl bg-pine-jade/10 border border-pine-jade/30 px-3.5 py-2.5 flex items-center justify-between gap-3">
+                            <span className="text-xs font-medium text-ink-deep dark:text-ink-paper-light truncate">
+                              上次資料夾：{drive.folderName || '偷卷不揪書院'}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={driveBusy}
+                              onClick={() => void runDriveBind(onReconnectSavedLocalFolder)}
+                              className="shrink-0 inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1 rounded-lg bg-pine-jade text-xuan-elevated text-xs font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>重新連結</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Direct Google Drive Login Card */}
+                        <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-ink-deep/10 dark:border-ink-paper-light/15 p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink-deep dark:text-ink-paper-light">
+                              <UploadCloud className="w-4 h-4 text-mineral-cyan dark:text-mineral-cyan-soft" />
+                              <span>登入 Google Drive 備份筆記</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowTokenLogin((prev) => !prev)}
+                              className="text-[11px] font-medium text-mineral-cyan dark:text-mineral-cyan-soft hover:underline"
+                            >
+                              {showTokenLogin ? '改用 OAuth 登入' : '改貼 Access Token'}
+                            </button>
+                          </div>
+
+                          {!showTokenLogin ? (
+                            <div className="space-y-2.5">
+                              <input
+                                id="gdrive-client-id"
+                                type="text"
+                                value={googleClientIdDraft}
+                                onChange={(e) => setGoogleClientIdDraft(e.target.value)}
+                                placeholder="Google OAuth Client ID（xxxx.apps.googleusercontent.com）"
+                                className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={driveBusy || !googleClientIdDraft.trim()}
+                                onClick={() => {
+                                  onSaveCloudConfig?.({
+                                    googleClientId: googleClientIdDraft.trim(),
+                                  });
+                                  void runDriveBind(
+                                    onBindGoogleDriveOAuth
+                                      ? () => onBindGoogleDriveOAuth(googleClientIdDraft.trim())
+                                      : undefined,
+                                  );
+                                }}
+                                className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
+                              >
+                                <UploadCloud className="w-4 h-4" />
+                                <span>{driveBusy ? '登入中⋯' : '登入 Google Drive'}</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="space-y-2.5">
+                              <div className="relative">
+                                <input
+                                  id="gdrive-access-token"
+                                  type={showGoogleToken ? 'text' : 'password'}
+                                  value={googleTokenDraft}
+                                  onChange={(e) => setGoogleTokenDraft(e.target.value)}
+                                  placeholder="貼上 Google Drive Access Token（ya29...）"
+                                  className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowGoogleToken((prev) => !prev)}
+                                  aria-label={showGoogleToken ? '隱藏 Token' : '顯示 Token'}
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light p-1"
+                                >
+                                  {showGoogleToken ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={driveBusy || !googleTokenDraft.trim()}
+                                onClick={() =>
+                                  void runDriveBind(
+                                    onBindGoogleDriveToken
+                                      ? () => onBindGoogleDriveToken(googleTokenDraft.trim())
+                                      : undefined,
+                                  )
+                                }
+                                className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
+                              >
+                                <Check className="w-4 h-4" />
+                                <span>{driveBusy ? '連線中⋯' : '連線 Google Drive'}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Secondary One-Click Local Cloud Folder Option (Google Drive / OneDrive / iCloud) */}
+                        {localFolderSupported && onBindLocalFolder && (
+                          <button
+                            type="button"
+                            disabled={driveBusy}
+                            onClick={() => void runDriveBind(onBindLocalFolder)}
+                            className="w-full inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-paper/80 dark:bg-night-ink/70 hover:bg-xuan-warm dark:hover:bg-night-elevated text-ink-deep dark:text-ink-paper-light text-xs sm:text-sm font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
+                          >
+                            <FolderOpen className="w-4 h-4 text-pine-jade dark:text-highlight-celadon shrink-0" />
+                            <span>或直接選擇本機雲端資料夾（Google Drive / OneDrive / iCloud）</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {driveNotice && (
+                      <p
+                        role="status"
+                        className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2 leading-relaxed"
+                      >
+                        {driveNotice}
+                      </p>
+                    )}
+                    {driveError && (
+                      <p
+                        role="alert"
+                        className="text-xs text-cinnabar dark:text-cinnabar-soft bg-cinnabar/10 border border-cinnabar/25 rounded-lg px-3 py-2 leading-relaxed"
+                      >
+                        {driveError}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* ========================================================= */}
+                {/* TAB 2: Supabase 共編 (Single Clean Supabase Window)       */}
+                {/* ========================================================= */}
+                {activeTab === 'supabase' && (
+                  <div className="space-y-3.5">
+                    {/* Direct Supabase Project Connection Inputs */}
+                    <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-ink-deep/10 dark:border-ink-paper-light/15 p-4 space-y-2.5">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="supabase-url"
+                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                        >
+                          Supabase Project URL
+                        </label>
+                        <input
+                          id="supabase-url"
+                          type="url"
+                          value={supabaseUrlDraft}
+                          onChange={(e) => setSupabaseUrlDraft(e.target.value)}
+                          placeholder="https://xxxxx.supabase.co"
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="supabase-key"
+                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                        >
+                          Supabase Anon Key
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="supabase-key"
+                            type={showSupabaseKey ? 'text' : 'password'}
+                            value={supabaseKeyDraft}
+                            onChange={(e) => setSupabaseKeyDraft(e.target.value)}
+                            placeholder="eyJhbGciOiJIUzI1NiIs..."
+                            className="w-full min-h-[40px] pl-3 pr-10 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowSupabaseKey((prev) => !prev)}
+                            aria-label={showSupabaseKey ? '隱藏 Key' : '顯示 Key'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light p-1"
+                          >
+                            {showSupabaseKey ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={testingSupabase || !supabaseUrlDraft.trim() || !supabaseKeyDraft.trim()}
+                          onClick={() => void handleSaveAndTestSupabase()}
+                          className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-mineral-cyan text-xuan-elevated text-xs font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{testingSupabase ? '檢測中⋯' : '連線並測試'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySupabaseSql()}
+                          className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/20 bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light text-xs font-medium hover:border-gold-radiant transition-colors duration-150 tactile-press"
+                        >
+                          {copiedSql ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-pine-jade" />
+                              <span>已複製 SQL</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>複製建表 SQL</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      {supabaseTestResult && (
+                        <p
+                          role="status"
+                          className={`text-xs rounded-lg px-3 py-2 border leading-relaxed ${
+                            supabaseTestResult.ok && supabaseTestResult.tablesReady
+                              ? 'bg-pine-jade/10 border-pine-jade/30 text-pine-jade dark:text-highlight-celadon'
+                              : supabaseTestResult.ok
+                                ? 'bg-gold-radiant/15 border-gold-radiant/40 text-gold-deep dark:text-gold-radiant'
+                                : 'bg-cinnabar/10 border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft'
+                          }`}
+                        >
+                          {supabaseTestResult.message}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Collaborator Account Section */}
+                    {cloud.user ? (
+                      <div className="rounded-xl bg-xuan-warm/60 dark:bg-night-elevated/75 border border-ink-deep/10 dark:border-ink-paper-light/10 p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className={`inline-flex items-center justify-center w-10 h-10 rounded-[4px] font-kaiti text-lg shrink-0 ${getSealBadgeClass(
+                                cloud.user.accentToken,
+                              )}`}
+                            >
+                              {cloud.user.sealChar}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="font-kaiti text-base font-semibold text-ink-deep dark:text-ink-paper-light truncate">
+                                {cloud.user.displayName}
+                              </p>
+                              <p className="text-xs font-mono text-ink-wash dark:text-ink-mist truncate">
+                                {cloud.user.email}
+                              </p>
+                            </div>
+                          </div>
+
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-pine-jade dark:text-highlight-celadon shrink-0">
+                            {cloud.connected ? (
+                              <Wifi className="w-3.5 h-3.5" />
+                            ) : (
+                              <WifiOff className="w-3.5 h-3.5 text-ink-mist" />
+                            )}
+                            <span>{cloud.onlinePeerCount} 人在線</span>
+                          </span>
+                        </div>
+
+                        {authSuccess && (
+                          <p
+                            role="status"
+                            className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2"
+                          >
+                            {authSuccess}
+                          </p>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={onTriggerCloudSync}
+                            disabled={isSyncing}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-ink-deep dark:bg-bamboo-mid text-xuan-paper dark:text-night-ink text-xs sm:text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                          >
+                            <RefreshCw className="w-4 h-4" />
+                            <span>{isSyncing ? '同步中⋯' : '立即同步'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleLogoutClick()}
+                            disabled={authLoading}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/80 hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs sm:text-sm font-medium transition-colors duration-150 tactile-press"
+                          >
+                            <LogOut className="w-4 h-4" />
+                            <span>登出</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthMode('login');
+                              setAuthError(null);
+                            }}
+                            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border transition-colors duration-150 ${
+                              authMode === 'login'
+                                ? 'bg-ink-deep text-xuan-elevated border-ink-deep dark:bg-bamboo-mid dark:text-night-ink dark:border-bamboo-mid'
+                                : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-paper-light/75 border-ink-deep/15 dark:border-ink-paper-light/15'
+                            }`}
+                          >
+                            <LogIn className="w-3.5 h-3.5" />
+                            <span>登入帳號</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthMode('register');
+                              setAuthError(null);
+                            }}
+                            className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium border transition-colors duration-150 ${
+                              authMode === 'register'
+                                ? 'bg-ink-deep text-xuan-elevated border-ink-deep dark:bg-bamboo-mid dark:text-night-ink dark:border-bamboo-mid'
+                                : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-paper-light/75 border-ink-deep/15 dark:border-ink-paper-light/15'
+                            }`}
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>註冊帳號</span>
+                          </button>
+                        </div>
+
+                        {authMode === 'register' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2.5">
+                            <input
+                              id="auth-display-name"
+                              type="text"
+                              value={displayName}
+                              onChange={(e) => setDisplayName(e.target.value)}
+                              placeholder="稱號（例：林墨涵）"
+                              maxLength={20}
+                              className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm font-kaiti text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                            />
+                            <div className="flex items-center gap-1">
+                              {SEAL_PRESETS.map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => setSealChar(preset)}
+                                  className={`w-9 h-10 rounded-xl font-kaiti text-sm border transition-colors duration-150 ${
+                                    sealChar === preset
+                                      ? 'bg-cinnabar/15 border-cinnabar/50 text-cinnabar dark:text-cinnabar-soft font-semibold'
+                                      : 'bg-xuan-paper dark:bg-night-ink border-ink-deep/10 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/70'
+                                  }`}
+                                >
+                                  {preset}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <input
+                            id="auth-email"
+                            type="email"
+                            required
+                            autoComplete="email"
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            placeholder="電子信箱"
+                            className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          />
+                          <input
+                            id="auth-password"
+                            type="password"
+                            required
+                            minLength={6}
+                            autoComplete={
+                              authMode === 'register' ? 'new-password' : 'current-password'
+                            }
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="密碼（至少 6 碼）"
+                            className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-paper dark:bg-night-ink text-sm text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          />
+                        </div>
+
+                        {authError && (
+                          <p
+                            role="alert"
+                            className="text-xs text-cinnabar dark:text-cinnabar-soft bg-cinnabar/10 border border-cinnabar/25 rounded-lg px-3 py-2 leading-relaxed"
+                          >
+                            {authError}
+                          </p>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={authLoading}
+                          className="w-full inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                        >
+                          {authMode === 'register' ? (
+                            <UserPlus className="w-4 h-4" />
+                          ) : (
+                            <LogIn className="w-4 h-4" />
+                          )}
+                          <span>
+                            {authLoading
+                              ? '驗證中⋯'
+                              : authMode === 'register'
+                                ? '註冊並開啟共編'
+                                : '登入並同步共編'}
+                          </span>
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
+
+                {/* ========================================================= */}
+                {/* TAB 3: AI 設定 (Single Provider-Agnostic AI API Window)   */}
+                {/* ========================================================= */}
+                {activeTab === 'ai' && (
+                  <form onSubmit={handleSaveAiSettings} className="space-y-3.5">
+                    <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-gold-radiant/30 p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-ink-deep dark:text-ink-paper-light">
+                          <Sparkles className="w-4 h-4 text-gold-deep dark:text-gold-radiant" />
+                          <span>自訂 AI API 串接</span>
+                        </span>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            aiReady
+                              ? 'text-pine-jade dark:text-highlight-celadon'
+                              : 'text-ink-mist'
+                          }`}
+                        >
+                          {aiReady ? '已設定' : '尚未設定'}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="cfg-ai-key"
+                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                        >
+                          API Key
+                        </label>
+                        <div className="relative">
+                          <KeyRound className="w-3.5 h-3.5 text-ink-mist absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="cfg-ai-key"
+                            type={showAiKey ? 'text' : 'password'}
+                            value={aiKeyDraft}
+                            onChange={(e) => setAiKeyDraft(e.target.value)}
+                            placeholder="填入任意 AI API Key（OpenAI / Gemini / Claude / OpenRouter⋯）"
+                            className="w-full min-h-[40px] pl-8 pr-10 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowAiKey((prev) => !prev)}
+                            aria-label={showAiKey ? '隱藏 API Key' : '顯示 API Key'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light p-1"
+                          >
+                            {showAiKey ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="cfg-ai-base-url"
+                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                        >
+                          API 網址（選填，留空依 Key 自動判斷）
+                        </label>
+                        <div className="relative">
+                          <Link2 className="w-3.5 h-3.5 text-ink-mist absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="cfg-ai-base-url"
+                            type="url"
+                            value={aiBaseUrlDraft}
+                            onChange={(e) => setAiBaseUrlDraft(e.target.value)}
+                            placeholder="例：https://api.openai.com/v1 或自訂相容端點"
+                            className="w-full min-h-[40px] pl-8 pr-3 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="cfg-ai-model"
+                          className="block text-xs font-medium text-ink-deep dark:text-ink-paper-light/90"
+                        >
+                          模型名稱（選填）
+                        </label>
+                        <input
+                          id="cfg-ai-model"
+                          type="text"
+                          value={aiModelDraft}
+                          onChange={(e) => setAiModelDraft(e.target.value)}
+                          placeholder="留空用預設模型（例：gpt-4o-mini / gemini-2.5-flash / claude-sonnet-4-20250514）"
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                        />
+                      </div>
+
+                      <p className="text-[11px] text-ink-mist leading-relaxed">
+                        支援 OpenAI、Gemini、Claude、OpenRouter、DeepSeek 或任意 OpenAI 相容介面；金鑰僅保存在您的瀏覽器本機。
+                      </p>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2.5 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 transition-opacity duration-150 tactile-press"
+                    >
+                      {aiSaved ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          <span>已儲存 AI 設定</span>
+                        </>
+                      ) : (
+                        <span>儲存 AI 設定</span>
+                      )}
+                    </button>
+                  </form>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </>
+  );
+};
+
+export default CloudSyncWidget;

@@ -1,0 +1,792 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --xuan-paper: #FAF6EE;
+  --xuan-warm: #F2EBDC;
+  --xuan-elevated: #FFFDF9;
+  --ink-deep: #1E1D1B;
+  --ink-wash: #5C5A54;
+  --ink-mist: #8F8B82;
+
+  --bamboo-light: #DFCCA2;
+  --bamboo-mid: #C8AE78;
+  --bamboo-deep: #8E7342;
+
+  /* Authentic roasted amber/honey-brown aged bamboo tokens */
+  --bamboo-honey-highlight: #DDA560;
+  --bamboo-honey-light: #C88E4B;
+  --bamboo-honey-mid: #B27739;
+  --bamboo-honey-deep: #945D26;
+  --bamboo-honey-shadow: #5D3715;
+  --bamboo-seam-dark: #3B210B;
+
+  /* Natural braided hemp binding cord tokens */
+  --hemp-light: #CCB38D;
+  --hemp-mid: #9E825E;
+  --hemp-dark: #5C472E;
+
+  --gold-radiant: #D4A23A;
+  --gold-glow: #F5DC8B;
+  --cinnabar: #B33A2B;
+  --mineral-cyan: #346273;
+}
+
+.dark {
+  --xuan-paper: #161614;
+  --xuan-warm: #21201D;
+  --xuan-elevated: #2B2A26;
+  --ink-deep: #EDE7DA;
+  --ink-wash: #A8A399;
+  --ink-mist: #736F67;
+
+  --bamboo-honey-highlight: #8E6130;
+  --bamboo-honey-light: #764E25;
+  --bamboo-honey-mid: #5E3C1B;
+  --bamboo-honey-deep: #432810;
+  --bamboo-honey-shadow: #251507;
+  --bamboo-seam-dark: #140B03;
+
+  --hemp-light: #8C7557;
+  --hemp-mid: #634F37;
+  --hemp-dark: #2E2216;
+}
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+    font-synthesis: weight style;
+    overscroll-behavior: none;
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    height: 100%;
+    min-height: 100dvh;
+    overscroll-behavior: none;
+    font-family: "Noto Sans TC", "PingFang TC", -apple-system, "Microsoft JhengHei", sans-serif;
+  }
+
+  #root {
+    min-height: 100dvh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  button,
+  [role="button"] {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+/* Prevent iOS/iPadOS Safari automatic viewport zoom when focusing compact modal inputs on touch devices */
+@media (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([data-node-editor='true']),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+/* Tactile press feedback */
+.tactile-press {
+  transition: transform 150ms var(--ease-out), opacity 150ms var(--ease-out);
+}
+
+.tactile-press:active {
+  transform: scale(0.97);
+}
+
+/* Subtle organic Xuan rice paper grain rendered on a fixed pseudo-element */
+.xuan-rice-paper {
+  position: relative;
+  background-color: var(--xuan-paper);
+  background-image:
+    radial-gradient(ellipse at 18% 15%, rgba(200, 142, 75, 0.09) 0%, transparent 52%),
+    radial-gradient(ellipse at 86% 88%, rgba(178, 119, 57, 0.08) 0%, transparent 48%);
+}
+
+.xuan-rice-paper::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.28;
+  transform: translate3d(0, 0, 0);
+  background-size: 240px 240px;
+  background-repeat: repeat;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 240 240' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.78' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.14'/%3E%3C/svg%3E");
+}
+
+.dark .xuan-rice-paper::before {
+  opacity: 0.12;
+}
+
+/* Prevent doubled fixed feTurbulence pseudo-element on nested Scene 2/3 containers */
+.xuan-rice-paper .xuan-rice-paper::before {
+  display: none;
+}
+
+/* Suspend heavy fixed SVG fractalNoise pseudo-element during full-screen portal flight */
+.portal-in-flight.xuan-rice-paper::before,
+.portal-in-flight .xuan-rice-paper::before {
+  opacity: 0;
+  visibility: hidden;
+}
+
+/* Suspend backdrop-filter on Scene 2/3 chrome pills inside scaling portal containers */
+.portal-in-flight .backdrop-blur-sm,
+.portal-in-flight .backdrop-blur-md {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* =========================================================================
+   REALISTIC ROASTED HONEY-BROWN AGED BAMBOO SLATS
+   Vertical wood grain, convex bevel lighting, 1px seam edges, zero filter cost
+   ========================================================================= */
+.bamboo-slip-surface {
+  background-color: #B27739;
+  background-image:
+    /* Top & bottom aged smoked patina */
+    linear-gradient(
+      180deg,
+      rgba(93, 55, 21, 0.34) 0%,
+      rgba(93, 55, 21, 0.06) 8%,
+      rgba(221, 165, 96, 0.08) 28%,
+      transparent 52%,
+      rgba(93, 55, 21, 0.08) 88%,
+      rgba(93, 55, 21, 0.38) 100%
+    ),
+    /* Cylindrical convex bamboo stave lighting (highlight left-center, shadow seam right) */
+    linear-gradient(
+      90deg,
+      rgba(93, 55, 21, 0.72) 0%,
+      rgba(178, 119, 57, 0.92) 8%,
+      rgba(212, 152, 84, 0.98) 26%,
+      rgba(200, 142, 75, 0.98) 54%,
+      rgba(164, 105, 46, 0.96) 84%,
+      rgba(116, 68, 25, 0.95) 95%,
+      rgba(68, 38, 13, 0.88) 100%
+    ),
+    /* Fine vertical bamboo wood-fiber grain striations */
+    repeating-linear-gradient(
+      90deg,
+      rgba(93, 55, 21, 0.09) 0px,
+      rgba(93, 55, 21, 0.09) 1px,
+      transparent 1px,
+      transparent 3px,
+      rgba(245, 206, 148, 0.07) 3px,
+      rgba(245, 206, 148, 0.07) 4px,
+      transparent 4px,
+      transparent 7px
+    );
+  box-shadow:
+    inset 1px 0 0 rgba(244, 204, 145, 0.28),
+    inset -1px 0 0 rgba(62, 34, 11, 0.52),
+    inset 0 1px 1px rgba(244, 204, 145, 0.22),
+    inset 0 -2px 2px rgba(59, 33, 11, 0.45),
+    0 6px 14px -4px rgba(59, 33, 11, 0.22);
+}
+
+/* Subtle static hand-split bamboo tonal variation without GPU filter passes */
+.bamboo-tone-0::before,
+.bamboo-tone-1::before,
+.bamboo-tone-2::before,
+.bamboo-tone-3::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.bamboo-tone-0::before {
+  background: rgba(255, 224, 170, 0.03);
+}
+
+.bamboo-tone-1::before {
+  background: rgba(62, 34, 11, 0.07);
+}
+
+.bamboo-tone-2::before {
+  background: rgba(255, 226, 174, 0.07);
+}
+
+.bamboo-tone-3::before {
+  background: rgba(48, 26, 8, 0.11);
+}
+
+.dark .bamboo-slip-surface {
+  background-color: #543518;
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(16, 11, 6, 0.68) 0%,
+      rgba(16, 11, 6, 0.16) 11%,
+      rgba(154, 106, 54, 0.08) 36%,
+      transparent 58%,
+      rgba(16, 11, 6, 0.66) 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(22, 13, 6, 0.96) 0%,
+      rgba(90, 58, 26, 0.95) 14%,
+      rgba(116, 77, 36, 0.95) 36%,
+      rgba(94, 60, 27, 0.95) 72%,
+      rgba(50, 30, 12, 0.96) 94%,
+      rgba(20, 12, 5, 0.98) 100%
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(20, 11, 4, 0.22) 0px,
+      rgba(20, 11, 4, 0.22) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+  box-shadow:
+    inset 1px 0 0 rgba(196, 146, 86, 0.12),
+    inset -1px 0 0 rgba(14, 8, 3, 0.78),
+    0 8px 18px -4px rgba(0, 0, 0, 0.58);
+}
+
+/* Engraved ink text on warm roasted bamboo */
+.bamboo-engraved-ink {
+  color: #24160A;
+  text-shadow: 0 1px 0 rgba(236, 194, 134, 0.22);
+}
+
+.dark .bamboo-engraved-ink {
+  color: #F4E8D1;
+  text-shadow: 0 1px 2px rgba(18, 10, 4, 0.75);
+}
+
+/* Authentic twisted natural braided hemp binding cord (上下編聯麻繩) */
+.bamboo-hemp-cord {
+  background-image:
+    repeating-linear-gradient(
+      56deg,
+      rgba(218, 195, 158, 0.92) 0px,
+      rgba(168, 138, 99, 0.95) 2px,
+      rgba(88, 66, 40, 0.95) 3.5px,
+      rgba(196, 171, 132, 0.92) 5.5px
+    );
+  box-shadow:
+    0 1.5px 2px rgba(45, 26, 9, 0.45),
+    inset 0 0.5px 0 rgba(242, 224, 192, 0.48);
+}
+
+.dark .bamboo-hemp-cord {
+  background-image:
+    repeating-linear-gradient(
+      56deg,
+      rgba(148, 124, 92, 0.84) 0px,
+      rgba(100, 79, 55, 0.9) 2px,
+      rgba(38, 28, 18, 0.96) 3.5px,
+      rgba(128, 106, 78, 0.84) 5.5px
+    );
+  box-shadow:
+    0 1.5px 3px rgba(0, 0, 0, 0.7),
+    inset 0 0.5px 0 rgba(196, 172, 138, 0.18);
+}
+
+/* Blank trailing '+' bamboo end-slat matching honey bamboo palette */
+.bamboo-add-slat {
+  background-image:
+    linear-gradient(
+      90deg,
+      rgba(148, 93, 38, 0.28) 0%,
+      rgba(216, 169, 110, 0.55) 24%,
+      rgba(200, 148, 86, 0.52) 76%,
+      rgba(93, 55, 21, 0.34) 100%
+    );
+}
+
+.dark .bamboo-add-slat {
+  background-image:
+    linear-gradient(
+      90deg,
+      rgba(42, 24, 9, 0.74) 0%,
+      rgba(84, 54, 24, 0.65) 30%,
+      rgba(68, 42, 18, 0.68) 76%,
+      rgba(28, 16, 5, 0.84) 100%
+    );
+}
+
+/* Grounded cylinder body shadow (natural desk lighting in both light Xuan & dark Songyan) */
+.bamboo-roller-body {
+  box-shadow:
+    0 18px 34px -10px rgba(59, 33, 11, 0.34),
+    0 6px 14px -4px rgba(59, 33, 11, 0.18);
+}
+
+.dark .bamboo-roller-body {
+  box-shadow:
+    0 22px 42px -10px rgba(0, 0, 0, 0.78),
+    0 8px 18px -6px rgba(0, 0, 0, 0.62),
+    inset 0 0 14px rgba(10, 8, 6, 0.52);
+}
+
+/* Soft ambient grounding pool behind the bamboo scroll (pure radial-gradient, zero blur) */
+.bamboo-roller-ambient-halo {
+  background: radial-gradient(
+    ellipse 62% 54% at 50% 56%,
+    rgba(93, 55, 21, 0.11) 0%,
+    rgba(93, 55, 21, 0.04) 55%,
+    transparent 82%
+  );
+}
+
+.dark .bamboo-roller-ambient-halo {
+  background: radial-gradient(
+    ellipse 66% 56% at 50% 56%,
+    rgba(0, 0, 0, 0.52) 0%,
+    rgba(68, 44, 20, 0.1) 46%,
+    transparent 80%
+  );
+}
+
+/* Cylindrical shading overlay for unified bamboo scroll roller */
+.bamboo-roller-shade {
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(52, 28, 9, 0.32) 0%,
+      transparent 14%,
+      transparent 84%,
+      rgba(46, 24, 7, 0.42) 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(52, 28, 9, 0.68) 0%,
+      rgba(246, 205, 146, 0.24) 24%,
+      rgba(255, 230, 188, 0.14) 38%,
+      rgba(93, 55, 21, 0.12) 66%,
+      rgba(46, 24, 7, 0.72) 100%
+    );
+}
+
+.dark .bamboo-roller-shade {
+  background-image:
+    linear-gradient(
+      180deg,
+      rgba(16, 15, 13, 0.62) 0%,
+      rgba(16, 15, 13, 0.12) 16%,
+      transparent 48%,
+      rgba(16, 15, 13, 0.18) 82%,
+      rgba(12, 11, 10, 0.76) 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(18, 16, 14, 0.92) 0%,
+      rgba(196, 146, 86, 0.13) 26%,
+      rgba(154, 108, 56, 0.06) 44%,
+      rgba(22, 15, 9, 0.34) 72%,
+      rgba(16, 15, 13, 0.94) 100%
+    );
+}
+
+/* Soft grounded contact shadow beneath bamboo roller (pure radial-gradient, zero blur) */
+.bamboo-roller-contact-shadow {
+  background: radial-gradient(
+    ellipse 50% 50% at 50% 50%,
+    rgba(59, 33, 11, 0.34) 0%,
+    rgba(59, 33, 11, 0.15) 48%,
+    transparent 78%
+  );
+}
+
+.dark .bamboo-roller-contact-shadow {
+  background: radial-gradient(
+    ellipse 52% 52% at 50% 50%,
+    rgba(0, 0, 0, 0.76) 0%,
+    rgba(0, 0, 0, 0.34) 54%,
+    transparent 82%
+  );
+}
+
+/* Vertical Traditional Chinese calligraphy text */
+.writing-vertical-rl {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+}
+
+/* =========================================================================
+   INCANDESCENT GOLD CALLIGRAPHY IGNITION (100% compositor-only opacity/transform)
+   Zero per-frame text-shadow repaint: static molten-gold overlay fades 0 -> 1
+   over a darkened warm-amber slip vignette + vertical golden light core.
+   ========================================================================= */
+.bamboo-gold-vignette {
+  background: radial-gradient(
+    ellipse 94% 78% at 50% 50%,
+    rgba(20, 9, 2, 0.96) 0%,
+    rgba(36, 17, 4, 0.82) 55%,
+    rgba(54, 27, 8, 0.45) 100%
+  );
+  opacity: 0;
+  animation: bambooGoldVignetteIn 560ms var(--ease-out) forwards;
+}
+
+@keyframes bambooGoldVignetteIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0.42;
+  }
+}
+
+.bamboo-gold-core {
+  background: radial-gradient(
+    ellipse 46% 50% at 50% 50%,
+    rgba(255, 249, 220, 0.86) 0%,
+    rgba(255, 222, 116, 0.54) 32%,
+    rgba(218, 162, 46, 0.24) 62%,
+    rgba(212, 162, 58, 0) 100%
+  );
+  opacity: 0;
+  transform: scale3d(0.86, 0.92, 1);
+  animation: bambooGoldCoreIn 600ms var(--ease-out) forwards;
+}
+
+@keyframes bambooGoldCoreIn {
+  0% {
+    opacity: 0;
+    transform: scale3d(0.86, 0.92, 1);
+  }
+  100% {
+    opacity: 0.85;
+    transform: scale3d(1.06, 1.04, 1);
+  }
+}
+
+.gold-text-bloom-overlay {
+  color: #FFF9DC;
+  text-shadow:
+    0 0 3px rgba(255, 253, 245, 1),
+    0 0 9px rgba(255, 238, 158, 0.98),
+    0 0 20px rgba(250, 202, 74, 0.96),
+    0 0 34px rgba(226, 162, 34, 0.92),
+    0 0 54px rgba(196, 128, 18, 0.72);
+  opacity: 0;
+  animation: goldTextOverlayIgnite 600ms var(--ease-out) forwards;
+}
+
+@keyframes goldTextOverlayIgnite {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+/* Rising golden ink motes strictly along the vertical calligraphy column (pure translate3d + opacity) */
+@keyframes goldMoteRiseLeft {
+  0% {
+    transform: translate3d(0, 10px, 0) scale3d(0.65, 0.65, 1);
+    opacity: 0;
+  }
+  26% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(-6px, -38px, 0) scale3d(1.15, 1.15, 1);
+    opacity: 0;
+  }
+}
+
+@keyframes goldMoteRiseCenter {
+  0% {
+    transform: translate3d(0, 10px, 0) scale3d(0.65, 0.65, 1);
+    opacity: 0;
+  }
+  26% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(2px, -42px, 0) scale3d(1.18, 1.18, 1);
+    opacity: 0;
+  }
+}
+
+@keyframes goldMoteRiseRight {
+  0% {
+    transform: translate3d(0, 10px, 0) scale3d(0.65, 0.65, 1);
+    opacity: 0;
+  }
+  26% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(6px, -36px, 0) scale3d(1.12, 1.12, 1);
+    opacity: 0;
+  }
+}
+
+.animate-gold-mote-left {
+  animation: goldMoteRiseLeft 660ms var(--ease-out) forwards;
+}
+
+.animate-gold-mote-center {
+  animation: goldMoteRiseCenter 680ms var(--ease-out) forwards;
+}
+
+.animate-gold-mote-right {
+  animation: goldMoteRiseRight 660ms var(--ease-out) forwards;
+}
+
+/* Hide scrollbars completely on bamboo scroll track */
+.bamboo-track-hidden-scroll {
+  overflow: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.bamboo-track-hidden-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* =========================================================================
+   ALPHA-MATTED ASSET BLEND HELPERS (Light Xuan & Dark Night-Ink)
+   ========================================================================= */
+.shuimo-island-art {
+  mix-blend-mode: multiply;
+}
+
+.dark .shuimo-island-art {
+  mix-blend-mode: normal;
+  filter: invert(1) brightness(0.9) contrast(0.9);
+}
+
+/* Clean drop-shadow in BOTH light and dark mode — zero mix-blend-multiply clipping or pale wedge */
+.realistic-bamboo-roll-art {
+  mix-blend-mode: normal;
+  filter:
+    drop-shadow(0 14px 20px rgba(59, 33, 11, 0.24))
+    drop-shadow(0 4px 8px rgba(59, 33, 11, 0.14));
+}
+
+.dark .realistic-bamboo-roll-art {
+  mix-blend-mode: normal;
+  filter:
+    brightness(0.92)
+    contrast(1.04)
+    drop-shadow(0 16px 26px rgba(0, 0, 0, 0.68));
+}
+
+.realistic-small-brush-art {
+  mix-blend-mode: multiply;
+}
+
+.dark .realistic-small-brush-art {
+  mix-blend-mode: normal;
+  filter: brightness(0.98) contrast(1.05) drop-shadow(0 8px 14px rgba(0, 0, 0, 0.62));
+}
+
+/* =========================================================================
+   HOVER-GATED INTERACTIVE MOTION (Fine pointers only — no sticky touch hover)
+   Composite-only transform & opacity transitions (zero box-shadow repaints!)
+   ========================================================================= */
+.bamboo-slip-interactive {
+  transition: transform 220ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+
+/* Pre-rendered elevated shadow layer faded purely via opacity on hover */
+.bamboo-slip-interactive::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0;
+  box-shadow:
+    0 24px 36px -8px rgba(59, 33, 11, 0.44),
+    0 10px 18px -6px rgba(30, 18, 6, 0.24);
+  transition: opacity 220ms var(--ease-out);
+}
+
+.dark .bamboo-slip-interactive::after {
+  box-shadow:
+    0 24px 38px -8px rgba(0, 0, 0, 0.74),
+    0 10px 20px -6px rgba(0, 0, 0, 0.5);
+}
+
+.bamboo-slip-interactive:active {
+  transform: scale(0.975);
+}
+
+.island-hover-zoom {
+  transition: transform 240ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+
+.island-hover-zoom:active {
+  transform: scale(0.975);
+}
+
+.bamboo-roll-trigger {
+  transition: transform 240ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+
+.bamboo-roll-trigger:active {
+  transform: scale(0.97);
+}
+
+.inkstone-trigger {
+  transition: transform 150ms var(--ease-out), opacity 150ms var(--ease-out);
+}
+
+.inkstone-trigger:active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* Individual slip hover levitation — only active when rack is not being dragged */
+  [data-dragging='false'] .bamboo-slip-interactive:hover {
+    transform: translate3d(0, -24px, 0) scale3d(1.045, 1.045, 1);
+  }
+
+  [data-dragging='false'] .bamboo-slip-interactive:hover::after {
+    opacity: 1;
+  }
+
+  [data-dragging='false'] .bamboo-slip-interactive:hover:active {
+    transform: translate3d(0, -20px, 0) scale3d(1.015, 1.015, 1);
+  }
+
+  /* Centered collapsed bamboo roll gentle levitation cue (composite-only transform) */
+  .bamboo-roll-trigger:hover {
+    transform: translate3d(0, -6px, 0) scale3d(1.022, 1.022, 1);
+  }
+
+  .bamboo-roll-trigger:hover:active {
+    transform: translate3d(0, -2px, 0) scale3d(0.985, 0.985, 1);
+  }
+
+  /* Inkstone subtle opacity hover feedback */
+  .inkstone-trigger:hover {
+    opacity: 0.86;
+  }
+
+  /* Individual floating island clean zoom — ZERO gold! */
+  .island-hover-zoom:hover {
+    transform: scale3d(1.08, 1.08, 1) translate3d(0, -6px, 0);
+  }
+
+  .island-hover-zoom:hover:active {
+    transform: scale3d(1.03, 1.03, 1) translate3d(0, -2px, 0);
+  }
+}
+
+/* Gentle perpetual cloud & island bobbing (compositor-only transform) */
+@keyframes cloudDrift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(-6px, -3px, 0);
+  }
+}
+
+@keyframes islandFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -8px, 0);
+  }
+}
+
+.animate-cloud-drift {
+  animation: cloudDrift 7s ease-in-out infinite;
+}
+
+.animate-island-float {
+  animation: islandFloat 5.6s ease-in-out infinite;
+}
+
+/* Mounted Chinese canvas frame for images inside Mind Map */
+.mounted-canvas-frame {
+  background: linear-gradient(135deg, #EFE5D1 0%, #F9F4E8 50%, #E7D9BE 100%);
+  border: 2px solid rgba(142, 115, 66, 0.55);
+  box-shadow:
+    inset 0 0 0 4px rgba(250, 246, 238, 0.85),
+    inset 0 0 0 5px rgba(142, 115, 66, 0.25),
+    0 12px 28px -8px rgba(30, 29, 27, 0.2);
+}
+
+.dark .mounted-canvas-frame {
+  background: linear-gradient(135deg, #2D2A24 0%, #37332B 50%, #26241F 100%);
+  border: 2px solid rgba(200, 174, 120, 0.42);
+  box-shadow:
+    inset 0 0 0 4px rgba(28, 27, 24, 0.9),
+    inset 0 0 0 5px rgba(200, 174, 120, 0.2),
+    0 12px 28px -8px rgba(0, 0, 0, 0.55);
+}
+
+/* Reduced motion: keep comprehension opacity transitions, drop positional movement */
+@media (prefers-reduced-motion: reduce) {
+  .animate-cloud-drift,
+  .animate-island-float,
+  .animate-gold-mote-left,
+  .animate-gold-mote-center,
+  .animate-gold-mote-right {
+    animation: none;
+  }
+
+  .bamboo-gold-vignette {
+    animation: none;
+    opacity: 0.42;
+  }
+
+  .bamboo-gold-core {
+    animation: none;
+    opacity: 0.85;
+    transform: none;
+  }
+
+  .gold-text-bloom-overlay {
+    animation: none;
+    opacity: 1;
+  }
+
+  .bamboo-slip-interactive,
+  .island-hover-zoom,
+  .bamboo-roll-trigger,
+  .inkstone-trigger {
+    transition: opacity 150ms ease;
+  }
+
+  [data-dragging='false'] .bamboo-slip-interactive:hover,
+  .island-hover-zoom:hover,
+  .bamboo-roll-trigger:hover {
+    transform: none;
+  }
+}

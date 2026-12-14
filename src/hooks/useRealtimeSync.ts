@@ -1,0 +1,1962 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  createBlankSubjectMindMap,
+  DEFAULT_COLLABORATORS,
+  INITIAL_GROUPS,
+  INITIAL_WORKSPACE_STATE,
+  ISLAND_SLOTS,
+  JOINABLE_DIRECTORY_GROUPS,
+  MAX_SUBJECT_ISLANDS,
+} from '../data/mockData';
+import {
+  archiveAssetToActiveDrive,
+  clearActiveDriveRuntime,
+  connectGoogleDriveWithOAuthPopup,
+  connectGoogleDriveWithToken,
+  connectLocalCloudFolder,
+  consumeOAuthPopupCallbackIfPresent,
+  getActiveDriveRuntimeProvider,
+  hasSavedLocalFolderHandle,
+  loadWorkspaceFromActiveDrive,
+  reconnectSavedLocalCloudFolder,
+  saveWorkspaceToActiveDrive,
+  type BindDriveOutcome,
+} from '../services/cloudDriveService';
+import {
+  backendAddSubject,
+  backendCreateGroup,
+  backendGetMe,
+  backendJoinGroup,
+  backendLogin,
+  backendLogout,
+  backendRegister,
+  backendSaveMindMap,
+  checkBackendHealth,
+  createBackendRealtimeConnection,
+  createSupabaseRealtimeConnection,
+  supabaseAddSubject,
+  supabaseCreateGroup,
+  supabaseGetMe,
+  supabaseJoinGroup,
+  supabaseLogin,
+  supabaseLogout,
+  supabaseRegister,
+  supabaseSaveMindMap,
+  testSupabaseConnection,
+  type CollabRealtimeEvent,
+  type RealtimeConnectionHandle,
+} from '../services/collabClient';
+import type {
+  AppWorkspaceState,
+  AuthActionResult,
+  CloudBackendMode,
+  CloudConfigPatch,
+  CloudSyncState,
+  CollaboratorPresence,
+  DriveAssetArchiveResult,
+  PersonalDriveState,
+  RemoteCursor,
+  StudyGroup,
+  SubjectIsland,
+  SubjectMindMap,
+  SupabaseTestResult,
+} from '../types';
+
+const STORAGE_KEY = 'toujuan-bujiu-workspace-v3';
+const LEGACY_STORAGE_KEY = 'toujuan-bujiu-workspace-v2';
+const CHANNEL_NAME = 'toujuan-bujiu-realtime-sync-v3';
+
+interface SyncEnvelope {
+  readonly type: 'STATE_SYNC' | 'TAB_PING' | 'TAB_PONG';
+  readonly senderId: string;
+  readonly payload?: AppWorkspaceState;
+  readonly timestamp: number;
+}
+
+export interface JoinGroupResult {
+  readonly ok: boolean;
+  readonly groupId?: string;
+  readonly error?: string;
+  readonly pending?: Promise<JoinGroupResult>;
+}
+
+function generateGroupCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let result = '';
+  for (let i = 0; i < 6; i += 1) {
+    result += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return result;
+}
+
+function createEmptySlip(id?: string): StudyGroup {
+  return {
+    id: id ?? `grp-empty-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    code: '',
+    name: '',
+    isEmpty: true,
+    sealText: '',
+    createdAt: Date.now(),
+    members: [],
+    subjects: [],
+  };
+}
+
+function ensureTrailingEmptySlip(groups: readonly StudyGroup[]): readonly StudyGroup[] {
+  const realGroups = groups.filter((g) => !g.isEmpty);
+  const existingEmpties = groups.filter((g) => g.isEmpty);
+  if (existingEmpties.length > 0) {
+    return [...realGroups, ...existingEmpties];
+  }
+  return [...realGroups, createEmptySlip()];
+}
+
+function providerNameForMode(mode: CloudBackendMode): string {
+  switch (mode) {
+    case 'personal-drive':
+      return '個人雲端硬碟（免用 Supabase）';
+    case 'supabase':
+      return 'Supabase 即時共編書庫';
+    case 'local':
+      return '本機暫存書庫';
+    case 'backend':
+    default:
+      return '青雲即時共編伺服器';
+  }
+}
+
+function hydratePersonalDrive(raw?: Partial<PersonalDriveState>): PersonalDriveState {
+  const base = INITIAL_WORKSPACE_STATE.cloud.personalDrive;
+  return {
+    provider:
+      raw?.provider === 'local-folder' || raw?.provider === 'google-drive' ? raw.provider : 'none',
+    // Live file handle / OAuth access token must be re-activated after cold page reload
+    connected: false,
+    accountLabel: typeof raw?.accountLabel === 'string' ? raw.accountLabel : base.accountLabel,
+    folderName: typeof raw?.folderName === 'string' ? raw.folderName : base.folderName,
+    folderId: typeof raw?.folderId === 'string' ? raw.folderId : base.folderId,
+    googleClientId:
+      typeof raw?.googleClientId === 'string' ? raw.googleClientId : base.googleClientId,
+    lastSavedAt: typeof raw?.lastSavedAt === 'number' ? raw.lastSavedAt : null,
+    archivedAssetCount: Number(raw?.archivedAssetCount || 0),
+    autoArchiveAssets:
+      typeof raw?.autoArchiveAssets === 'boolean' ? raw.autoArchiveAssets : true,
+    hasSavedFolderHandle: false,
+  };
+}
+
+function hydrateCloudState(rawCloud?: Partial<CloudSyncState>): CloudSyncState {
+  const base = INITIAL_WORKSPACE_STATE.cloud;
+  const mode: CloudBackendMode =
+    rawCloud?.mode === 'personal-drive' ||
+    rawCloud?.mode === 'supabase' ||
+    rawCloud?.mode === 'local' ||
+    rawCloud?.mode === 'backend'
+      ? rawCloud.mode
+      : 'backend';
+  return {
+    ...base,
+    ...rawCloud,
+    mode,
+    providerName: rawCloud?.providerName || providerNameForMode(mode),
+    user: rawCloud?.user ?? null,
+    accountEmail: rawCloud?.user?.email ?? rawCloud?.accountEmail ?? '',
+    serverUrl: typeof rawCloud?.serverUrl === 'string' ? rawCloud.serverUrl : '',
+    supabaseUrl: typeof rawCloud?.supabaseUrl === 'string' ? rawCloud.supabaseUrl : '',
+    supabaseAnonKey: typeof rawCloud?.supabaseAnonKey === 'string' ? rawCloud.supabaseAnonKey : '',
+    geminiApiKey:
+      typeof rawCloud?.aiApiKey === 'string' && rawCloud.aiApiKey
+        ? rawCloud.aiApiKey
+        : typeof rawCloud?.geminiApiKey === 'string'
+          ? rawCloud.geminiApiKey
+          : '',
+    aiApiKey:
+      typeof rawCloud?.aiApiKey === 'string' && rawCloud.aiApiKey
+        ? rawCloud.aiApiKey
+        : typeof rawCloud?.geminiApiKey === 'string'
+          ? rawCloud.geminiApiKey
+          : '',
+    aiApiBaseUrl: typeof rawCloud?.aiApiBaseUrl === 'string' ? rawCloud.aiApiBaseUrl : '',
+    aiModel: typeof rawCloud?.aiModel === 'string' ? rawCloud.aiModel : '',
+    backendOnline: false,
+    aiBackendConfigured: false,
+    activeTabCount: 1,
+    onlinePeerCount: 0,
+    demoCollabEnabled: false,
+    connected: false,
+    syncStatus: rawCloud?.user ? 'syncing' : 'offline',
+    personalDrive: hydratePersonalDrive(rawCloud?.personalDrive),
+  };
+}
+
+function loadInitialState(): AppWorkspaceState {
+  try {
+    const raw =
+      window.localStorage.getItem(STORAGE_KEY) ||
+      window.localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (!raw) return INITIAL_WORKSPACE_STATE;
+    const parsed = JSON.parse(raw) as Partial<AppWorkspaceState>;
+    if (!parsed || !Array.isArray(parsed.groups)) {
+      return INITIAL_WORKSPACE_STATE;
+    }
+    return {
+      groups: parsed.groups,
+      cloud: hydrateCloudState(parsed.cloud),
+      darkMode: Boolean(parsed.darkMode),
+      updatedAt: Number(parsed.updatedAt || Date.now()),
+    };
+  } catch {
+    return INITIAL_WORKSPACE_STATE;
+  }
+}
+
+function persistLocalWorkspace(state: AppWorkspaceState) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota issues in restricted browsing modes
+  }
+}
+
+export function useRealtimeSync() {
+  const [workspace, setWorkspace] = useState<AppWorkspaceState>(loadInitialState);
+  const [remoteCursors, setRemoteCursors] = useState<readonly RemoteCursor[]>([]);
+
+  const workspaceRef = useRef<AppWorkspaceState>(workspace);
+  workspaceRef.current = workspace;
+
+  const tabIdRef = useRef<string>(`tab-${Math.random().toString(36).slice(2, 10)}`);
+  const peerTabsRef = useRef<Set<string>>(new Set());
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const realtimeConnRef = useRef<RealtimeConnectionHandle | null>(null);
+  const activeRoomRef = useRef<{ groupId: string | null; subjectId: string | null }>({
+    groupId: null,
+    subjectId: null,
+  });
+  const remoteCursorMapRef = useRef<Map<string, RemoteCursor>>(new Map());
+  const wsPatchTimersRef = useRef<Map<string, number>>(new Map());
+  const restSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const driveSaveTimerRef = useRef<number | null>(null);
+  const pendingMindMapsRef = useRef<
+    Map<string, { readonly groupId: string; readonly subjectId: string; readonly mindMap: SubjectMindMap }>
+  >(new Map());
+
+  // Consume Google Drive OAuth popup callback immediately if this window is an OAuth popup
+  useEffect(() => {
+    consumeOAuthPopupCallbackIfPresent();
+  }, []);
+
+  // Sync dark mode class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (workspace.darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [workspace.darkMode]);
+
+  const patchWorkspace = useCallback(
+    (updater: (prev: AppWorkspaceState) => AppWorkspaceState) => {
+      const prev = workspaceRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      workspaceRef.current = next;
+      setWorkspace(next);
+    },
+    [],
+  );
+
+  // Detect previously authorized local cloud folder handle in IndexedDB for 1-click reconnect
+  useEffect(() => {
+    let cancelled = false;
+    void hasSavedLocalFolderHandle().then(({ exists, folderName }) => {
+      if (cancelled || !exists) return;
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: {
+          ...prev.cloud,
+          personalDrive: {
+            ...prev.cloud.personalDrive,
+            hasSavedFolderHandle: true,
+            folderName: prev.cloud.personalDrive.folderName || folderName,
+          },
+        },
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [patchWorkspace]);
+
+  const flushCursorsState = useCallback(() => {
+    const now = Date.now();
+    const room = activeRoomRef.current;
+    let changed = false;
+    for (const [uid, cursor] of remoteCursorMapRef.current.entries()) {
+      if (
+        now - cursor.updatedAt > 12000 ||
+        (room.subjectId && cursor.subjectId !== room.subjectId)
+      ) {
+        remoteCursorMapRef.current.delete(uid);
+        changed = true;
+      }
+    }
+    const nextList = Array.from(remoteCursorMapRef.current.values());
+    setRemoteCursors((prev) => {
+      if (!changed && prev.length === nextList.length) {
+        const same = prev.every(
+          (p, i) =>
+            p.userId === nextList[i].userId &&
+            p.x === nextList[i].x &&
+            p.y === nextList[i].y &&
+            p.subjectId === nextList[i].subjectId,
+        );
+        if (same) return prev;
+      }
+      return nextList;
+    });
+  }, []);
+
+  // Periodic stale cursor cleanup
+  useEffect(() => {
+    const timer = window.setInterval(flushCursorsState, 3000);
+    return () => window.clearInterval(timer);
+  }, [flushCursorsState]);
+
+  const schedulePersonalDriveAutoSave = useCallback(() => {
+    const cloud = workspaceRef.current.cloud;
+    if (
+      cloud.mode !== 'personal-drive' ||
+      !cloud.personalDrive.connected ||
+      getActiveDriveRuntimeProvider() === 'none'
+    ) {
+      return;
+    }
+
+    if (driveSaveTimerRef.current !== null) {
+      window.clearTimeout(driveSaveTimerRef.current);
+    }
+
+    patchWorkspace((prev) =>
+      prev.cloud.syncStatus === 'syncing'
+        ? prev
+        : {
+            ...prev,
+            cloud: { ...prev.cloud, syncStatus: 'syncing' },
+          },
+    );
+
+    driveSaveTimerRef.current = window.setTimeout(() => {
+      driveSaveTimerRef.current = null;
+      const snapshot = workspaceRef.current;
+      if (
+        snapshot.cloud.mode !== 'personal-drive' ||
+        !snapshot.cloud.personalDrive.connected ||
+        getActiveDriveRuntimeProvider() === 'none'
+      ) {
+        return;
+      }
+
+      void saveWorkspaceToActiveDrive(snapshot).then((res) => {
+        if (res.ok) {
+          const savedAt = res.savedAt ?? Date.now();
+          patchWorkspace((prev) => ({
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              connected: true,
+              syncStatus: 'synced',
+              lastSyncedAt: savedAt,
+              personalDrive: {
+                ...prev.cloud.personalDrive,
+                lastSavedAt: savedAt,
+              },
+            },
+          }));
+        } else {
+          patchWorkspace((prev) => ({
+            ...prev,
+            cloud: { ...prev.cloud, syncStatus: 'error' },
+          }));
+        }
+      });
+    }, 700);
+  }, [patchWorkspace]);
+
+  const broadcastLocalState = useCallback((next: AppWorkspaceState, notifyTabs = true) => {
+    persistLocalWorkspace(next);
+    if (notifyTabs && channelRef.current && (next.cloud.connected || !next.cloud.user)) {
+      const msg: SyncEnvelope = {
+        type: 'STATE_SYNC',
+        senderId: tabIdRef.current,
+        payload: next,
+        timestamp: Date.now(),
+      };
+      channelRef.current.postMessage(msg);
+    }
+  }, []);
+
+  const commitState = useCallback(
+    (
+      updater: (prev: AppWorkspaceState) => AppWorkspaceState,
+      notifyTabs = true,
+      skipDriveAutoSave = false,
+    ) => {
+      const prev = workspaceRef.current;
+      const nextDraft = updater(prev);
+      const now = Date.now();
+      const next: AppWorkspaceState = {
+        ...nextDraft,
+        updatedAt: now,
+      };
+      workspaceRef.current = next;
+      broadcastLocalState(next, notifyTabs);
+      setWorkspace(next);
+      if (!skipDriveAutoSave) {
+        schedulePersonalDriveAutoSave();
+      }
+    },
+    [broadcastLocalState, schedulePersonalDriveAutoSave],
+  );
+
+  // Check optional self-hosted backend health on mount and when serverUrl/mode changes
+  useEffect(() => {
+    let cancelled = false;
+    const checkHealth = async () => {
+      const status = await checkBackendHealth(workspaceRef.current.cloud.serverUrl);
+      if (cancelled) return;
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: {
+          ...prev.cloud,
+          backendOnline: status.online,
+          aiBackendConfigured: status.aiConfigured,
+        },
+      }));
+    };
+    void checkHealth();
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace.cloud.serverUrl, workspace.cloud.mode, patchWorkspace]);
+
+  // Restore real authenticated session on mount (ONLY in Supabase or Backend modes — never touches Supabase in Personal Drive mode!)
+  useEffect(() => {
+    const cloudAtMount = workspaceRef.current.cloud;
+    const savedUser = cloudAtMount.user;
+    if (
+      !savedUser?.token ||
+      cloudAtMount.mode === 'personal-drive' ||
+      cloudAtMount.mode === 'local'
+    ) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const restoreSession = async () => {
+      const cloud = workspaceRef.current.cloud;
+      try {
+        const sessionData =
+          cloud.mode === 'supabase'
+            ? await supabaseGetMe(
+                cloud.supabaseUrl,
+                cloud.supabaseAnonKey,
+                savedUser.token,
+                savedUser.refreshToken,
+              )
+            : await backendGetMe(cloud.serverUrl, savedUser.token);
+        if (cancelled) return;
+        commitState(
+          (prev) => ({
+            ...prev,
+            groups: ensureTrailingEmptySlip(sessionData.groups),
+            cloud: {
+              ...prev.cloud,
+              connected: true,
+              backendOnline: cloud.mode === 'backend' ? true : prev.cloud.backendOnline,
+              user: sessionData.user,
+              accountEmail: sessionData.user.email,
+              lastSyncedAt: Date.now(),
+              syncStatus: 'synced',
+            },
+          }),
+          false,
+          true,
+        );
+      } catch (err) {
+        if (cancelled) return;
+        const status = (err as Error & { status?: number })?.status;
+        if (status === 401) {
+          commitState(
+            (prev) => ({
+              ...prev,
+              cloud: {
+                ...prev.cloud,
+                connected: false,
+                user: null,
+                accountEmail: '',
+                syncStatus: 'offline',
+                onlinePeerCount: 0,
+              },
+            }),
+            false,
+            true,
+          );
+        } else {
+          patchWorkspace((prev) => ({
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              backendOnline: false,
+              syncStatus: 'offline',
+            },
+          }));
+        }
+      }
+    };
+
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [commitState, patchWorkspace]);
+
+  // Handle incoming real-time server/Supabase WebSocket events
+  const handleRealtimeEvent = useCallback(
+    (event: CollabRealtimeEvent) => {
+      const selfId = workspaceRef.current.cloud.user?.id;
+
+      if (event.type === 'CONNECTED') {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            connected: true,
+            backendOnline: prev.cloud.mode === 'backend' ? true : prev.cloud.backendOnline,
+            syncStatus: 'synced',
+            lastSyncedAt: Date.now(),
+          },
+        }));
+        return;
+      }
+
+      if (event.type === 'DISCONNECTED') {
+        remoteCursorMapRef.current.clear();
+        setRemoteCursors([]);
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            syncStatus: prev.cloud.connected ? 'offline' : prev.cloud.syncStatus,
+            onlinePeerCount: 0,
+          },
+        }));
+        return;
+      }
+
+      if (event.type === 'ROOM_PRESENCE') {
+        const peersOnly = event.members.filter((m) => m.id !== selfId);
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            onlinePeerCount: peersOnly.length,
+          },
+          groups: prev.groups.map((g) => {
+            if (g.id !== event.groupId) return g;
+            const onlineById = new Map(event.members.map((m) => [m.id, m]));
+            const mergedMembers: CollaboratorPresence[] = g.members.map((m) => {
+              const live = onlineById.get(m.id);
+              return live
+                ? { ...m, activeSubjectId: live.activeSubjectId, lastSeen: live.lastSeen }
+                : m;
+            });
+            for (const live of event.members) {
+              if (!mergedMembers.some((m) => m.id === live.id)) {
+                mergedMembers.push(live);
+              }
+            }
+            return { ...g, members: mergedMembers };
+          }),
+        }));
+        return;
+      }
+
+      if (event.type === 'REMOTE_CURSOR') {
+        if (event.cursor.userId === selfId) return;
+        remoteCursorMapRef.current.set(event.cursor.userId, event.cursor);
+        flushCursorsState();
+        return;
+      }
+
+      if (event.type === 'CURSOR_LEAVE') {
+        if (remoteCursorMapRef.current.delete(event.userId)) {
+          flushCursorsState();
+        }
+        return;
+      }
+
+      if (event.type === 'MINDMAP_ACK') {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            syncStatus: 'synced',
+            lastSyncedAt: event.updatedAt,
+          },
+        }));
+        return;
+      }
+
+      if (event.type === 'MINDMAP_UPDATED') {
+        commitState(
+          (prev) => ({
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              syncStatus: 'synced',
+              lastSyncedAt: event.updatedAt,
+            },
+            groups: prev.groups.map((g) => {
+              if (g.id !== event.groupId) return g;
+              return {
+                ...g,
+                subjects: g.subjects.map((subj) =>
+                  subj.id === event.subjectId
+                    ? { ...subj, updatedAt: event.updatedAt, mindMap: event.mindMap }
+                    : subj,
+                ),
+              };
+            }),
+          }),
+          false,
+          true,
+        );
+        return;
+      }
+
+      if (event.type === 'SUBJECT_ADDED') {
+        commitState(
+          (prev) => ({
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              syncStatus: 'synced',
+              lastSyncedAt: Date.now(),
+            },
+            groups: prev.groups.map((g) => {
+              if (g.id !== event.groupId) return g;
+              const exists = g.subjects.some((s) => s.id === event.subject.id);
+              const nextSubjects = exists
+                ? g.subjects.map((s) => (s.id === event.subject.id ? event.subject : s))
+                : [...g.subjects, event.subject];
+              return { ...g, subjects: nextSubjects };
+            }),
+          }),
+          false,
+          true,
+        );
+        return;
+      }
+
+      if (event.type === 'GROUP_UPDATED') {
+        commitState(
+          (prev) => {
+            const exists = prev.groups.some((g) => g.id === event.group.id);
+            const nextGroups = exists
+              ? prev.groups.map((g) => (g.id === event.group.id ? event.group : g))
+              : ensureTrailingEmptySlip([...prev.groups.filter((g) => !g.isEmpty), event.group]);
+            return {
+              ...prev,
+              groups: nextGroups,
+              cloud: {
+                ...prev.cloud,
+                syncStatus: 'synced',
+                lastSyncedAt: Date.now(),
+              },
+            };
+          },
+          false,
+          true,
+        );
+      }
+    },
+    [commitState, flushCursorsState, patchWorkspace],
+  );
+
+  // Live WebSocket connection lifecycle (ONLY for Supabase or Backend modes)
+  const authToken = workspace.cloud.user?.token ?? '';
+  const authUserId = workspace.cloud.user?.id ?? '';
+  useEffect(() => {
+    const cloud = workspaceRef.current.cloud;
+    if (
+      !cloud.user ||
+      !cloud.connected ||
+      cloud.mode === 'local' ||
+      cloud.mode === 'personal-drive'
+    ) {
+      if (realtimeConnRef.current) {
+        realtimeConnRef.current.close();
+        realtimeConnRef.current = null;
+      }
+      remoteCursorMapRef.current.clear();
+      setRemoteCursors([]);
+      return undefined;
+    }
+
+    let conn: RealtimeConnectionHandle | null = null;
+    if (cloud.mode === 'supabase') {
+      if (cloud.supabaseUrl.trim() && cloud.supabaseAnonKey.trim()) {
+        conn = createSupabaseRealtimeConnection(
+          cloud.supabaseUrl,
+          cloud.supabaseAnonKey,
+          cloud.user,
+          handleRealtimeEvent,
+        );
+      }
+    } else if (cloud.mode === 'backend') {
+      conn = createBackendRealtimeConnection(
+        cloud.serverUrl,
+        cloud.user.token,
+        tabIdRef.current,
+        handleRealtimeEvent,
+      );
+    }
+
+    realtimeConnRef.current = conn;
+    if (conn && activeRoomRef.current.groupId) {
+      conn.joinRoom(activeRoomRef.current.groupId, activeRoomRef.current.subjectId);
+    }
+
+    return () => {
+      conn?.close();
+      if (realtimeConnRef.current === conn) {
+        realtimeConnRef.current = null;
+      }
+    };
+  }, [
+    authToken,
+    authUserId,
+    workspace.cloud.connected,
+    workspace.cloud.mode,
+    workspace.cloud.serverUrl,
+    workspace.cloud.supabaseUrl,
+    workspace.cloud.supabaseAnonKey,
+    handleRealtimeEvent,
+  ]);
+
+  // Flush pending mind-map edits on page hide / unload (both Backend and Supabase!)
+  useEffect(() => {
+    const flushPendingSaves = () => {
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.user && (cloud.mode === 'backend' || cloud.mode === 'supabase')) {
+        for (const item of pendingMindMapsRef.current.values()) {
+          if (cloud.mode === 'supabase') {
+            void supabaseSaveMindMap(
+              cloud.supabaseUrl,
+              cloud.supabaseAnonKey,
+              cloud.user.token,
+              item.groupId,
+              item.subjectId,
+              item.mindMap,
+              true,
+            ).catch(() => undefined);
+          } else {
+            void backendSaveMindMap(
+              cloud.serverUrl,
+              cloud.user.token,
+              tabIdRef.current,
+              item.groupId,
+              item.subjectId,
+              item.mindMap,
+              true,
+            ).catch(() => undefined);
+          }
+        }
+        pendingMindMapsRef.current.clear();
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingSaves);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingSaves);
+      for (const t of wsPatchTimersRef.current.values()) window.clearTimeout(t);
+      for (const t of restSaveTimersRef.current.values()) window.clearTimeout(t);
+      if (driveSaveTimerRef.current !== null) window.clearTimeout(driveSaveTimerRef.current);
+    };
+  }, []);
+
+  // Same-browser BroadcastChannel + cross-tab localStorage listener
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined;
+
+    const channel = new BroadcastChannel(CHANNEL_NAME);
+    channelRef.current = channel;
+
+    const updateTabCount = () => {
+      const count = 1 + peerTabsRef.current.size;
+      patchWorkspace((prev) =>
+        prev.cloud.activeTabCount === count
+          ? prev
+          : {
+              ...prev,
+              cloud: {
+                ...prev.cloud,
+                activeTabCount: count,
+              },
+            },
+      );
+    };
+
+    channel.onmessage = (event: MessageEvent<SyncEnvelope>) => {
+      const data = event.data;
+      if (!data || data.senderId === tabIdRef.current) return;
+
+      if (data.type === 'TAB_PING') {
+        peerTabsRef.current.add(data.senderId);
+        updateTabCount();
+        channel.postMessage({
+          type: 'TAB_PONG',
+          senderId: tabIdRef.current,
+          timestamp: Date.now(),
+        } satisfies SyncEnvelope);
+      } else if (data.type === 'TAB_PONG') {
+        peerTabsRef.current.add(data.senderId);
+        updateTabCount();
+      } else if (data.type === 'STATE_SYNC' && data.payload) {
+        patchWorkspace((prev) => {
+          if (prev.cloud.user && data.payload?.cloud.user?.id !== prev.cloud.user.id) {
+            return prev;
+          }
+          if (data.payload && data.payload.updatedAt > prev.updatedAt) {
+            return {
+              ...data.payload,
+              cloud: {
+                ...data.payload.cloud,
+                backendOnline: prev.cloud.backendOnline,
+                aiBackendConfigured: prev.cloud.aiBackendConfigured,
+                onlinePeerCount: prev.cloud.onlinePeerCount,
+                activeTabCount: 1 + peerTabsRef.current.size,
+                personalDrive: {
+                  ...data.payload.cloud.personalDrive,
+                  connected: prev.cloud.personalDrive.connected,
+                  hasSavedFolderHandle: prev.cloud.personalDrive.hasSavedFolderHandle,
+                },
+              },
+            };
+          }
+          return prev;
+        });
+      }
+    };
+
+    channel.postMessage({
+      type: 'TAB_PING',
+      senderId: tabIdRef.current,
+      timestamp: Date.now(),
+    } satisfies SyncEnvelope);
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY || !e.newValue) return;
+      try {
+        const incoming = JSON.parse(e.newValue) as AppWorkspaceState;
+        patchWorkspace((prev) => {
+          if (prev.cloud.user && incoming.cloud?.user?.id !== prev.cloud.user.id) return prev;
+          if (incoming.updatedAt > prev.updatedAt) {
+            return {
+              ...incoming,
+              cloud: {
+                ...incoming.cloud,
+                backendOnline: prev.cloud.backendOnline,
+                aiBackendConfigured: prev.cloud.aiBackendConfigured,
+                onlinePeerCount: prev.cloud.onlinePeerCount,
+                activeTabCount: 1 + peerTabsRef.current.size,
+                personalDrive: {
+                  ...incoming.cloud.personalDrive,
+                  connected: prev.cloud.personalDrive.connected,
+                  hasSavedFolderHandle: prev.cloud.personalDrive.hasSavedFolderHandle,
+                },
+              },
+            };
+          }
+          return prev;
+        });
+      } catch {
+        // Ignore malformed storage payload
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      channel.close();
+      channelRef.current = null;
+    };
+  }, [patchWorkspace]);
+
+  // ===========================================================================
+  // PERSONAL CLOUD DRIVE BINDING & PLAN A ASSET VAULT ACTIONS
+  // ===========================================================================
+
+  const applyBindDriveOutcome = useCallback(
+    async (outcome: BindDriveOutcome): Promise<BindDriveOutcome> => {
+      if (!outcome.ok) return outcome;
+
+      const currentlyLoggedInCollab = Boolean(
+        workspaceRef.current.cloud.user &&
+          (workspaceRef.current.cloud.mode === 'supabase' ||
+            workspaceRef.current.cloud.mode === 'backend'),
+      );
+      const nextMode: CloudBackendMode = currentlyLoggedInCollab
+        ? workspaceRef.current.cloud.mode
+        : 'personal-drive';
+
+      const now = Date.now();
+      const loaded = outcome.loadedWorkspace;
+
+      commitState(
+        (prev) => ({
+          ...prev,
+          groups:
+            loaded && !currentlyLoggedInCollab
+              ? ensureTrailingEmptySlip(loaded.groups)
+              : prev.groups,
+          darkMode:
+            loaded && !currentlyLoggedInCollab ? loaded.darkMode : prev.darkMode,
+          cloud: {
+            ...prev.cloud,
+            mode: nextMode,
+            providerName: providerNameForMode(nextMode),
+            connected: nextMode === 'personal-drive' ? true : prev.cloud.connected,
+            syncStatus: 'synced',
+            lastSyncedAt: now,
+            personalDrive: {
+              ...prev.cloud.personalDrive,
+              provider: outcome.provider,
+              connected: true,
+              accountLabel: outcome.accountLabel,
+              folderName: outcome.folderName,
+              folderId: outcome.folderId,
+              lastSavedAt: loaded ? loaded.savedAt : now,
+              hasSavedFolderHandle:
+                outcome.provider === 'local-folder'
+                  ? true
+                  : prev.cloud.personalDrive.hasSavedFolderHandle,
+            },
+          },
+        }),
+        true,
+        true, // Skip debounced write; if no file existed yet we write right below
+      );
+
+      if (!loaded) {
+        const writeRes = await saveWorkspaceToActiveDrive(workspaceRef.current);
+        if (writeRes.ok && writeRes.savedAt) {
+          patchWorkspace((prev) => ({
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              personalDrive: {
+                ...prev.cloud.personalDrive,
+                lastSavedAt: writeRes.savedAt ?? Date.now(),
+              },
+            },
+          }));
+        }
+      }
+
+      return outcome;
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const bindLocalCloudFolder = useCallback(async (): Promise<BindDriveOutcome> => {
+    const outcome = await connectLocalCloudFolder();
+    return applyBindDriveOutcome(outcome);
+  }, [applyBindDriveOutcome]);
+
+  const reconnectSavedLocalFolder = useCallback(async (): Promise<BindDriveOutcome> => {
+    const outcome = await reconnectSavedLocalCloudFolder();
+    return applyBindDriveOutcome(outcome);
+  }, [applyBindDriveOutcome]);
+
+  const bindGoogleDriveWithOAuth = useCallback(
+    async (clientId: string): Promise<BindDriveOutcome> => {
+      const outcome = await connectGoogleDriveWithOAuthPopup(clientId);
+      return applyBindDriveOutcome(outcome);
+    },
+    [applyBindDriveOutcome],
+  );
+
+  const bindGoogleDriveWithToken = useCallback(
+    async (accessToken: string): Promise<BindDriveOutcome> => {
+      const outcome = await connectGoogleDriveWithToken(accessToken);
+      return applyBindDriveOutcome(outcome);
+    },
+    [applyBindDriveOutcome],
+  );
+
+  const unbindCloudDrive = useCallback(() => {
+    if (driveSaveTimerRef.current !== null) {
+      window.clearTimeout(driveSaveTimerRef.current);
+      driveSaveTimerRef.current = null;
+    }
+    clearActiveDriveRuntime(true);
+    commitState(
+      (prev) => {
+        const nextMode: CloudBackendMode =
+          prev.cloud.mode === 'personal-drive'
+            ? prev.cloud.supabaseUrl.trim() && prev.cloud.supabaseAnonKey.trim()
+              ? 'supabase'
+              : 'local'
+            : prev.cloud.mode;
+        return {
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            mode: nextMode,
+            providerName: providerNameForMode(nextMode),
+            connected: prev.cloud.mode === 'personal-drive' ? false : prev.cloud.connected,
+            syncStatus: prev.cloud.mode === 'personal-drive' ? 'offline' : prev.cloud.syncStatus,
+            personalDrive: {
+              ...prev.cloud.personalDrive,
+              provider: 'none',
+              connected: false,
+              accountLabel: '',
+              folderName: '',
+              folderId: '',
+              hasSavedFolderHandle: false,
+            },
+          },
+        };
+      },
+      true,
+      true,
+    );
+  }, [commitState]);
+
+  const saveNowToCloudDrive = useCallback(async (): Promise<{
+    readonly ok: boolean;
+    readonly error?: string;
+  }> => {
+    const res = await saveWorkspaceToActiveDrive(workspaceRef.current);
+    if (res.ok) {
+      const savedAt = res.savedAt ?? Date.now();
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: {
+          ...prev.cloud,
+          syncStatus: 'synced',
+          lastSyncedAt: savedAt,
+          personalDrive: {
+            ...prev.cloud.personalDrive,
+            lastSavedAt: savedAt,
+          },
+        },
+      }));
+      return { ok: true };
+    }
+    return { ok: false, error: res.error };
+  }, [patchWorkspace]);
+
+  const reloadFromCloudDrive = useCallback(async (): Promise<{
+    readonly ok: boolean;
+    readonly error?: string;
+  }> => {
+    const res = await loadWorkspaceFromActiveDrive();
+    if (!res.ok || !res.payload) {
+      return { ok: false, error: res.error };
+    }
+    const payload = res.payload;
+    commitState(
+      (prev) => ({
+        ...prev,
+        groups: ensureTrailingEmptySlip(payload.groups),
+        darkMode: payload.darkMode,
+        cloud: {
+          ...prev.cloud,
+          syncStatus: 'synced',
+          lastSyncedAt: Date.now(),
+          personalDrive: {
+            ...prev.cloud.personalDrive,
+            lastSavedAt: payload.savedAt,
+          },
+        },
+      }),
+      true,
+      true,
+    );
+    return { ok: true };
+  }, [commitState]);
+
+  const archiveAssetToCloudDrive = useCallback(
+    async (
+      subfolder: 'assets' | 'exports',
+      filename: string,
+      blobOrDataUrl: Blob | string,
+    ): Promise<DriveAssetArchiveResult> => {
+      const result = await archiveAssetToActiveDrive(subfolder, filename, blobOrDataUrl);
+      if (result.ok) {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            personalDrive: {
+              ...prev.cloud.personalDrive,
+              archivedAssetCount: prev.cloud.personalDrive.archivedAssetCount + 1,
+              lastSavedAt: Date.now(),
+            },
+          },
+        }));
+      }
+      return result;
+    },
+    [patchWorkspace],
+  );
+
+  // ===========================================================================
+  // REAL SUPABASE / BACKEND AUTH & CONFIG ACTIONS
+  // ===========================================================================
+
+  const testSupabaseProject = useCallback(
+    async (url: string, anonKey: string): Promise<SupabaseTestResult> => {
+      return testSupabaseConnection(url, anonKey);
+    },
+    [],
+  );
+
+  const registerAccount = useCallback(
+    async (
+      email: string,
+      password: string,
+      displayName: string,
+      sealChar: string,
+    ): Promise<AuthActionResult> => {
+      const cloud = workspaceRef.current.cloud;
+      const targetMode: 'supabase' | 'backend' =
+        cloud.mode === 'supabase' ||
+        ((cloud.mode === 'personal-drive' || cloud.mode === 'local') &&
+          Boolean(cloud.supabaseUrl.trim() && cloud.supabaseAnonKey.trim()))
+          ? 'supabase'
+          : 'backend';
+
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: { ...prev.cloud, syncStatus: 'syncing' },
+      }));
+      try {
+        const payload = { email, password, displayName, sealChar };
+        const session =
+          targetMode === 'supabase'
+            ? await supabaseRegister(cloud.supabaseUrl, cloud.supabaseAnonKey, payload)
+            : await backendRegister(cloud.serverUrl, payload);
+
+        commitState(
+          (prev) => ({
+            ...prev,
+            groups: ensureTrailingEmptySlip(session.groups),
+            cloud: {
+              ...prev.cloud,
+              connected: true,
+              mode: targetMode,
+              providerName: providerNameForMode(targetMode),
+              backendOnline: targetMode === 'backend' ? true : prev.cloud.backendOnline,
+              user: session.user,
+              accountEmail: session.user.email,
+              lastSyncedAt: Date.now(),
+              syncStatus: 'synced',
+            },
+          }),
+          true,
+          true,
+        );
+        return { ok: true };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '註冊失敗，請稍後再試。';
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: { ...prev.cloud, syncStatus: 'error' },
+        }));
+        return { ok: false, error: message };
+      }
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const loginAccount = useCallback(
+    async (email: string, password: string): Promise<AuthActionResult> => {
+      const cloud = workspaceRef.current.cloud;
+      const targetMode: 'supabase' | 'backend' =
+        cloud.mode === 'supabase' ||
+        ((cloud.mode === 'personal-drive' || cloud.mode === 'local') &&
+          Boolean(cloud.supabaseUrl.trim() && cloud.supabaseAnonKey.trim()))
+          ? 'supabase'
+          : 'backend';
+
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: { ...prev.cloud, syncStatus: 'syncing' },
+      }));
+      try {
+        const payload = { email, password };
+        const session =
+          targetMode === 'supabase'
+            ? await supabaseLogin(cloud.supabaseUrl, cloud.supabaseAnonKey, payload)
+            : await backendLogin(cloud.serverUrl, payload);
+
+        commitState(
+          (prev) => ({
+            ...prev,
+            groups: ensureTrailingEmptySlip(session.groups),
+            cloud: {
+              ...prev.cloud,
+              connected: true,
+              mode: targetMode,
+              providerName: providerNameForMode(targetMode),
+              backendOnline: targetMode === 'backend' ? true : prev.cloud.backendOnline,
+              user: session.user,
+              accountEmail: session.user.email,
+              lastSyncedAt: Date.now(),
+              syncStatus: 'synced',
+            },
+          }),
+          true,
+          true,
+        );
+        return { ok: true };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '登入失敗，請確認帳號與密碼。';
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: { ...prev.cloud, syncStatus: 'error' },
+        }));
+        return { ok: false, error: message };
+      }
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const logoutAccount = useCallback(async (): Promise<void> => {
+    const cloud = workspaceRef.current.cloud;
+    realtimeConnRef.current?.close();
+    realtimeConnRef.current = null;
+    remoteCursorMapRef.current.clear();
+    setRemoteCursors([]);
+
+    if (cloud.user?.token) {
+      if (cloud.mode === 'supabase') {
+        await supabaseLogout(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user.token);
+      } else if (cloud.mode === 'backend') {
+        await backendLogout(cloud.serverUrl, cloud.user.token);
+      }
+    }
+
+    const fallbackToPersonalDrive = cloud.personalDrive.connected;
+    const nextMode: CloudBackendMode = fallbackToPersonalDrive ? 'personal-drive' : cloud.mode;
+
+    commitState(
+      (prev) => ({
+        ...prev,
+        groups: INITIAL_GROUPS,
+        cloud: {
+          ...prev.cloud,
+          mode: nextMode,
+          providerName: providerNameForMode(nextMode),
+          connected: fallbackToPersonalDrive,
+          user: null,
+          accountEmail: '',
+          onlinePeerCount: 0,
+          syncStatus: fallbackToPersonalDrive ? 'synced' : 'offline',
+        },
+      }),
+      true,
+      true,
+    );
+  }, [commitState]);
+
+  const saveCloudConfig = useCallback(
+    (patch: CloudConfigPatch) => {
+      commitState(
+        (prev) => {
+          const nextMode = patch.mode ?? prev.cloud.mode;
+          const nextConnected =
+            nextMode === 'personal-drive'
+              ? prev.cloud.personalDrive.connected
+              : prev.cloud.connected;
+          const nextAiKey =
+            patch.aiApiKey !== undefined
+              ? patch.aiApiKey.trim()
+              : patch.geminiApiKey !== undefined
+                ? patch.geminiApiKey.trim()
+                : prev.cloud.aiApiKey;
+          return {
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              mode: nextMode,
+              connected: nextConnected,
+              providerName: providerNameForMode(nextMode),
+              serverUrl:
+                patch.serverUrl !== undefined ? patch.serverUrl.trim() : prev.cloud.serverUrl,
+              supabaseUrl:
+                patch.supabaseUrl !== undefined
+                  ? patch.supabaseUrl.trim()
+                  : prev.cloud.supabaseUrl,
+              supabaseAnonKey:
+                patch.supabaseAnonKey !== undefined
+                  ? patch.supabaseAnonKey.trim()
+                  : prev.cloud.supabaseAnonKey,
+              geminiApiKey: nextAiKey,
+              aiApiKey: nextAiKey,
+              aiApiBaseUrl:
+                patch.aiApiBaseUrl !== undefined
+                  ? patch.aiApiBaseUrl.trim()
+                  : prev.cloud.aiApiBaseUrl,
+              aiModel:
+                patch.aiModel !== undefined ? patch.aiModel.trim() : prev.cloud.aiModel,
+              personalDrive: {
+                ...prev.cloud.personalDrive,
+                googleClientId:
+                  patch.googleClientId !== undefined
+                    ? patch.googleClientId.trim()
+                    : prev.cloud.personalDrive.googleClientId,
+                autoArchiveAssets:
+                  patch.autoArchiveAssets !== undefined
+                    ? patch.autoArchiveAssets
+                    : prev.cloud.personalDrive.autoArchiveAssets,
+              },
+            },
+          };
+        },
+        true,
+        true,
+      );
+    },
+    [commitState],
+  );
+
+  const setActiveRoom = useCallback(
+    (groupId: string | null, subjectId: string | null) => {
+      const prev = activeRoomRef.current;
+      if (prev.groupId === groupId && prev.subjectId === subjectId) return;
+      activeRoomRef.current = { groupId, subjectId };
+      realtimeConnRef.current?.joinRoom(groupId, subjectId);
+      if (!subjectId || prev.subjectId !== subjectId) {
+        remoteCursorMapRef.current.clear();
+        setRemoteCursors([]);
+      }
+    },
+    [],
+  );
+
+  const broadcastCursor = useCallback((subjectId: string, x: number, y: number) => {
+    const conn = realtimeConnRef.current;
+    if (!conn) return;
+    let groupId = activeRoomRef.current.groupId;
+    if (!groupId) {
+      const ownerGroup = workspaceRef.current.groups.find((g) =>
+        g.subjects.some((s) => s.id === subjectId),
+      );
+      groupId = ownerGroup?.id ?? null;
+    }
+    if (!groupId) return;
+    conn.sendCursor(groupId, subjectId, x, y);
+  }, []);
+
+  // ===========================================================================
+  // WORKSPACE CRUD (PERSONAL DRIVE AUTO-SAVE OR SUPABASE/SQLITE PERSISTENCE)
+  // ===========================================================================
+
+  const isRemoteCollabActive = (cloud: CloudSyncState): boolean =>
+    Boolean(cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'));
+
+  const addEmptyBambooSlip = useCallback((): string => {
+    const blankSlip = createEmptySlip();
+    commitState((prev) => ({
+      ...prev,
+      groups: [...prev.groups, blankSlip],
+    }));
+    return blankSlip.id;
+  }, [commitState]);
+
+  const createGroupOnSlip = useCallback(
+    (slipId: string, name: string, sealText: string): StudyGroup => {
+      const trimmedName = name.trim() || '新共讀書齋';
+      const resolvedSeal = Array.from(sealText.trim() || trimmedName || '卷')[0] || '卷';
+      const code = generateGroupCode();
+      const newGroupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const cloud = workspaceRef.current.cloud;
+      const selfMember: CollaboratorPresence = cloud.user
+        ? {
+            id: cloud.user.id,
+            name: cloud.user.displayName,
+            sealChar: cloud.user.sealChar,
+            accentToken: cloud.user.accentToken,
+            lastSeen: Date.now(),
+          }
+        : DEFAULT_COLLABORATORS[0];
+
+      const createdGroup: StudyGroup = {
+        id: newGroupId,
+        code,
+        name: trimmedName,
+        isEmpty: false,
+        sealText: resolvedSeal,
+        createdAt: Date.now(),
+        members: [selfMember],
+        subjects: [],
+      };
+
+      commitState((prev) => ({
+        ...prev,
+        groups: ensureTrailingEmptySlip(
+          prev.groups.map((g) => (g.id === slipId ? createdGroup : g)),
+        ),
+        cloud: {
+          ...prev.cloud,
+          syncStatus: isRemoteCollabActive(prev.cloud) ? 'syncing' : prev.cloud.syncStatus,
+        },
+      }));
+
+      // Persist ONLY when authenticated in Supabase or Backend mode (0% Supabase in Personal Drive mode!)
+      if (isRemoteCollabActive(cloud) && cloud.user) {
+        const persistPromise =
+          cloud.mode === 'supabase'
+            ? supabaseCreateGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, {
+                id: newGroupId,
+                code,
+                name: trimmedName,
+                sealText: resolvedSeal,
+              })
+            : backendCreateGroup(cloud.serverUrl, cloud.user.token, {
+                id: newGroupId,
+                code,
+                name: trimmedName,
+                sealText: resolvedSeal,
+              });
+
+        void persistPromise
+          .then((serverGroup) => {
+            commitState(
+              (prev) => ({
+                ...prev,
+                groups: ensureTrailingEmptySlip(
+                  prev.groups.map((g) => (g.id === newGroupId ? serverGroup : g)),
+                ),
+                cloud: {
+                  ...prev.cloud,
+                  syncStatus: 'synced',
+                  lastSyncedAt: Date.now(),
+                },
+              }),
+              false,
+              true,
+            );
+          })
+          .catch(() => {
+            patchWorkspace((prev) => ({
+              ...prev,
+              cloud: { ...prev.cloud, syncStatus: 'error' },
+            }));
+          });
+      }
+
+      return createdGroup;
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const joinGroupByCode = useCallback(
+    (slipId: string, rawCode: string): JoinGroupResult => {
+      const normalized = rawCode.trim().toUpperCase();
+      if (!normalized) {
+        return { ok: false, error: '請輸入群組代碼' };
+      }
+
+      const existing = workspaceRef.current.groups.find(
+        (g) => !g.isEmpty && g.code.toUpperCase() === normalized,
+      );
+      if (existing) {
+        return { ok: true, groupId: existing.id };
+      }
+
+      const cloud = workspaceRef.current.cloud;
+
+      if (isRemoteCollabActive(cloud) && cloud.user) {
+        const authUser = cloud.user;
+        const pending: Promise<JoinGroupResult> = (async () => {
+          try {
+            const joinedGroup =
+              cloud.mode === 'supabase'
+                ? await supabaseJoinGroup(
+                    cloud.supabaseUrl,
+                    cloud.supabaseAnonKey,
+                    authUser,
+                    normalized,
+                  )
+                : await backendJoinGroup(cloud.serverUrl, authUser.token, normalized);
+
+            commitState(
+              (prev) => {
+                const withoutDuplicate = prev.groups.filter((g) => g.id !== joinedGroup.id);
+                const replaced = withoutDuplicate.map((g) => (g.id === slipId ? joinedGroup : g));
+                const hasJoined = replaced.some((g) => g.id === joinedGroup.id);
+                const nextGroups = hasJoined ? replaced : [...replaced, joinedGroup];
+                return {
+                  ...prev,
+                  groups: ensureTrailingEmptySlip(nextGroups),
+                  cloud: {
+                    ...prev.cloud,
+                    syncStatus: 'synced',
+                    lastSyncedAt: Date.now(),
+                  },
+                };
+              },
+              true,
+              true,
+            );
+
+            return { ok: true, groupId: joinedGroup.id };
+          } catch (err) {
+            const message =
+              err instanceof Error
+                ? err.message
+                : `找不到代碼「${normalized}」的共讀群組，請確認代碼是否正確。`;
+            return { ok: false, error: message };
+          }
+        })();
+
+        return { ok: true, groupId: slipId, pending };
+      }
+
+      const directoryTemplate = JOINABLE_DIRECTORY_GROUPS[normalized];
+      if (directoryTemplate) {
+        const joined: StudyGroup = {
+          ...directoryTemplate,
+          id: slipId,
+          createdAt: Date.now(),
+        };
+        commitState((prev) => ({
+          ...prev,
+          groups: ensureTrailingEmptySlip(
+            prev.groups.map((g) => (g.id === slipId ? joined : g)),
+          ),
+        }));
+        return { ok: true, groupId: joined.id };
+      }
+
+      if (/^[A-Z0-9]{6}$/.test(normalized)) {
+        const customJoined: StudyGroup = {
+          id: slipId,
+          code: normalized,
+          name: `預覽共讀群 · ${normalized}`,
+          isEmpty: false,
+          sealText: '共',
+          createdAt: Date.now(),
+          members: DEFAULT_COLLABORATORS.slice(0, 1),
+          subjects: [
+            {
+              id: `subj-welcome-${Date.now()}`,
+              name: '共讀導讀大綱',
+              variantIndex: 0,
+              position: ISLAND_SLOTS[0],
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              mindMap: createBlankSubjectMindMap(),
+            },
+          ],
+        };
+        commitState((prev) => ({
+          ...prev,
+          groups: ensureTrailingEmptySlip(
+            prev.groups.map((g) => (g.id === slipId ? customJoined : g)),
+          ),
+        }));
+        return { ok: true, groupId: customJoined.id };
+      }
+
+      return {
+        ok: false,
+        error:
+          '登入 Supabase A 方案後可輸入任何書友的真實 6 碼邀請碼加入多人共編；單機／個人硬碟模式可試用 JUAN88、INK2026、SHUYUAN。',
+      };
+    },
+    [commitState],
+  );
+
+  const addSubjectIsland = useCallback(
+    (groupId: string, subjectName: string, preferredVariant?: number): SubjectIsland | null => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+      if (!targetGroup || targetGroup.subjects.length >= MAX_SUBJECT_ISLANDS) {
+        return null;
+      }
+
+      const usedVariants = new Set(targetGroup.subjects.map((s) => s.variantIndex));
+      let variantIndex =
+        typeof preferredVariant === 'number' && preferredVariant >= 0 && preferredVariant < 15
+          ? preferredVariant
+          : 0;
+
+      if (typeof preferredVariant !== 'number') {
+        for (let i = 0; i < MAX_SUBJECT_ISLANDS; i += 1) {
+          if (!usedVariants.has(i)) {
+            variantIndex = i;
+            break;
+          }
+        }
+      }
+
+      const slotIndex = targetGroup.subjects.length % ISLAND_SLOTS.length;
+      const now = Date.now();
+      const newIsland: SubjectIsland = {
+        id: `subj-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        name: subjectName.trim() || `新科目 ${targetGroup.subjects.length + 1}`,
+        variantIndex,
+        position: ISLAND_SLOTS[slotIndex],
+        createdAt: now,
+        updatedAt: now,
+        mindMap: createBlankSubjectMindMap(),
+      };
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) =>
+          g.id === groupId ? { ...g, subjects: [...g.subjects, newIsland] } : g,
+        ),
+        cloud: {
+          ...prev.cloud,
+          syncStatus: isRemoteCollabActive(prev.cloud) ? 'syncing' : prev.cloud.syncStatus,
+        },
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (isRemoteCollabActive(cloud) && cloud.user) {
+        const persistPromise =
+          cloud.mode === 'supabase'
+            ? supabaseAddSubject(
+                cloud.supabaseUrl,
+                cloud.supabaseAnonKey,
+                cloud.user.token,
+                groupId,
+                newIsland,
+              )
+            : backendAddSubject(cloud.serverUrl, cloud.user.token, groupId, {
+                id: newIsland.id,
+                name: newIsland.name,
+                variantIndex: newIsland.variantIndex,
+                position: newIsland.position,
+                mindMap: newIsland.mindMap,
+              });
+
+        void persistPromise
+          .then((serverSubject) => {
+            commitState(
+              (prev) => ({
+                ...prev,
+                groups: prev.groups.map((g) =>
+                  g.id === groupId
+                    ? {
+                        ...g,
+                        subjects: g.subjects.map((s) =>
+                          s.id === newIsland.id ? serverSubject : s,
+                        ),
+                      }
+                    : g,
+                ),
+                cloud: {
+                  ...prev.cloud,
+                  syncStatus: 'synced',
+                  lastSyncedAt: Date.now(),
+                },
+              }),
+              false,
+              true,
+            );
+          })
+          .catch(() => {
+            patchWorkspace((prev) => ({
+              ...prev,
+              cloud: { ...prev.cloud, syncStatus: 'error' },
+            }));
+          });
+      }
+
+      return newIsland;
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const updateSubjectMindMap = useCallback(
+    (
+      groupId: string,
+      subjectId: string,
+      updater: (prevMap: SubjectMindMap) => SubjectMindMap,
+    ) => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+      const targetSubject = targetGroup?.subjects.find((subj) => subj.id === subjectId);
+      if (!targetSubject) return;
+
+      const nextMindMap = updater(targetSubject.mindMap);
+      const updatedAtNow = Date.now();
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) => {
+          if (g.id !== groupId) return g;
+          return {
+            ...g,
+            subjects: g.subjects.map((subj) =>
+              subj.id === subjectId
+                ? {
+                    ...subj,
+                    updatedAt: updatedAtNow,
+                    mindMap: nextMindMap,
+                  }
+                : subj,
+            ),
+          };
+        }),
+        cloud: {
+          ...prev.cloud,
+          syncStatus: isRemoteCollabActive(prev.cloud) ? 'syncing' : prev.cloud.syncStatus,
+        },
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (!isRemoteCollabActive(cloud) || !cloud.user) return;
+
+      const key = `${groupId}:${subjectId}`;
+      pendingMindMapsRef.current.set(key, { groupId, subjectId, mindMap: nextMindMap });
+
+      // 1. Low-latency WebSocket patch (160ms debounce) for instant multiplayer live co-editing
+      const existingWsTimer = wsPatchTimersRef.current.get(key);
+      if (existingWsTimer !== undefined) window.clearTimeout(existingWsTimer);
+      wsPatchTimersRef.current.set(
+        key,
+        window.setTimeout(() => {
+          wsPatchTimersRef.current.delete(key);
+          const latest = pendingMindMapsRef.current.get(key);
+          if (latest && realtimeConnRef.current) {
+            realtimeConnRef.current.sendMindMapPatch(
+              latest.groupId,
+              latest.subjectId,
+              latest.mindMap,
+            );
+          }
+        }, 160),
+      );
+
+      // 2. Guaranteed REST persistence (420ms debounce) to Supabase Postgres / SQLite
+      const existingRestTimer = restSaveTimersRef.current.get(key);
+      if (existingRestTimer !== undefined) window.clearTimeout(existingRestTimer);
+      restSaveTimersRef.current.set(
+        key,
+        window.setTimeout(() => {
+          restSaveTimersRef.current.delete(key);
+          const latest = pendingMindMapsRef.current.get(key);
+          const latestCloud = workspaceRef.current.cloud;
+          if (!latest || !latestCloud.user || !isRemoteCollabActive(latestCloud)) return;
+          pendingMindMapsRef.current.delete(key);
+
+          const savePromise =
+            latestCloud.mode === 'supabase'
+              ? supabaseSaveMindMap(
+                  latestCloud.supabaseUrl,
+                  latestCloud.supabaseAnonKey,
+                  latestCloud.user.token,
+                  latest.groupId,
+                  latest.subjectId,
+                  latest.mindMap,
+                )
+              : backendSaveMindMap(
+                  latestCloud.serverUrl,
+                  latestCloud.user.token,
+                  tabIdRef.current,
+                  latest.groupId,
+                  latest.subjectId,
+                  latest.mindMap,
+                );
+
+          void savePromise
+            .then(({ updatedAt }) => {
+              patchWorkspace((prev) => ({
+                ...prev,
+                cloud: {
+                  ...prev.cloud,
+                  syncStatus: 'synced',
+                  lastSyncedAt: updatedAt,
+                },
+              }));
+            })
+            .catch(() => {
+              patchWorkspace((prev) => ({
+                ...prev,
+                cloud: { ...prev.cloud, syncStatus: 'error' },
+              }));
+            });
+        }, 420),
+      );
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const toggleCloudConnection = useCallback(() => {
+    commitState(
+      (prev) => {
+        const nextConnected = !prev.cloud.connected;
+        return {
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            connected: nextConnected,
+            syncStatus: nextConnected ? (prev.cloud.user ? 'syncing' : 'synced') : 'offline',
+            onlinePeerCount: nextConnected ? prev.cloud.onlinePeerCount : 0,
+          },
+        };
+      },
+      true,
+      true,
+    );
+  }, [commitState]);
+
+  const triggerCloudSync = useCallback(() => {
+    const cloud = workspaceRef.current.cloud;
+    patchWorkspace((prev) => ({
+      ...prev,
+      cloud: { ...prev.cloud, syncStatus: 'syncing' },
+    }));
+
+    if (cloud.mode === 'personal-drive' && cloud.personalDrive.connected) {
+      void saveNowToCloudDrive();
+      return;
+    }
+
+    if (isRemoteCollabActive(cloud) && cloud.user) {
+      const token = cloud.user.token;
+      const refreshToken = cloud.user.refreshToken;
+      const fetchPromise =
+        cloud.mode === 'supabase'
+          ? supabaseGetMe(cloud.supabaseUrl, cloud.supabaseAnonKey, token, refreshToken)
+          : backendGetMe(cloud.serverUrl, token);
+
+      void fetchPromise
+        .then((res) => {
+          commitState(
+            (prev) => ({
+              ...prev,
+              groups: ensureTrailingEmptySlip(res.groups),
+              cloud: {
+                ...prev.cloud,
+                connected: true,
+                backendOnline: prev.cloud.mode === 'backend' ? true : prev.cloud.backendOnline,
+                user: res.user,
+                accountEmail: res.user.email,
+                syncStatus: 'synced',
+                lastSyncedAt: Date.now(),
+              },
+            }),
+            true,
+            true,
+          );
+        })
+        .catch(() => {
+          patchWorkspace((prev) => ({
+            ...prev,
+            cloud: { ...prev.cloud, syncStatus: 'error' },
+          }));
+        });
+      return;
+    }
+
+    void checkBackendHealth(cloud.serverUrl).then((health) => {
+      commitState(
+        (prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            backendOnline: health.online,
+            aiBackendConfigured: health.aiConfigured,
+            syncStatus: health.online ? 'synced' : 'offline',
+            lastSyncedAt: Date.now(),
+          },
+        }),
+        true,
+        true,
+      );
+    });
+  }, [commitState, patchWorkspace, saveNowToCloudDrive]);
+
+  const toggleDarkMode = useCallback(() => {
+    commitState((prev) => ({
+      ...prev,
+      darkMode: !prev.darkMode,
+    }));
+  }, [commitState]);
+
+  const toggleDemoCollab = useCallback(() => {
+    commitState(
+      (prev) => ({
+        ...prev,
+        cloud: {
+          ...prev.cloud,
+          demoCollabEnabled: !prev.cloud.demoCollabEnabled,
+        },
+      }),
+      true,
+      true,
+    );
+  }, [commitState]);
+
+  const exportWorkspaceBackup = useCallback(() => {
+    const safeExport = {
+      ...workspaceRef.current,
+      cloud: {
+        ...workspaceRef.current.cloud,
+        geminiApiKey: '',
+        aiApiKey: '',
+        user: workspaceRef.current.cloud.user
+          ? { ...workspaceRef.current.cloud.user, token: '', refreshToken: '' }
+          : null,
+      },
+    };
+    const blob = new Blob([JSON.stringify(safeExport, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `偷卷不揪_書院備份_${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  return {
+    workspace,
+    addEmptyBambooSlip,
+    createGroupOnSlip,
+    joinGroupByCode,
+    addSubjectIsland,
+    updateSubjectMindMap,
+    toggleCloudConnection,
+    triggerCloudSync,
+    toggleDarkMode,
+    toggleDemoCollab,
+    exportWorkspaceBackup,
+    registerAccount,
+    loginAccount,
+    logoutAccount,
+    saveCloudConfig,
+    testSupabaseProject,
+    bindLocalCloudFolder,
+    reconnectSavedLocalFolder,
+    bindGoogleDriveWithOAuth,
+    bindGoogleDriveWithToken,
+    unbindCloudDrive,
+    saveNowToCloudDrive,
+    reloadFromCloudDrive,
+    archiveAssetToCloudDrive,
+    remoteCursors,
+    broadcastCursor,
+    setActiveRoom,
+  };
+}

@@ -1,0 +1,229 @@
+export type SceneView = 'landing' | 'group' | 'subject';
+
+export type BranchDirection = 'top' | 'right' | 'bottom' | 'left';
+
+export type MindMapTool = 'select' | 'brush' | 'highlighter' | 'eraser' | 'connect';
+
+export interface CollaboratorPresence {
+  readonly id: string;
+  readonly name: string;
+  readonly sealChar: string;
+  readonly accentToken: 'cinnabar' | 'mineral-cyan' | 'pine-jade' | 'gold-radiant';
+  readonly activeSubjectId?: string;
+  readonly cursor?: {
+    readonly x: number;
+    readonly y: number;
+  };
+  readonly lastSeen: number;
+}
+
+export interface MindMapNode {
+  readonly id: string;
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly parentId: string | null;
+  readonly direction: BranchDirection | null;
+  readonly fontSize: number;
+  readonly textColor: string;
+  readonly isRoot?: boolean;
+  readonly width?: number;
+  readonly height?: number;
+  readonly updatedBy?: string;
+}
+
+export interface MindMapRelation {
+  readonly id: string;
+  readonly sourceId: string;
+  readonly targetId: string;
+  readonly label: string;
+  readonly curveOffset: number;
+  readonly color: string;
+  readonly controlOffsetX?: number;
+  readonly controlOffsetY?: number;
+  readonly labelOffsetX?: number;
+  readonly labelOffsetY?: number;
+}
+
+export interface CanvasImageItem {
+  readonly id: string;
+  readonly src: string;
+  readonly caption: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly driveFileId?: string;
+  readonly driveAssetName?: string;
+  readonly driveProvider?: CloudDriveProvider;
+}
+
+export interface StrokePoint {
+  readonly x: number;
+  readonly y: number;
+  readonly pressure?: number;
+}
+
+export interface FreehandStroke {
+  readonly id: string;
+  readonly tool: 'brush' | 'highlighter';
+  readonly color: string;
+  readonly size: number;
+  readonly points: readonly StrokePoint[];
+}
+
+export interface SubjectMindMap {
+  readonly nodes: readonly MindMapNode[];
+  readonly relations: readonly MindMapRelation[];
+  readonly images: readonly CanvasImageItem[];
+  readonly strokes: readonly FreehandStroke[];
+}
+
+export interface SubjectIsland {
+  readonly id: string;
+  readonly name: string;
+  readonly variantIndex: number; // 0..14 (15 unique ink-wash island silhouettes)
+  readonly position: {
+    readonly x: number; // percentage 10..90
+    readonly y: number; // percentage 16..82
+  };
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly mindMap: SubjectMindMap;
+}
+
+export interface StudyGroup {
+  readonly id: string;
+  readonly code: string;
+  readonly name: string;
+  readonly isEmpty: boolean;
+  readonly sealText: string;
+  readonly createdAt: number;
+  readonly members: readonly CollaboratorPresence[];
+  readonly subjects: readonly SubjectIsland[];
+}
+
+export interface AuthUser {
+  readonly id: string;
+  readonly email: string;
+  readonly displayName: string;
+  readonly sealChar: string;
+  readonly accentToken: CollaboratorPresence['accentToken'];
+  readonly token: string;
+  readonly refreshToken?: string;
+}
+
+export interface RemoteCursor {
+  readonly userId: string;
+  readonly name: string;
+  readonly sealChar: string;
+  readonly accentToken: CollaboratorPresence['accentToken'];
+  readonly groupId: string;
+  readonly subjectId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly updatedAt: number;
+}
+
+/**
+ * - 'personal-drive': Solo / self-study mode storing everything directly in the user's own
+ *   Google Drive or synced local cloud-drive folder (zero Supabase usage).
+ * - 'supabase': Plan A hybrid collaborative mode (Supabase Auth + Postgres + Realtime sync,
+ *   paired with optional personal Cloud Drive as the large-asset vault for images & PDFs).
+ * - 'backend': Self-hosted Node SQLite + WebSocket server.
+ * - 'local': Browser-only localStorage offline mode.
+ */
+export type CloudBackendMode = 'personal-drive' | 'supabase' | 'backend' | 'local';
+
+export type CloudDriveProvider = 'none' | 'local-folder' | 'google-drive';
+
+export interface PersonalDriveState {
+  readonly provider: CloudDriveProvider;
+  readonly connected: boolean;
+  readonly accountLabel: string;
+  readonly folderName: string;
+  readonly folderId: string;
+  readonly googleClientId: string;
+  readonly lastSavedAt: number | null;
+  readonly archivedAssetCount: number;
+  readonly autoArchiveAssets: boolean;
+  readonly hasSavedFolderHandle?: boolean;
+}
+
+export interface CloudSyncState {
+  readonly connected: boolean;
+  readonly mode: CloudBackendMode;
+  readonly providerName: string;
+  readonly accountEmail: string;
+  readonly user: AuthUser | null;
+  readonly serverUrl: string;
+  readonly supabaseUrl: string;
+  readonly supabaseAnonKey: string;
+  readonly geminiApiKey: string;
+  readonly aiApiKey: string;
+  readonly aiApiBaseUrl: string;
+  readonly aiModel: string;
+  readonly backendOnline: boolean;
+  readonly aiBackendConfigured: boolean;
+  readonly lastSyncedAt: number;
+  readonly syncStatus: 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+  readonly activeTabCount: number;
+  readonly onlinePeerCount: number;
+  readonly demoCollabEnabled: boolean;
+  readonly personalDrive: PersonalDriveState;
+}
+
+export type PortalTransitionMode = 'bamboo-gold-suction' | 'island-cloud-pierce';
+
+export interface PortalTransitionState {
+  readonly active: boolean;
+  readonly mode: PortalTransitionMode;
+  readonly label: string;
+  readonly originX: number;
+  readonly originY: number;
+  readonly targetView: SceneView;
+  readonly targetGroupId?: string;
+  readonly targetSubjectId?: string;
+}
+
+export interface AuthActionResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly notice?: string;
+}
+
+export interface SupabaseTestResult {
+  readonly ok: boolean;
+  readonly tablesReady: boolean;
+  readonly emailConfirmEnabled?: boolean;
+  readonly message: string;
+}
+
+export interface DriveAssetArchiveResult {
+  readonly ok: boolean;
+  readonly provider: CloudDriveProvider;
+  readonly fileId?: string;
+  readonly fileName: string;
+  readonly folderPath: string;
+  readonly error?: string;
+}
+
+export interface CloudConfigPatch {
+  readonly mode?: CloudBackendMode;
+  readonly serverUrl?: string;
+  readonly supabaseUrl?: string;
+  readonly supabaseAnonKey?: string;
+  readonly geminiApiKey?: string;
+  readonly aiApiKey?: string;
+  readonly aiApiBaseUrl?: string;
+  readonly aiModel?: string;
+  readonly googleClientId?: string;
+  readonly autoArchiveAssets?: boolean;
+}
+
+export interface AppWorkspaceState {
+  readonly groups: readonly StudyGroup[];
+  readonly cloud: CloudSyncState;
+  readonly darkMode: boolean;
+  readonly updatedAt: number;
+}
