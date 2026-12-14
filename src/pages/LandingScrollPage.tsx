@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { useReducedMotion } from 'motion/react';
-import { Plus } from 'lucide-react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { Plus, Trash2 } from 'lucide-react';
 import BambooSlipItem from '../components/BambooSlipItem';
 import CloudSyncWidget, { type CloudSyncWidgetProps } from '../components/CloudSyncWidget';
 import GroupActionModal, { type GroupActionModalProps } from '../components/GroupActionModal';
@@ -20,6 +20,7 @@ export interface LandingScrollPageProps {
   readonly isPortalActive?: boolean;
   readonly onAddEmptySlip: () => string;
   readonly onCreateGroupOnSlip: GroupActionModalProps['onCreateGroup'];
+  readonly onDeleteGroup?: (groupId: string) => void;
   readonly onJoinGroupByCode: GroupActionModalProps['onJoinGroup'];
   readonly onEnterGroup: (group: StudyGroup, clientX: number, clientY: number) => void;
   readonly onToggleCloud: () => void;
@@ -264,6 +265,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   isPortalActive = false,
   onAddEmptySlip,
   onCreateGroupOnSlip,
+  onDeleteGroup,
   onJoinGroupByCode,
   onEnterGroup,
   onToggleCloud,
@@ -289,12 +291,14 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   const [selectedSlipId, setSelectedSlipId] = useState<string | null>(null);
   const [activatingSlipId, setActivatingSlipId] = useState<string | null>(null);
   const [modalSlipId, setModalSlipId] = useState<string | null>(null);
+  const [pendingDeleteGroup, setPendingDeleteGroup] = useState<StudyGroup | null>(null);
 
   // Direct DOM refs for 120fps zero-re-render center->left roll, drag momentum & cylinder physics
   const rowRef = useRef<HTMLDivElement>(null);
   const rollerTranslateRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const trackContentRef = useRef<HTMLDivElement>(null);
+  const creaseShadowRef = useRef<HTMLSpanElement>(null);
   const leftBodyScaleRef = useRef<HTMLDivElement>(null);
   const leftStavesRef = useRef<HTMLDivElement>(null);
   const leftSpiralRef = useRef<SVGGElement>(null);
@@ -302,13 +306,17 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
 
   // Physics engine mutable refs
   const centerShiftRef = useRef(0);
+  const unrolledAnchorRef = useRef(0); // Dynamic left roll stop based on group count (keeps small counts centered)
+  const targetUnrolledAnchorRef = useRef(0);
+  const hasMeasuredAnchorRef = useRef(false);
+  const isUnrolledRef = useRef(false);
   const offsetRef = useRef(0);
   const maxScrollRef = useRef(0);
   const velocityRef = useRef(0);
   const targetOffsetRef = useRef<number | null>(null);
   const spinOffsetRef = useRef(0);
   const spinVelocityRef = useRef(0);
-  const unrollProgressRef = useRef(0); // 0 = centered thick full roll; 1 = left-anchored unrolled rightward
+  const unrollProgressRef = useRef(0); // 0 = centered thick full roll; 1 = unrolled rightward from dynamic anchor
   const targetUnrollRef = useRef(0);
   const rafIdRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef(0);
@@ -339,7 +347,9 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
 
   /**
    * Synchronously applies GPU-composited transforms to the unified Bamboo Scroll:
-   * - Center-to-left rolling travel (`rollerX: centerShiftPx -> 0`)
+   * - Center-to-balanced-anchor rolling travel (`rollerX: centerShift -> unrolledAnchor`)
+   *   * Few groups: rolls only as far left as needed so the entire scroll stays balanced & centered
+   *   * Many groups: smoothly reaches the far-left anchor (0) and activates horizontal press-drag scrolling
    * - Rightward bamboo-slip peeling reveal (glued seamlessly to the cylinder's right tangent edge)
    * - Physically accurate cylindrical rotation & thickness:
    *   * Collapsed (u=0): thickest (scaleX=1.0), centered on the Xuan paper desk
@@ -350,19 +360,23 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   const applyTransforms = useCallback(() => {
     const u = unrollProgressRef.current;
     const centerShift = centerShiftRef.current;
+    const unrolledAnchor = unrolledAnchorRef.current;
     const offset = offsetRef.current;
     const maxScroll = maxScrollRef.current;
 
-    // 1. Unified bamboo roller horizontal position: centered (u=0) -> left anchor (u=1)
-    const rollerX = centerShift * (1 - u);
+    // 1. Unified bamboo roller horizontal position: centered (u=0) -> group-count-balanced anchor (u=1)
+    const rollerX = unrolledAnchor + (centerShift - unrolledAnchor) * (1 - u);
     if (rollerTranslateRef.current) {
       rollerTranslateRef.current.style.transform = `translate3d(${rollerX.toFixed(2)}px, 0, 0)`;
     }
+    if (creaseShadowRef.current) {
+      creaseShadowRef.current.style.transform = `translate3d(${rollerX.toFixed(2)}px, 0, 0)`;
+    }
 
-    // 2. Physical rolling rotation synced with BOTH center<->left travel AND slip dragging
-    // Rolling LEFT (u: 0->1) or dragging slips LEFT into left roller (offset increases)
-    // rotates the cylinder's front slats leftward; reverse rotates rightward.
-    const rollTravelPx = -centerShift * (1 - u) * 0.92;
+    // 2. Physical rolling rotation synced with BOTH horizontal travel AND slip dragging
+    // Rolling LEFT (rollerX decreases) or dragging slips LEFT into left roller (offset increases)
+    // rotates the cylinder's front slats leftward; reverse rotates rightward proportionally.
+    const rollTravelPx = -rollerX * 0.92;
     const totalRotationPx = offset + rollTravelPx + spinOffsetRef.current;
 
     const modStave =
@@ -423,7 +437,8 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
       } else if (u < 0.996) {
         const viewportW = viewport.clientWidth || window.innerWidth;
         const contentW = trackContentRef.current?.scrollWidth || viewportW;
-        const contentSpan = Math.min(viewportW, Math.max(contentW + 24, centerShift));
+        const availableRightSpan = Math.max(0, viewportW - rollerX);
+        const contentSpan = Math.min(availableRightSpan, contentW + 28);
         const revealSpan = u * contentSpan;
         const leftClip = Math.max(0, rollerX - 4);
         const rightEdge = Math.min(viewportW, rollerX + revealSpan);
@@ -438,37 +453,16 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         viewport.style.visibility = 'visible';
         viewport.style.opacity = '1';
         viewport.style.pointerEvents = 'auto';
-        viewport.style.clipPath = 'none';
-        webkitStyle.webkitClipPath = 'none';
+        // Keep left mask anchored to rollerX so rubber-banding slips disappear smoothly into the cylinder
+        const openClip =
+          rollerX > 1
+            ? `inset(-90px -24px -90px ${Math.max(0, rollerX - 3).toFixed(1)}px)`
+            : 'none';
+        viewport.style.clipPath = openClip;
+        webkitStyle.webkitClipPath = openClip;
       }
     }
   }, []);
-
-  const measureGeometry = useCallback(() => {
-    const row = rowRef.current;
-    const roller = rollerTranslateRef.current;
-    const viewport = viewportRef.current;
-    const content = trackContentRef.current;
-
-    if (row && roller) {
-      const rowRect = row.getBoundingClientRect();
-      const rollerW = roller.offsetWidth || 78;
-      // Exact horizontal offset that places the collapsed cylinder dead-center in the viewport
-      centerShiftRef.current = Math.max(0, window.innerWidth / 2 - (rowRect.left + rollerW / 2));
-    }
-
-    if (viewport && content) {
-      const maxScroll = Math.max(0, content.scrollWidth - viewport.clientWidth);
-      maxScrollRef.current = maxScroll;
-      if (!dragStateRef.current.engaged && offsetRef.current > maxScroll) {
-        offsetRef.current = maxScroll;
-      }
-    } else {
-      maxScrollRef.current = 0;
-    }
-
-    applyTransforms();
-  }, [applyTransforms]);
 
   const stopPhysicsLoop = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -488,7 +482,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
 
       let keepRunning = false;
 
-      // 1. Center <-> Left rolling & unroll/roll-up progression
+      // 1. Center <-> Balanced-Left rolling & unroll/roll-up progression
       const unrollDelta = targetUnrollRef.current - unrollProgressRef.current;
       if (Math.abs(unrollDelta) > 0.0025) {
         const rate = targetUnrollRef.current > unrollProgressRef.current ? 0.115 : 0.13;
@@ -496,6 +490,15 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         keepRunning = true;
       } else {
         unrollProgressRef.current = targetUnrollRef.current;
+      }
+
+      // 1b. Smooth dynamic anchor glide when adding/deleting slips while unrolled
+      const anchorDelta = targetUnrolledAnchorRef.current - unrolledAnchorRef.current;
+      if (Math.abs(anchorDelta) > 0.35) {
+        unrolledAnchorRef.current += anchorDelta * Math.min(1, 0.16 * frameRatio);
+        keepRunning = true;
+      } else {
+        unrolledAnchorRef.current = targetUnrolledAnchorRef.current;
       }
 
       // 2. Gentle spin impulse decay (wheel nudge / add slip feedback)
@@ -566,12 +569,76 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
     rafIdRef.current = window.requestAnimationFrame(step);
   }, [applyTransforms]);
 
+  const measureGeometry = useCallback(() => {
+    const row = rowRef.current;
+    const roller = rollerTranslateRef.current;
+    const viewport = viewportRef.current;
+    const content = trackContentRef.current;
+
+    let rowLeft = 0;
+    let rollerW = 78;
+    let centerShift = 0;
+
+    if (row && roller) {
+      const rowRect = row.getBoundingClientRect();
+      rowLeft = rowRect.left;
+      rollerW = roller.offsetWidth || 78;
+      // Exact horizontal offset that places the collapsed cylinder dead-center in the viewport
+      centerShift = Math.max(0, window.innerWidth / 2 - (rowLeft + rollerW / 2));
+      centerShiftRef.current = centerShift;
+    }
+
+    if (viewport && content) {
+      const viewportW = viewport.clientWidth || 0;
+      const contentW = content.scrollWidth || 0;
+
+      // Dynamically compute the unrolled cylinder stop based on group count (contentW):
+      // Thinned cylinder left edge = rowLeft + anchor + rollerW * 0.50;
+      // Slips right edge = rowLeft + rollerW - 6 + anchor + contentW.
+      // Solving (leftEdge + rightEdge) / 2 = window.innerWidth / 2 centers the entire scroll cleanly.
+      const idealCenteredAnchor =
+        (window.innerWidth - contentW - 1.5 * rollerW + 6) / 2 - rowLeft;
+      const maxAnchorFittingViewport = Math.max(0, viewportW - contentW);
+      const nextTargetAnchor = Math.max(
+        0,
+        Math.min(centerShift, maxAnchorFittingViewport, idealCenteredAnchor),
+      );
+
+      targetUnrolledAnchorRef.current = nextTargetAnchor;
+      if (!hasMeasuredAnchorRef.current || reduceMotion || !isUnrolledRef.current) {
+        unrolledAnchorRef.current = nextTargetAnchor;
+        hasMeasuredAnchorRef.current = true;
+      }
+
+      const effectiveViewportW = Math.max(0, viewportW - nextTargetAnchor);
+      const maxScroll = Math.max(0, contentW - effectiveViewportW);
+      maxScrollRef.current = maxScroll;
+      if (!dragStateRef.current.engaged && offsetRef.current > maxScroll) {
+        offsetRef.current = maxScroll;
+      }
+    } else {
+      targetUnrolledAnchorRef.current = 0;
+      unrolledAnchorRef.current = 0;
+      maxScrollRef.current = 0;
+    }
+
+    applyTransforms();
+
+    if (
+      isUnrolledRef.current &&
+      !reduceMotion &&
+      Math.abs(targetUnrolledAnchorRef.current - unrolledAnchorRef.current) > 0.5
+    ) {
+      startPhysicsLoop();
+    }
+  }, [applyTransforms, reduceMotion, startPhysicsLoop]);
+
   // Synchronously position the collapsed scroll dead-center BEFORE first paint (zero left-jump!)
   useLayoutEffect(() => {
     measureGeometry();
   }, [measureGeometry]);
 
-  // Keep centered anchor and scroll bounds synced across resizes and slip additions
+  // Keep centered anchor and scroll bounds synced across resizes and slip additions/deletions
   useEffect(() => {
     const viewport = viewportRef.current;
     const content = trackContentRef.current;
@@ -604,12 +671,15 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
 
   const handleToggleRoll = useCallback(() => {
     if (!isUnrolled) {
-      // Unroll: roll smoothly from CENTER -> LEFT while tapering thinner and peeling slips right
+      // Unroll: roll smoothly from CENTER -> balanced left anchor while tapering thinner and peeling slips right
+      isUnrolledRef.current = true;
       setIsUnrolled(true);
       offsetRef.current = 0;
       targetOffsetRef.current = null;
       velocityRef.current = 0;
       measureGeometry();
+      // Snap anchor directly to measured target before unrolling so travel starts cleanly from center -> target
+      unrolledAnchorRef.current = targetUnrolledAnchorRef.current;
 
       if (reduceMotion) {
         unrollProgressRef.current = 1;
@@ -622,9 +692,11 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
       return;
     }
 
-    // Roll back up: wind slips back into left cylinder, thicken to 1.0, and roll LEFT -> CENTER
+    // Roll back up: wind slips back into left cylinder, thicken to 1.0, and roll back to CENTER
+    isUnrolledRef.current = false;
     setSelectedSlipId(null);
     setModalSlipId(null);
+    setPendingDeleteGroup(null);
     setIsUnrolled(false);
     velocityRef.current = 0;
 
@@ -646,7 +718,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
       if (!isUnrolled) return;
       if (event.button !== 0 && event.pointerType === 'mouse') return;
       const targetEl = event.target as HTMLElement | null;
-      if (targetEl?.closest('[data-roller-control="true"]')) return;
+      if (targetEl?.closest('[data-roller-control="true"], [data-slip-delete="true"]')) return;
 
       velocityRef.current = 0;
       targetOffsetRef.current = null;
@@ -822,11 +894,53 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         targetOffsetRef.current = maxScrollRef.current;
         startPhysicsLoop();
       } else if (!reduceMotion) {
-        spinVelocityRef.current = 12;
+        spinVelocityRef.current = 6;
         startPhysicsLoop();
       }
     });
   }, [isUnrolled, onAddEmptySlip, measureGeometry, startPhysicsLoop, reduceMotion]);
+
+  const handleRequestDeleteSlip = useCallback(
+    (group: StudyGroup) => {
+      if (!isUnrolled || !onDeleteGroup) return;
+      if (performance.now() < suppressClickUntilRef.current) return;
+
+      if (group.isEmpty) {
+        onDeleteGroup(group.id);
+        setSelectedSlipId((prev) => (prev === group.id ? null : prev));
+        window.requestAnimationFrame(() => {
+          measureGeometry();
+        });
+        return;
+      }
+
+      setPendingDeleteGroup(group);
+    },
+    [isUnrolled, onDeleteGroup, measureGeometry],
+  );
+
+  const handleConfirmDeleteGroup = useCallback(() => {
+    if (!pendingDeleteGroup || !onDeleteGroup) return;
+    const deletedId = pendingDeleteGroup.id;
+    setPendingDeleteGroup(null);
+    setSelectedSlipId((prev) => (prev === deletedId ? null : prev));
+    onDeleteGroup(deletedId);
+
+    window.requestAnimationFrame(() => {
+      measureGeometry();
+    });
+  }, [pendingDeleteGroup, onDeleteGroup, measureGeometry]);
+
+  useEffect(() => {
+    if (!pendingDeleteGroup) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPendingDeleteGroup(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pendingDeleteGroup]);
 
   const handleGroupJoined = useCallback(
     (groupId: string) => {
@@ -838,11 +952,12 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         if (!viewport || !content) return;
         const slipEl = content.querySelector<HTMLElement>(`[data-slip-id="${groupId}"]`);
         if (!slipEl) return;
+        const effectiveViewportW = Math.max(0, viewport.clientWidth - unrolledAnchorRef.current);
         const target = Math.max(
           0,
           Math.min(
             maxScrollRef.current,
-            slipEl.offsetLeft - viewport.clientWidth / 2 + slipEl.offsetWidth / 2,
+            slipEl.offsetLeft - effectiveViewportW / 2 + slipEl.offsetWidth / 2,
           ),
         );
         targetOffsetRef.current = target;
@@ -851,6 +966,8 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
     },
     [measureGeometry, startPhysicsLoop],
   );
+
+  const emptySlipCount = groups.reduce((acc, g) => (g.isEmpty ? acc + 1 : acc), 0);
 
   return (
     <main
@@ -864,7 +981,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
       {/* Scene-1-Only Pre-Painted Jiangnan Shuimo Ink Painting Revealed by Irregular Brush Drops (~15s fade) */}
       <InkWashCursorLayer darkMode={darkMode} paused={isPortalActive} />
 
-      {/* Top-Right Corner: Minimalist Ink-Outlined Drifting Cloud (Zero visible text) */}
+      {/* Top-Right Corner: Hand-Painted Shuimo Ink-Wash Drifting Cloud (Zero visible text) */}
       <div
         className={`fixed z-30 transition-opacity duration-200 ${
           isPortalActive || activatingSlipId !== null
@@ -912,7 +1029,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         <InkstoneOrnament darkMode={darkMode} onToggleDarkMode={onToggleDarkMode} />
       </div>
 
-      {/* Main Xuan Paper Stage — Unified Persistent Bamboo Scroll (Centered -> Rolls Left & Unrolls Right) */}
+      {/* Main Xuan Paper Stage — Unified Persistent Bamboo Scroll (Centered -> Dynamic Roll Left & Unrolls Right) */}
       <section
         aria-label={isUnrolled ? '已展開的竹簡書卷' : '竹簡書卷'}
         className="relative z-10 w-full h-full flex items-center justify-start pl-[5%] sm:pl-[8.5%] pr-[4%] sm:pr-[6%]"
@@ -925,7 +1042,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         <div ref={rowRef} className="relative flex items-center w-full">
           {/* Single Persistent Rolled Bamboo Cylinder:
               - Collapsed: Centered dead-middle on the Xuan desk, full thickness (scaleX=1.0), ZERO visible text
-              - On Click: Smoothly rolls leftward to left anchor while tapering thinner & peeling slips rightward
+              - On Click: Smoothly rolls leftward proportionally to group count while tapering thinner & peeling slips rightward
               - On Left Click again: Winds slips smoothly back inside, thickens to 1.0, and rolls back to center */}
           <div
             ref={rollerTranslateRef}
@@ -966,10 +1083,11 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
               isDraggingTrack ? 'cursor-grabbing' : 'cursor-grab',
             ].join(' ')}
           >
-            {/* Subtle left rolled-under crease shadow where slats pay out from the left cylinder */}
+            {/* Subtle left rolled-under crease shadow tracking the cylinder's right tangent edge */}
             <span
+              ref={creaseShadowRef}
               aria-hidden="true"
-              className="pointer-events-none absolute left-0 top-14 bottom-14 w-3 z-20 bg-gradient-to-r from-bamboo-bark/35 to-transparent dark:from-night-ink/60"
+              className="pointer-events-none absolute left-0 top-14 bottom-14 sm:top-16 sm:bottom-16 w-3 z-20 will-change-transform bg-gradient-to-r from-bamboo-bark/35 to-transparent dark:from-night-ink/60"
             />
 
             <div
@@ -1004,7 +1122,9 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
                       totalCount={groups.length}
                       isSelected={selectedSlipId === group.id}
                       isActivating={activatingSlipId === group.id}
+                      canDelete={Boolean(onDeleteGroup) && (!group.isEmpty || emptySlipCount > 1)}
                       onSlipClick={handleSlipClick}
+                      onDeleteRequest={handleRequestDeleteSlip}
                     />
                   </div>
                 ))}
@@ -1052,6 +1172,90 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         onEnterCreatedGroup={triggerGroupEntry}
         onGroupJoined={handleGroupJoined}
       />
+
+      {/* Xuan-Paper Delete Bamboo Group Confirmation Modal */}
+      <AnimatePresence>
+        {pendingDeleteGroup && (
+          <motion.div
+            key="delete-group-backdrop"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-night-ink/35 dark:bg-night-ink/65 backdrop-blur-[4px]"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                setPendingDeleteGroup(null);
+              }
+            }}
+          >
+            <motion.div
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="delete-group-title"
+              aria-describedby="delete-group-desc"
+              className="w-full max-w-[380px] rounded-2xl bg-xuan-elevated dark:bg-night-slate border border-ink-deep/10 dark:border-ink-paper-light/15 shadow-xuan-float p-5 sm:p-6 space-y-4"
+              initial={{
+                opacity: 0,
+                scale: reduceMotion ? 1 : 0.95,
+                y: reduceMotion ? 0 : 8,
+              }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{
+                opacity: 0,
+                scale: reduceMotion ? 1 : 0.96,
+                y: reduceMotion ? 0 : 6,
+              }}
+              transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+            >
+              <div className="flex items-start gap-3">
+                <span className="shrink-0 inline-flex items-center justify-center w-10 h-10 rounded-xl bg-cinnabar/10 dark:bg-cinnabar-soft/15 border border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft">
+                  <Trash2 className="w-4 h-4" />
+                </span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <h2
+                    id="delete-group-title"
+                    className="font-kaiti text-lg font-medium text-ink-deep dark:text-ink-paper-light"
+                  >
+                    刪除竹簡群組
+                  </h2>
+                  <p
+                    id="delete-group-desc"
+                    className="text-xs sm:text-sm text-ink-wash dark:text-ink-mist leading-relaxed"
+                  >
+                    確定要刪除「
+                    <span className="font-kaiti font-semibold text-ink-deep dark:text-ink-paper-light">
+                      {pendingDeleteGroup.name}
+                    </span>
+                    」嗎？此群組內的{' '}
+                    <span className="font-mono tabular-nums font-medium text-ink-deep dark:text-ink-paper-light">
+                      {pendingDeleteGroup.subjects.length}
+                    </span>{' '}
+                    個科目心智圖將一併移除，且無法復原。
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteGroup(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-paper/85 dark:bg-night-elevated text-sm font-medium text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-ink transition-colors duration-150 tactile-press cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteGroup}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-cinnabar dark:bg-cinnabar-soft text-xuan-elevated text-sm font-medium hover:opacity-90 transition-opacity duration-150 tactile-press cursor-pointer"
+                >
+                  確認刪除
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </main>
   );
 };

@@ -20,6 +20,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
     workspace,
     addEmptyBambooSlip,
     createGroupOnSlip,
+    deleteGroup,
     joinGroupByCode,
     addSubjectIsland,
     updateSubjectMindMap,
@@ -63,6 +64,18 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
   const activeSubject = useMemo(
     () => activeGroup?.subjects.find((s) => s.id === activeSubjectId) ?? null,
     [activeGroup, activeSubjectId],
+  );
+
+  const handleDeleteGroup = useCallback(
+    (groupId: string) => {
+      deleteGroup(groupId);
+      if (activeGroupId === groupId) {
+        setActiveGroupId(null);
+        setActiveSubjectId(null);
+        setView('landing');
+      }
+    },
+    [activeGroupId, deleteGroup],
   );
 
   const handleEnterGroup = useCallback(
@@ -192,6 +205,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 isPortalActive={portal.active}
                 onAddEmptySlip={addEmptyBambooSlip}
                 onCreateGroupOnSlip={createGroupOnSlip}
+                onDeleteGroup={handleDeleteGroup}
                 onJoinGroupByCode={joinGroupByCode}
                 onEnterGroup={handleEnterGroup}
                 onToggleCloud={toggleCloudConnection}

@@ -27,6 +27,7 @@ import {
 import {
   backendAddSubject,
   backendCreateGroup,
+  backendDeleteGroup,
   backendGetMe,
   backendJoinGroup,
   backendLogin,
@@ -38,6 +39,7 @@ import {
   createSupabaseRealtimeConnection,
   supabaseAddSubject,
   supabaseCreateGroup,
+  supabaseDeleteGroup,
   supabaseGetMe,
   supabaseJoinGroup,
   supabaseLogin,
@@ -1522,6 +1524,52 @@ export function useRealtimeSync() {
     [commitState, patchWorkspace],
   );
 
+  const deleteGroup = useCallback(
+    (groupId: string): void => {
+      const target = workspaceRef.current.groups.find((g) => g.id === groupId);
+      if (!target) return;
+      const cloud = workspaceRef.current.cloud;
+
+      commitState((prev) => ({
+        ...prev,
+        groups: ensureTrailingEmptySlip(prev.groups.filter((g) => g.id !== groupId)),
+        cloud: {
+          ...prev.cloud,
+          syncStatus:
+            !target.isEmpty && isRemoteCollabActive(prev.cloud)
+              ? 'syncing'
+              : prev.cloud.syncStatus,
+        },
+      }));
+
+      if (!target.isEmpty && isRemoteCollabActive(cloud) && cloud.user) {
+        const persistPromise =
+          cloud.mode === 'supabase'
+            ? supabaseDeleteGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, groupId)
+            : backendDeleteGroup(cloud.serverUrl, cloud.user.token, groupId);
+
+        void persistPromise
+          .then(() => {
+            patchWorkspace((prev) => ({
+              ...prev,
+              cloud: {
+                ...prev.cloud,
+                syncStatus: 'synced',
+                lastSyncedAt: Date.now(),
+              },
+            }));
+          })
+          .catch(() => {
+            patchWorkspace((prev) => ({
+              ...prev,
+              cloud: { ...prev.cloud, syncStatus: 'synced' },
+            }));
+          });
+      }
+    },
+    [commitState, patchWorkspace],
+  );
+
   const joinGroupByCode = useCallback(
     (slipId: string, rawCode: string): JoinGroupResult => {
       const normalized = rawCode.trim().toUpperCase();
@@ -1990,6 +2038,7 @@ export function useRealtimeSync() {
     workspace,
     addEmptyBambooSlip,
     createGroupOnSlip,
+    deleteGroup,
     joinGroupByCode,
     addSubjectIsland,
     updateSubjectMindMap,

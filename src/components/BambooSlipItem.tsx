@@ -1,5 +1,6 @@
 import React from 'react';
 import { motion, useReducedMotion } from 'motion/react';
+import { X } from 'lucide-react';
 import type { CollaboratorPresence, StudyGroup } from '../types';
 
 export interface BambooSlipItemProps {
@@ -8,7 +9,9 @@ export interface BambooSlipItemProps {
   readonly totalCount: number;
   readonly isSelected: boolean;
   readonly isActivating: boolean;
+  readonly canDelete?: boolean;
   readonly onSlipClick: (group: StudyGroup, event: React.MouseEvent<HTMLButtonElement>) => void;
+  readonly onDeleteRequest?: (group: StudyGroup) => void;
 }
 
 interface GoldMoteSpec {
@@ -69,7 +72,9 @@ export const BambooSlipItem: React.FC<BambooSlipItemProps> = ({
   totalCount,
   isSelected,
   isActivating,
+  canDelete = false,
   onSlipClick,
+  onDeleteRequest,
 }) => {
   const reduceMotion = useReducedMotion();
   const unrollDelay = reduceMotion ? 0 : computeLeftToRightUnrollDelay(index, totalCount);
@@ -92,7 +97,7 @@ export const BambooSlipItem: React.FC<BambooSlipItemProps> = ({
 
   return (
     /* Outer wrapper owns ONLY the left-to-right unroll entrance & z-index elevation,
-       keeping the inner button's composite-only hover levitation transform 100% independent! */
+       keeping the inner hover levitation transform 100% independent! */
     <motion.div
       className={[
         'relative shrink-0',
@@ -134,26 +139,38 @@ export const BambooSlipItem: React.FC<BambooSlipItemProps> = ({
             }
       }
     >
-      <button
-        type="button"
-        draggable={false}
-        onClick={(event) => onSlipClick(group, event)}
-        aria-label={ariaLabel}
-        aria-pressed={!group.isEmpty ? isSelected : undefined}
+      {/* Shared hover-levitation container wrapping BOTH the main slip button AND the sibling
+          crown delete trigger so moving the pointer onto '×' never drops the lifted slip. */}
+      <div
         className={[
-          'group relative flex flex-col items-center justify-between',
-          'w-[42px] sm:w-[48px] h-[364px] sm:h-[424px] max-h-[68dvh]',
-          'py-3 px-0.5 rounded-[3px] bamboo-slip-surface bamboo-slip-interactive',
-          toneClass,
-          'border-y border-x border-bamboo-bark/65 dark:border-bamboo-bark/80',
-          'focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant cursor-pointer select-none',
+          'group/slip relative rounded-[3px] bamboo-slip-interactive',
           isActivating
-            ? '-translate-y-4 scale-[1.045] border-gold-radiant/75 shadow-bamboo-lift'
+            ? '-translate-y-4 scale-[1.045]'
             : isSelected
-              ? '-translate-y-5 scale-[1.035] border-gold-radiant/80 shadow-bamboo-lift ring-1 ring-gold-radiant/60'
+              ? '-translate-y-5 scale-[1.035]'
               : '',
         ].join(' ')}
       >
+        <button
+          type="button"
+          draggable={false}
+          onClick={(event) => onSlipClick(group, event)}
+          aria-label={ariaLabel}
+          aria-pressed={!group.isEmpty ? isSelected : undefined}
+          className={[
+            'group relative flex flex-col items-center justify-between',
+            'w-[42px] sm:w-[48px] h-[364px] sm:h-[424px] max-h-[68dvh]',
+            'py-3 px-0.5 rounded-[3px] bamboo-slip-surface',
+            toneClass,
+            'border-y border-x border-bamboo-bark/65 dark:border-bamboo-bark/80',
+            'focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant cursor-pointer select-none',
+            isActivating
+              ? 'border-gold-radiant/75 shadow-bamboo-lift'
+              : isSelected
+                ? 'border-gold-radiant/80 shadow-bamboo-lift ring-1 ring-gold-radiant/60'
+                : '',
+          ].join(' ')}
+        >
         {/* Warm dark-amber contrast vignette (opacity 0 -> 0.42) so molten gold calligraphy blazes vividly */}
         {isActivating && !group.isEmpty && (
           <span
@@ -211,7 +228,7 @@ export const BambooSlipItem: React.FC<BambooSlipItemProps> = ({
 
         {/* Top Crown Zone */}
         <div className="relative z-10 h-4 flex items-center justify-center">
-          {!group.isEmpty && isSelected && !isActivating && (
+          {!group.isEmpty && isSelected && !isActivating && !canDelete && (
             <span
               aria-hidden="true"
               className="w-1.5 h-1.5 rounded-full bg-gold-glow shadow-gold-aura"
@@ -369,7 +386,42 @@ export const BambooSlipItem: React.FC<BambooSlipItemProps> = ({
           aria-hidden="true"
           className="pointer-events-none absolute bottom-0 inset-x-[2px] h-[2px] rounded-full bg-bamboo-bark/55 dark:bg-night-ink/65 z-10"
         />
-      </button>
+        </button>
+
+        {/* Discreet Top-Crown Delete Trigger (Sibling of slip button — zero nested buttons,
+            lifts seamlessly with the slip on hover/focus/touch-select so pointer never drops off) */}
+        {canDelete && !isActivating && (
+          <button
+            type="button"
+            data-slip-delete="true"
+            draggable={false}
+            onPointerDown={(event) => {
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+              onDeleteRequest?.(group);
+            }}
+            aria-label={group.isEmpty ? '移除空白竹簡' : `刪除「${group.name}」群組`}
+            title={group.isEmpty ? '移除空白竹簡' : '刪除群組'}
+            className={[
+              'absolute top-[6px] left-1/2 -translate-x-1/2 z-30',
+              'w-[22px] h-[22px] sm:w-[24px] sm:h-[24px] rounded-full',
+              'inline-flex items-center justify-center',
+              'bg-xuan-elevated/90 dark:bg-night-slate/90 text-ink-wash dark:text-ink-paper-light/85',
+              'border border-bamboo-bark/50 dark:border-bamboo-mid/45 shadow-xuan-whisper',
+              'hover:bg-cinnabar dark:hover:bg-cinnabar-soft hover:text-xuan-elevated hover:border-cinnabar',
+              'focus:outline-none focus-visible:ring-2 focus-visible:ring-cinnabar',
+              'transition-[opacity,transform,background-color,color,border-color] duration-150 cursor-pointer tactile-press',
+              isSelected
+                ? 'opacity-100 scale-100 pointer-events-auto'
+                : 'opacity-0 scale-90 pointer-events-none group-hover/slip:opacity-100 group-hover/slip:scale-100 group-hover/slip:pointer-events-auto group-focus-within/slip:opacity-100 group-focus-within/slip:scale-100 group-focus-within/slip:pointer-events-auto',
+            ].join(' ')}
+          >
+            <X className="w-3 h-3 stroke-[2.2]" />
+          </button>
+        )}
+      </div>
     </motion.div>
   );
 };

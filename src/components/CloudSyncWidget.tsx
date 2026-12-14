@@ -23,6 +23,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { SHUIMO_CLOUD_URL } from '../assets/v2';
 import { APP_COPY } from '../data/mockData';
 import {
   getBuildGoogleClientIdStatus,
@@ -473,53 +474,31 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
 
   return (
     <>
-      {/* Zero-text minimalist ink-outlined drifting cloud trigger */}
+      {/* Zero-text hand-painted Shuimo ink-wash drifting cloud trigger (blends natively into Xuan paper & night study) */}
       <button
         type="button"
         onClick={() => setIsOpen(true)}
         aria-label={statusAriaLabel}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
-        className={`group relative inline-flex items-center justify-center min-w-[52px] min-h-[48px] p-2 rounded-full tactile-press focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant/70 ${className}`}
+        className={`group relative inline-flex items-center justify-center min-w-[74px] min-h-[48px] p-1 rounded-2xl inkstone-trigger focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant/70 cursor-pointer ${className}`}
       >
         <span className="relative inline-flex items-center justify-center">
-          <svg
-            viewBox="0 0 64 38"
-            className="w-12 h-7 sm:w-14 sm:h-8 overflow-visible text-ink-wash/80 dark:text-ink-paper-light/75 group-hover:text-ink-deep dark:group-hover:text-ink-paper-light transition-colors duration-150"
-            fill="none"
+          <img
+            src={SHUIMO_CLOUD_URL}
+            alt=""
             aria-hidden="true"
-          >
-            <path
-              d="M16.5 29.5H47.5C53.2 29.5 57.5 25.4 57.5 20.2C57.5 15.5 53.9 11.7 49.1 11.1C47.7 6.1 43.1 2.5 37.5 2.5C32.4 2.5 28 5.6 26.2 10.1C24.9 9.5 23.4 9.2 21.8 9.2C16.7 9.2 12.6 13.1 12.2 18C8.3 18.7 5.5 21.8 5.5 25.5C5.5 28 8.3 29.5 16.5 29.5Z"
-              className="fill-ink-wash/5 dark:fill-ink-paper-light/10"
-            />
-            <path
-              d="M14.5 29.2C9.4 29.2 6.2 26.8 6.2 23.5C6.2 20.1 9.1 17.5 12.8 17.2C13.6 12.5 17.6 9.1 22.5 9.1C24.1 9.1 25.6 9.5 26.9 10.2C28.8 5.8 33.1 3 38.1 3C43.8 3 48.5 6.8 49.7 12C54.1 12.7 57.4 16.2 57.4 20.4C57.4 25.2 53.2 29.2 47.6 29.2H22.2"
-              stroke="currentColor"
-              strokeWidth="1.45"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M27.8 22.4C29.4 20.1 32.8 19.8 34.9 21.6C36.6 23.1 36.2 25.8 34.1 26.5"
-              stroke="currentColor"
-              strokeWidth="1.1"
-              strokeLinecap="round"
-              className="opacity-55"
-            />
-            <path
-              d="M19.5 33.2C26.5 33.8 36.5 33.6 44.5 32.8"
-              stroke="currentColor"
-              strokeWidth="1"
-              strokeLinecap="round"
-              className="opacity-35"
-            />
-          </svg>
-
-          <span
-            aria-hidden="true"
-            className={`absolute bottom-0.5 right-0.5 w-2.5 h-2.5 rounded-full transition-opacity duration-200 ${triggerDotClass}`}
+            draggable={false}
+            loading="eager"
+            className="relative z-10 w-[86px] sm:w-[100px] lg:w-[112px] h-auto object-contain opacity-90 group-hover:opacity-100 mix-blend-multiply dark:mix-blend-normal dark:invert dark:brightness-90 dark:contrast-95 transition-opacity duration-200 select-none pointer-events-none"
           />
+
+          {(isPersonalDriveActive || isCollabLoggedIn || isGoogleExpired) && (
+            <span
+              aria-hidden="true"
+              className={`absolute bottom-1 right-2.5 z-20 w-2 h-2 rounded-full ring-2 ring-xuan-paper/80 dark:ring-night-ink/80 transition-opacity duration-200 ${triggerDotClass}`}
+            />
+          )}
         </span>
       </button>
 

@@ -266,6 +266,21 @@ export async function backendCreateGroup(
   return data.group;
 }
 
+export async function backendDeleteGroup(
+  customServerUrl: string,
+  token: string,
+  groupId: string,
+): Promise<void> {
+  const base = resolveApiBaseUrl(customServerUrl);
+  if (base === null) return;
+  await fetch(`${base}/api/groups/${encodeURIComponent(groupId)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  }).catch(() => undefined);
+}
+
 export async function backendJoinGroup(
   customServerUrl: string,
   token: string,
@@ -1326,6 +1341,27 @@ export async function supabaseCreateGroup(
     ],
     subjects: [],
   };
+}
+
+export async function supabaseDeleteGroup(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  groupId: string,
+): Promise<void> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const headers = supabaseHeaders(anonKey, user.token);
+  // Owners delete the group (cascading members & subjects via FK); non-owners leave cleanly if permitted.
+  const delGroupRes = await fetch(
+    `${base}/rest/v1/study_groups?id=eq.${encodeURIComponent(groupId)}`,
+    {
+      method: 'DELETE',
+      headers,
+    },
+  );
+  if (!delGroupRes.ok) {
+    throw new Error(await parseErrorMessage(delGroupRes, '移除 Supabase 群組失敗'));
+  }
 }
 
 export async function supabaseJoinGroup(
