@@ -153,9 +153,35 @@ let gisLoadPromise: Promise<NonNullable<NonNullable<PickerWindow['google']>['acc
 // =============================================================================
 // Build-Time Vercel GOOGLE_CLIENT_ID Helper & Validation
 // =============================================================================
+export type BuildGoogleClientIdStatus = 'ok' | 'empty' | 'looks_like_secret' | 'invalid_format';
+
 export function isValidGoogleClientId(cid: string): boolean {
-  const s = String(cid || '').trim();
-  return s.length >= 20 && s.endsWith('.apps.googleusercontent.com') && !/\s/.test(s);
+  const s = String(cid || '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '');
+  return (
+    s.length >= 20 &&
+    s.endsWith('.apps.googleusercontent.com') &&
+    !/\s/.test(s) &&
+    !s.includes('..')
+  );
+}
+
+export function getBuildGoogleClientIdStatus(): BuildGoogleClientIdStatus {
+  try {
+    if (
+      typeof __BUILD_GOOGLE_CLIENT_ID_STATUS__ === 'string' &&
+      (__BUILD_GOOGLE_CLIENT_ID_STATUS__ === 'ok' ||
+        __BUILD_GOOGLE_CLIENT_ID_STATUS__ === 'empty' ||
+        __BUILD_GOOGLE_CLIENT_ID_STATUS__ === 'looks_like_secret' ||
+        __BUILD_GOOGLE_CLIENT_ID_STATUS__ === 'invalid_format')
+    ) {
+      return __BUILD_GOOGLE_CLIENT_ID_STATUS__;
+    }
+  } catch {
+    // ignore
+  }
+  return getBuildInjectedGoogleClientId() ? 'ok' : 'empty';
 }
 
 export function getBuildInjectedGoogleClientId(): string {
@@ -182,7 +208,9 @@ export function resolveEffectiveGoogleClientId(customClientId?: string): {
   readonly fromEnv: boolean;
 } {
   const envCid = getBuildInjectedGoogleClientId();
-  const custom = (customClientId || '').trim();
+  const custom = (customClientId || '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '');
   if (isValidGoogleClientId(custom)) {
     return { clientId: custom, fromEnv: false };
   }

@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { APP_COPY } from '../data/mockData';
 import {
+  getBuildGoogleClientIdStatus,
   isValidGoogleClientId,
   resolveEffectiveGoogleClientId,
   type BindDriveOutcome,
@@ -179,6 +180,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const drive = cloud.personalDrive;
   const effectiveGoogle = resolveEffectiveGoogleClientId(googleClientIdDraft || drive.googleClientId);
   const googleApiReady = isValidGoogleClientId(effectiveGoogle.clientId);
+  const buildCidStatus = getBuildGoogleClientIdStatus();
   const hasRememberedGoogleUser = Boolean(drive.userEmail || drive.userName);
   const isGoogleExpired = hasRememberedGoogleUser && !drive.connected;
   const isPersonalDriveActive = drive.connected;
@@ -257,9 +259,19 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     const cid = effectiveGoogle.clientId;
     if (!isValidGoogleClientId(cid)) {
       setShowApiConfigDetails(true);
-      setDriveError(
-        '請先於下方展開填入 Google Client ID，或在 Vercel 專案環境變數中新增 GOOGLE_CLIENT_ID 後重新部屬。',
-      );
+      if (buildCidStatus === 'looks_like_secret') {
+        setDriveError(
+          '偵測到 Vercel 的 GOOGLE_CLIENT_ID 填入了用戶端密鑰（GOCSPX- 開頭），請改成以 .apps.googleusercontent.com 結尾的「用戶端 ID」並重新部屬。',
+        );
+      } else if (buildCidStatus === 'invalid_format') {
+        setDriveError(
+          '偵測到 Vercel 的 GOOGLE_CLIENT_ID 格式不正確（應為完整「數字-英數.apps.googleusercontent.com」，不可含省略號 .. 或空白），請更新為 Config 類型後重新部屬。',
+        );
+      } else {
+        setDriveError(
+          '請先於下方展開填入 Google Client ID，或在 Vercel 專案環境變數中新增 GOOGLE_CLIENT_ID 後重新部屬。',
+        );
+      }
       return;
     }
     setDriveBusy(true);
@@ -850,7 +862,11 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                               ? effectiveGoogle.fromEnv
                                 ? 'Google 雲端 API 已就緒（Vercel 環境變數）'
                                 : 'Google 雲端 API 已就緒（自訂 Client ID）'
-                              : '尚未設定 Google 雲端 API（點此填入或設定 Vercel 環境變數）'}
+                              : buildCidStatus === 'looks_like_secret'
+                                ? 'Vercel GOOGLE_CLIENT_ID 誤填成密鑰（GOCSPX-），請改填用戶端 ID'
+                                : buildCidStatus === 'invalid_format'
+                                  ? 'Vercel GOOGLE_CLIENT_ID 格式異常（請檢查是否截斷或含 ..）'
+                                  : '尚未設定 Google 雲端 API（點此填入或設定 Vercel 環境變數）'}
                           </span>
                         </button>
 
