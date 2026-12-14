@@ -8,23 +8,21 @@ import type {
 /**
  * Personal Cloud Drive Storage Engine for 「偷卷不揪」
  *
- * Supports two zero-backend ways for users to bind their OWN idle cloud drive:
- * 1. Local Synced Cloud Drive Folder (File System Access API `showDirectoryPicker`):
- *    - Works natively in Edge / Chrome / Brave with Google Drive for Desktop, OneDrive, iCloud, Dropbox.
- *    - Zero OAuth / zero API Key setup! Persists directory handle in IndexedDB for one-click reconnect.
- * 2. Google Drive REST API v3 (`drive.file` scope):
- *    - Works via Google OAuth 2.0 Popup (with user's Google Web Client ID) OR direct OAuth Access Token.
- *    - Creates/reuses `偷卷不揪書院/` + `assets/` + `exports/` directly inside the user's Google Drive.
+ * Primary cross-device backup:
+ * - Google Identity Services (GIS) OAuth + Google Drive `appDataFolder`
+ *   - Uses Vercel build-injected `GOOGLE_CLIENT_ID` (or `VITE_GOOGLE_CLIENT_ID`) automatically
+ *   - One-click Google account sign-in, reconnect (`prompt: ''`), switch account (`select_account`), & sign-out
+ *   - Stores `toujuan_bujiu_cloud_save_v1.json` privately in the user's hidden Google Drive `appDataFolder`
+ *   - Fetches Google avatar, display name, and email via OIDC `userinfo`
+ *   - Persists short-lived access token in `sessionStorage` across refreshes & detects 401 expiry cleanly
  *
- * Used in TWO modes:
- * - Solo Personal Drive Mode (`personal-drive`): ALL notes, groups, mind maps, images & PDFs are stored
- *   exclusively on the user's own Cloud Drive (0% Supabase quota used).
- * - Plan A Hybrid Mode (`supabase` + bound Cloud Drive): Lightweight text/JSON syncs in real time via
- *   Supabase, while heavy binary images & exported PDFs archive automatically into the user's own Drive.
+ * Optional desktop fallback:
+ * - Local Synced Cloud Drive Folder (File System Access API `showDirectoryPicker`)
  */
 
 const WORKSPACE_FOLDER_NAME = '偷卷不揪書院';
 const WORKSPACE_FILE_NAME = 'toujuan-workspace.json';
+const CLOUD_APPDATA_FILE_NAME = 'toujuan_bujiu_cloud_save_v1.json';
 const ASSETS_SUBFOLDER_NAME = 'assets';
 const EXPORTS_SUBFOLDER_NAME = 'exports';
 
@@ -32,10 +30,14 @@ const IDB_NAME = 'toujuan-bujiu-drive-handles-v1';
 const IDB_STORE = 'handles';
 const IDB_KEY_LOCAL_DIR = 'local-cloud-folder';
 
+const SS_GOOGLE_OAUTH_SESSION = 'toujuan_google_oauth_session_v1';
+const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 const GOOGLE_DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const GOOGLE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
-const GOOGLE_OAUTH_SCOPE =
-  'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile';
+const GOOGLE_APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata openid email profile';
+const CLOUD_FETCH_TIMEOUT_MS = 15000;
+const OAUTH_POPUP_TIMEOUT_MS = 90000;
+const MAX_APPDATA_PAYLOAD_BYTES = 4.6 * 1024 * 1024;
 
 interface WritableStreamLike {
   write(data: Blob | string | ArrayBuffer | Uint8Array): Promise<void>;
@@ -70,6 +72,39 @@ interface PickerWindow extends Window {
     readonly mode?: 'read' | 'readwrite';
     readonly startIn?: 'desktop' | 'documents' | 'downloads';
   }) => Promise<DirectoryHandleLike>;
+  __GOOGLE_CLIENT_ID__?: string;
+  google?: {
+    accounts?: {
+      oauth2?: {
+        initTokenClient: (config: {
+          client_id: string;
+          scope: string;
+          hint?: string;
+          callback: (resp: {
+            access_token?: string;
+            expires_in?: number | string;
+            error?: string;
+            error_description?: string;
+          }) => void;
+          error_callback?: (err: { type?: string; message?: string }) => void;
+        }) => {
+          requestAccessToken: (override?: { prompt?: string; hint?: string }) => void;
+        };
+        revoke?: (token: string, done?: () => void) => void;
+      };
+    };
+  };
+}
+
+export interface GoogleAccountProfile {
+  readonly name: string;
+  readonly email: string;
+  readonly picture: string;
+}
+
+export interface GoogleOAuthOptions {
+  readonly switchAccount?: boolean;
+  readonly loginHint?: string;
 }
 
 export interface DriveWorkspaceFilePayload {
@@ -84,6 +119,10 @@ export interface BindDriveSuccess {
   readonly ok: true;
   readonly provider: Exclude<CloudDriveProvider, 'none'>;
   readonly accountLabel: string;
+  readonly userName?: string;
+  readonly userEmail?: string;
+  readonly userAvatar?: string;
+  readonly tokenExpiresAt?: number | null;
   readonly folderName: string;
   readonly folderId: string;
   readonly loadedWorkspace: DriveWorkspaceFilePayload | null;
@@ -100,52 +139,123 @@ export type BindDriveOutcome = BindDriveSuccess | BindDriveFailure;
 
 interface GoogleDriveRuntime {
   accessToken: string;
-  accountLabel: string;
-  rootFolderId: string;
-  assetsFolderId: string;
-  exportsFolderId: string;
+  expiresAt: number | null;
+  profile: GoogleAccountProfile;
   workspaceFileId: string | null;
 }
 
 let activeLocalRootHandle: DirectoryHandleLike | null = null;
 let activeLocalAppDirHandle: DirectoryHandleLike | null = null;
 let activeGoogleRuntime: GoogleDriveRuntime | null = null;
+let gisLoadPromise: Promise<NonNullable<NonNullable<PickerWindow['google']>['accounts']>['oauth2']> | null =
+  null;
 
 // =============================================================================
-// OAuth Popup Callback Helper (runs safely if this page is opened as redirect)
+// Build-Time Vercel GOOGLE_CLIENT_ID Helper & Validation
 // =============================================================================
-export function consumeOAuthPopupCallbackIfPresent(): boolean {
+export function isValidGoogleClientId(cid: string): boolean {
+  const s = String(cid || '').trim();
+  return s.length >= 20 && s.endsWith('.apps.googleusercontent.com') && !/\s/.test(s);
+}
+
+export function getBuildInjectedGoogleClientId(): string {
   try {
-    if (typeof window === 'undefined' || !window.opener || !window.location.hash) {
-      return false;
-    }
-    const hash = window.location.hash.replace(/^#/, '');
-    const params = new URLSearchParams(hash);
-    const accessToken = params.get('access_token');
-    const state = params.get('state');
-    const error = params.get('error');
-    if (state !== 'toujuan-gdrive-oauth') {
-      return false;
-    }
-    if (accessToken) {
-      window.opener.postMessage(
-        { type: 'TOUJUAN_GDRIVE_OAUTH_TOKEN', accessToken },
-        window.location.origin,
-      );
-      window.close();
-      return true;
-    }
-    if (error) {
-      window.opener.postMessage(
-        { type: 'TOUJUAN_GDRIVE_OAUTH_ERROR', error },
-        window.location.origin,
-      );
-      window.close();
-      return true;
+    if (typeof __BUILD_GOOGLE_CLIENT_ID__ === 'string' && __BUILD_GOOGLE_CLIENT_ID__.trim()) {
+      return __BUILD_GOOGLE_CLIENT_ID__.trim();
     }
   } catch {
-    // Ignore cross-origin opener errors
+    // ignore if undefined in non-Vite test runners
   }
+  try {
+    const win = window as PickerWindow;
+    if (typeof win.__GOOGLE_CLIENT_ID__ === 'string' && win.__GOOGLE_CLIENT_ID__.trim()) {
+      return win.__GOOGLE_CLIENT_ID__.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function resolveEffectiveGoogleClientId(customClientId?: string): {
+  readonly clientId: string;
+  readonly fromEnv: boolean;
+} {
+  const envCid = getBuildInjectedGoogleClientId();
+  const custom = (customClientId || '').trim();
+  if (isValidGoogleClientId(custom)) {
+    return { clientId: custom, fromEnv: false };
+  }
+  if (isValidGoogleClientId(envCid)) {
+    return { clientId: envCid, fromEnv: true };
+  }
+  return { clientId: custom || envCid, fromEnv: Boolean(envCid && !custom) };
+}
+
+function sanitizeHttpsUrl(url?: string): string {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s.slice(0, 512) : '';
+}
+
+function isSupportedOAuthOrigin(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.location) return false;
+    const proto = window.location.protocol;
+    const host = String(window.location.hostname || '').toLowerCase();
+    if (proto === 'https:') return true;
+    if (proto === 'http:') {
+      return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// =============================================================================
+// SessionStorage Token Persistence (Seamless Reload Within Token Lifetime)
+// =============================================================================
+function persistGoogleSession(accessToken: string, expiresAt: number | null): void {
+  try {
+    window.sessionStorage.setItem(
+      SS_GOOGLE_OAUTH_SESSION,
+      JSON.stringify({ accessToken, expiresAt }),
+    );
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+function readStoredGoogleSession(): { readonly accessToken: string; readonly expiresAt: number | null } | null {
+  try {
+    const raw = window.sessionStorage.getItem(SS_GOOGLE_OAUTH_SESSION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { accessToken?: string; expiresAt?: number | null };
+    if (!parsed?.accessToken) return null;
+    if (typeof parsed.expiresAt === 'number' && parsed.expiresAt <= Date.now() + 30000) {
+      window.sessionStorage.removeItem(SS_GOOGLE_OAUTH_SESSION);
+      return null;
+    }
+    return {
+      accessToken: parsed.accessToken,
+      expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearStoredGoogleSession(): void {
+  try {
+    window.sessionStorage.removeItem(SS_GOOGLE_OAUTH_SESSION);
+  } catch {
+    // ignore
+  }
+}
+
+// Keep exported no-op helper for backwards compatibility with App/useRealtimeSync boot
+export function consumeOAuthPopupCallbackIfPresent(): boolean {
   return false;
 }
 
@@ -172,16 +282,25 @@ export function getActiveDriveRuntimeProvider(): CloudDriveProvider {
 }
 
 export function clearActiveDriveRuntime(alsoForgetSavedHandle = false): void {
+  const tokenToRevoke = activeGoogleRuntime?.accessToken;
   activeLocalRootHandle = null;
   activeLocalAppDirHandle = null;
   activeGoogleRuntime = null;
+  clearStoredGoogleSession();
+  if (tokenToRevoke) {
+    try {
+      (window as PickerWindow).google?.accounts?.oauth2?.revoke?.(tokenToRevoke, () => undefined);
+    } catch {
+      // ignore revoke errors
+    }
+  }
   if (alsoForgetSavedHandle) {
     void deleteSavedLocalFolderHandle();
   }
 }
 
 // =============================================================================
-// IndexedDB Persistence for FileSystemDirectoryHandle (Zero-Friction Reconnect)
+// IndexedDB Persistence for FileSystemDirectoryHandle (Optional Desktop Folder)
 // =============================================================================
 function openHandleDb(): Promise<IDBDatabase | null> {
   return new Promise((resolve) => {
@@ -317,10 +436,6 @@ export function dataUrlToBlob(dataUrl: string): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
-/**
- * Compresses large uploaded image data URLs for lightweight Supabase Postgres storage
- * while keeping full-resolution masters archived on the user's own Cloud Drive (Plan A).
- */
 export async function compressImageDataUrlForSupabase(
   dataUrl: string,
   maxDimension = 960,
@@ -333,7 +448,10 @@ export async function compressImageDataUrlForSupabase(
     const img = new Image();
     img.onload = () => {
       try {
-        const scale = Math.min(1, maxDimension / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const scale = Math.min(
+          1,
+          maxDimension / Math.max(img.naturalWidth || 1, img.naturalHeight || 1),
+        );
         const w = Math.max(1, Math.round((img.naturalWidth || 640) * scale));
         const h = Math.max(1, Math.round((img.naturalHeight || 480) * scale));
         const canvas = document.createElement('canvas');
@@ -366,7 +484,7 @@ export async function compressImageDataUrlForSupabase(
 }
 
 // =============================================================================
-// 1. LOCAL SYNCED CLOUD DRIVE FOLDER ADAPTER (Google Drive / OneDrive / iCloud)
+// 1. LOCAL SYNCED CLOUD DRIVE FOLDER ADAPTER (Optional Desktop Chrome/Edge)
 // =============================================================================
 async function resolveLocalAppDirectory(rootHandle: DirectoryHandleLike): Promise<DirectoryHandleLike> {
   if (rootHandle.name === WORKSPACE_FOLDER_NAME) {
@@ -390,7 +508,6 @@ async function readLocalWorkspaceFile(
 
 async function finalizeLocalFolderBind(rootHandle: DirectoryHandleLike): Promise<BindDriveOutcome> {
   const appDir = await resolveLocalAppDirectory(rootHandle);
-  // Ensure assets/ and exports/ subfolders exist
   await appDir.getDirectoryHandle(ASSETS_SUBFOLDER_NAME, { create: true });
   await appDir.getDirectoryHandle(EXPORTS_SUBFOLDER_NAME, { create: true });
 
@@ -409,79 +526,93 @@ async function finalizeLocalFolderBind(rootHandle: DirectoryHandleLike): Promise
   return {
     ok: true,
     provider: 'local-folder',
-    accountLabel: '本機同步雲端硬碟資料夾',
+    accountLabel: '本機同步雲端資料夾',
     folderName: displayFolder,
     folderId: appDir.name,
     loadedWorkspace: existing,
     message: existing
-      ? `已綁定「${displayFolder}」並成功載入既有的 ${existing.groups.filter((g) => !g.isEmpty).length} 個共讀群組！`
-      : `已綁定「${displayFolder}」，之後的筆記、圖片與匯出 PDF 將自動同步至您的雲端硬碟資料夾！`,
+      ? `已連結「${displayFolder}」並載入 ${existing.groups.filter((g) => !g.isEmpty).length} 個書卷群組。`
+      : `已連結「${displayFolder}」，筆記將自動同步寫入。`,
   };
 }
 
 export async function connectLocalCloudFolder(): Promise<BindDriveOutcome> {
-  if (!isLocalFolderPickerSupported()) {
+  const win = window as PickerWindow;
+  if (typeof win.showDirectoryPicker !== 'function') {
     return {
       ok: false,
-      error:
-        '目前瀏覽器不支援直接存取本機資料夾（建議使用電腦版 Chrome / Microsoft Edge，或改用下方 Google Drive API 綁定）。',
+      error: '此瀏覽器不支援選擇本機資料夾，請直接使用 Google 帳號雲端同步。',
     };
   }
   try {
-    const picker = (window as PickerWindow).showDirectoryPicker;
-    if (!picker) {
-      return { ok: false, error: '目前環境無法開啟資料夾選取視窗。' };
-    }
-    const handle = await picker({
-      id: 'toujuan-cloud-drive',
+    const rootHandle = await win.showDirectoryPicker({
+      id: 'toujuan-personal-cloud-drive',
       mode: 'readwrite',
       startIn: 'documents',
     });
-    return await finalizeLocalFolderBind(handle);
+    return await finalizeLocalFolderBind(rootHandle);
   } catch (err) {
-    if (err instanceof DOMException) {
-      if (err.name === 'AbortError') {
-        return { ok: false, error: '已取消選擇雲端硬碟資料夾。' };
-      }
-      if (err.name === 'SecurityError') {
-        return {
-          ok: false,
-          blockedByIframe: true,
-          error:
-            '目前位於預覽內嵌視窗（iframe），瀏覽器安全政策禁止直接選取本機資料夾；請將本 HTML 檔下載後直接用 Edge / Chrome 開啟即可免 Key 一鍵綁定，或直接使用下方的 Google Drive API 綁定！',
-        };
-      }
+    const domErr = err as { name?: string; message?: string };
+    if (domErr?.name === 'AbortError') {
+      return { ok: false, error: '已取消選擇資料夾。' };
     }
-    const message = err instanceof Error ? err.message : '綁定雲端資料夾失敗，請重試。';
-    return { ok: false, error: message };
+    if (domErr?.name === 'SecurityError' || isRunningInsideIframe()) {
+      return {
+        ok: false,
+        blockedByIframe: true,
+        error: '目前預覽框架限制本機資料夾選擇，請於正式網址使用 Google 帳號登入同步。',
+      };
+    }
+    return { ok: false, error: domErr?.message || '選擇本機資料夾失敗。' };
   }
 }
 
 export async function reconnectSavedLocalCloudFolder(): Promise<BindDriveOutcome> {
   const saved = await loadSavedLocalFolderHandle();
   if (!saved) {
-    return { ok: false, error: '尚未儲存上次綁定的資料夾，請重新選擇資料夾。' };
+    return { ok: false, error: '找不到先前連結的資料夾紀錄，請重新選擇。' };
   }
   try {
-    const currentPerm = saved.queryPermission
-      ? await saved.queryPermission({ mode: 'readwrite' })
-      : 'granted';
-    if (currentPerm !== 'granted' && saved.requestPermission) {
-      const requested = await saved.requestPermission({ mode: 'readwrite' });
-      if (requested !== 'granted') {
-        return { ok: false, error: '未獲得資料夾讀寫授權，請重新授權或另選資料夾。' };
+    if (typeof saved.queryPermission === 'function') {
+      const current = await saved.queryPermission({ mode: 'readwrite' });
+      if (current !== 'granted' && typeof saved.requestPermission === 'function') {
+        const granted = await saved.requestPermission({ mode: 'readwrite' });
+        if (granted !== 'granted') {
+          return { ok: false, error: '未取得資料夾讀寫權限。' };
+        }
       }
     }
     return await finalizeLocalFolderBind(saved);
   } catch (err) {
-    const message = err instanceof Error ? err.message : '重新連接資料夾失敗，請重新選擇。';
-    return { ok: false, error: message };
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '重新授權資料夾失敗。',
+    };
   }
 }
 
 // =============================================================================
-// 2. GOOGLE DRIVE REST API v3 ADAPTER (OAuth 2.0 Popup OR Direct Access Token)
+// 2. GOOGLE IDENTITY SERVICES (GIS) + GOOGLE DRIVE `appDataFolder` ADAPTER
 // =============================================================================
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = CLOUD_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      throw new Error('連線 Google 雲端逾時，請檢查網路後重試。');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function gdriveFetch(
   url: string,
   accessToken: string,
@@ -489,293 +620,438 @@ async function gdriveFetch(
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${accessToken}`);
-  return fetch(url, { ...init, headers });
+  return fetchWithTimeout(url, { ...init, headers });
 }
 
-async function parseGoogleError(res: Response, fallback: string): Promise<string> {
+class GoogleAuthExpiredError extends Error {
+  readonly status = 401;
+  constructor(msg = 'Google 授權已過期，請點「重新連線 Google 雲端同步」續連。') {
+    super(msg);
+  }
+}
+
+async function parseGoogleError(res: Response, fallback: string): Promise<Error> {
+  if (res.status === 401) {
+    clearStoredGoogleSession();
+    activeGoogleRuntime = null;
+    return new GoogleAuthExpiredError();
+  }
   try {
     const data = (await res.json()) as {
-      error?: { message?: string; status?: string };
+      error?: { message?: string };
       error_description?: string;
     };
     const msg = data.error?.message || data.error_description;
-    if (res.status === 401) {
-      return 'Google Drive 授權 Token 已失效或過期，請重新登入授權。';
-    }
-    if (res.status === 403) {
-      return `Google Drive 權限不足（請確認已勾選 drive.file 權限）：${msg || fallback}`;
-    }
-    return msg || fallback;
+    return new Error(msg ? `${fallback}：${msg}` : `${fallback} (HTTP ${res.status})`);
   } catch {
-    return `${fallback} (HTTP ${res.status})`;
+    return new Error(`${fallback} (HTTP ${res.status})`);
   }
 }
 
-async function findOrCreateGoogleFolder(
-  accessToken: string,
-  name: string,
-  parentId?: string,
-): Promise<string> {
-  const safeName = name.replace(/'/g, "\\'");
-  const parentFilter = parentId ? ` and '${parentId}' in parents` : '';
-  const query = `mimeType='application/vnd.google-apps.folder' and name='${safeName}' and trashed=false${parentFilter}`;
-  const listRes = await gdriveFetch(
-    `${GOOGLE_DRIVE_API}/files?q=${encodeURIComponent(query)}&fields=files(id,name)&pageSize=5`,
-    accessToken,
-  );
-  if (!listRes.ok) {
-    throw new Error(await parseGoogleError(listRes, `查詢 Google Drive 資料夾「${name}」失敗`));
-  }
-  const listData = (await listRes.json()) as { files?: { id: string; name: string }[] };
-  if (listData.files && listData.files.length > 0) {
-    return listData.files[0].id;
-  }
-
-  const createRes = await gdriveFetch(`${GOOGLE_DRIVE_API}/files?fields=id,name`, accessToken, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name,
-      mimeType: 'application/vnd.google-apps.folder',
-      ...(parentId ? { parents: [parentId] } : {}),
-    }),
-  });
-  if (!createRes.ok) {
-    throw new Error(await parseGoogleError(createRes, `建立 Google Drive 資料夾「${name}」失敗`));
-  }
-  const created = (await createRes.json()) as { id: string };
-  return created.id;
-}
-
-async function fetchGoogleAccountLabel(accessToken: string): Promise<string> {
+async function fetchGoogleUserProfile(accessToken: string): Promise<GoogleAccountProfile> {
+  // Primary: OIDC userinfo
   try {
-    const aboutRes = await gdriveFetch(
-      `${GOOGLE_DRIVE_API}/about?fields=user(displayName,emailAddress)`,
-      accessToken,
-    );
-    if (aboutRes.ok) {
-      const about = (await aboutRes.json()) as {
-        user?: { displayName?: string; emailAddress?: string };
+    const res = await gdriveFetch('https://www.googleapis.com/oauth2/v3/userinfo', accessToken);
+    if (res.status === 401) throw new GoogleAuthExpiredError();
+    if (res.ok) {
+      const info = (await res.json()) as {
+        name?: string;
+        given_name?: string;
+        email?: string;
+        picture?: string;
       };
-      if (about.user?.emailAddress) {
-        return about.user.displayName
-          ? `${about.user.displayName} (${about.user.emailAddress})`
-          : about.user.emailAddress;
+      if (info.email) {
+        const email = info.email.trim().toLowerCase();
+        return {
+          name: (info.name || info.given_name || email.split('@')[0] || 'Google 書生').trim().slice(0, 28),
+          email,
+          picture: sanitizeHttpsUrl(info.picture),
+        };
       }
     }
-  } catch {
-    // fallback to userinfo
+  } catch (err) {
+    if (err instanceof GoogleAuthExpiredError) throw err;
   }
-  try {
-    const infoRes = await gdriveFetch('https://www.googleapis.com/oauth2/v3/userinfo', accessToken);
-    if (infoRes.ok) {
-      const info = (await infoRes.json()) as { name?: string; email?: string };
-      if (info.email) return info.name ? `${info.name} (${info.email})` : info.email;
-    }
-  } catch {
-    // ignore
-  }
-  return 'Google Drive 個人雲端硬碟';
-}
 
-async function findWorkspaceFileInGoogleDrive(
-  accessToken: string,
-  rootFolderId: string,
-): Promise<string | null> {
-  const query = `name='${WORKSPACE_FILE_NAME}' and '${rootFolderId}' in parents and trashed=false`;
-  const res = await gdriveFetch(
-    `${GOOGLE_DRIVE_API}/files?q=${encodeURIComponent(query)}&fields=files(id,name,modifiedTime)&pageSize=1`,
+  // Fallback: Drive about API
+  const aboutRes = await gdriveFetch(
+    `${GOOGLE_DRIVE_API}/about?fields=user(displayName,emailAddress,photoLink)`,
     accessToken,
   );
-  if (!res.ok) return null;
+  if (aboutRes.status === 401) throw new GoogleAuthExpiredError();
+  if (aboutRes.ok) {
+    const about = (await aboutRes.json()) as {
+      user?: { displayName?: string; emailAddress?: string; photoLink?: string };
+    };
+    if (about.user?.emailAddress) {
+      const email = about.user.emailAddress.trim().toLowerCase();
+      return {
+        name: (about.user.displayName || email.split('@')[0] || 'Google 書生').trim().slice(0, 28),
+        email,
+        picture: sanitizeHttpsUrl(about.user.photoLink),
+      };
+    }
+  }
+
+  return {
+    name: 'Google 帳號',
+    email: '',
+    picture: '',
+  };
+}
+
+async function findAppDataWorkspaceFile(accessToken: string): Promise<string | null> {
+  const q = encodeURIComponent(`name='${CLOUD_APPDATA_FILE_NAME}' and trashed=false`);
+  const url = `${GOOGLE_DRIVE_API}/files?spaces=appDataFolder&q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=5`;
+  const res = await gdriveFetch(url, accessToken);
+  if (!res.ok) {
+    throw await parseGoogleError(res, '查詢 Google 雲端存檔失敗');
+  }
   const data = (await res.json()) as { files?: { id: string }[] };
   return data.files?.[0]?.id ?? null;
 }
 
-async function readWorkspaceFromGoogleDrive(
+async function downloadAppDataWorkspaceFile(
   accessToken: string,
   fileId: string,
 ): Promise<DriveWorkspaceFilePayload | null> {
-  const res = await gdriveFetch(`${GOOGLE_DRIVE_API}/files/${fileId}?alt=media`, accessToken);
-  if (!res.ok) return null;
+  const res = await gdriveFetch(
+    `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`,
+    accessToken,
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw await parseGoogleError(res, '下載 Google 雲端存檔失敗');
+  }
   const text = await res.text();
+  if (!text.trim()) return null;
   return parseWorkspaceJson(text);
 }
 
-async function uploadMultipartToGoogleDrive(
+async function uploadAppDataWorkspaceFile(
   accessToken: string,
-  metadata: Record<string, unknown>,
-  blob: Blob,
-  existingFileId?: string | null,
-): Promise<{ readonly id: string; readonly webViewLink?: string }> {
-  const boundary = `toujuan_boundary_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
-    metadata,
-  )}\r\n--${boundary}\r\nContent-Type: ${blob.type || 'application/octet-stream'}\r\n\r\n`;
-  const closingPart = `\r\n--${boundary}--`;
-  const body = new Blob([metaPart, blob, closingPart], {
-    type: `multipart/related; boundary=${boundary}`,
-  });
-
-  const url = existingFileId
-    ? `${GOOGLE_UPLOAD_API}/files/${encodeURIComponent(existingFileId)}?uploadType=multipart&fields=id,webViewLink`
-    : `${GOOGLE_UPLOAD_API}/files?uploadType=multipart&fields=id,webViewLink`;
-
-  const res = await gdriveFetch(url, accessToken, {
-    method: existingFileId ? 'PATCH' : 'POST',
-    headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-    body,
-  });
-
-  if (!res.ok) {
-    throw new Error(await parseGoogleError(res, '上傳檔案至 Google Drive 失敗'));
+  jsonString: string,
+  existingFileId: string | null,
+): Promise<string> {
+  if (jsonString.length > MAX_APPDATA_PAYLOAD_BYTES) {
+    throw new Error('存檔體積超過 Google Drive 單次上傳上限（4.6 MB），請減少大圖後再備份。');
   }
-  return (await res.json()) as { readonly id: string; readonly webViewLink?: string };
+
+  // Update existing file via media PATCH (safe for appDataFolder without re-sending parents)
+  if (existingFileId) {
+    const patchUrl = `${GOOGLE_UPLOAD_API}/files/${encodeURIComponent(existingFileId)}?uploadType=media&fields=id,modifiedTime`;
+    const patchRes = await gdriveFetch(patchUrl, accessToken, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: jsonString,
+    });
+    if (patchRes.ok) {
+      const updated = (await patchRes.json()) as { id: string };
+      return updated.id;
+    }
+    if (patchRes.status !== 404) {
+      throw await parseGoogleError(patchRes, '更新 Google 雲端存檔失敗');
+    }
+  }
+
+  // First create inside appDataFolder via multipart/related
+  let boundary = `toujuan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+  while (jsonString.includes(boundary)) {
+    boundary += Math.random().toString(36).slice(2, 5);
+  }
+  const metadata = {
+    name: CLOUD_APPDATA_FILE_NAME,
+    parents: ['appDataFolder'],
+    mimeType: 'application/json',
+  };
+  const body =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${jsonString}\r\n` +
+    `--${boundary}--\r\n`;
+
+  const postRes = await gdriveFetch(
+    `${GOOGLE_UPLOAD_API}/files?uploadType=multipart&fields=id,modifiedTime`,
+    accessToken,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body,
+    },
+  );
+  if (!postRes.ok) {
+    throw await parseGoogleError(postRes, '建立 Google 雲端存檔失敗');
+  }
+  const created = (await postRes.json()) as { id: string };
+  return created.id;
 }
 
-export async function connectGoogleDriveWithToken(rawToken: string): Promise<BindDriveOutcome> {
-  const accessToken = rawToken.trim().replace(/^Bearer\s+/i, '');
-  if (!accessToken) {
-    return { ok: false, error: '請填入有效的 Google OAuth Access Token。' };
+// Dynamic on-demand Google Identity Services (GIS) loader
+function loadGoogleIdentityServices(): Promise<
+  NonNullable<NonNullable<PickerWindow['google']>['accounts']>['oauth2']
+> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.reject(new Error('僅支援於瀏覽器環境進行 Google 登入。'));
   }
-  try {
-    const accountLabel = await fetchGoogleAccountLabel(accessToken);
-    const rootFolderId = await findOrCreateGoogleFolder(accessToken, WORKSPACE_FOLDER_NAME);
-    const [assetsFolderId, exportsFolderId, workspaceFileId] = await Promise.all([
-      findOrCreateGoogleFolder(accessToken, ASSETS_SUBFOLDER_NAME, rootFolderId),
-      findOrCreateGoogleFolder(accessToken, EXPORTS_SUBFOLDER_NAME, rootFolderId),
-      findWorkspaceFileInGoogleDrive(accessToken, rootFolderId),
-    ]);
+  const win = window as PickerWindow;
+  if (win.google?.accounts?.oauth2) {
+    return Promise.resolve(win.google.accounts.oauth2);
+  }
+  if (gisLoadPromise) return gisLoadPromise;
 
+  gisLoadPromise = new Promise((resolve, reject) => {
+    let scriptEl = document.querySelector<HTMLScriptElement>(`script[src="${GIS_SCRIPT_URL}"]`);
+    if (scriptEl && scriptEl.dataset.gisFailed === '1') {
+      scriptEl.remove();
+      scriptEl = null;
+    }
+
+    const cleanupFailed = () => {
+      if (scriptEl) {
+        scriptEl.dataset.gisFailed = '1';
+        scriptEl.remove();
+      }
+      gisLoadPromise = null;
+    };
+
+    const timer = window.setTimeout(() => {
+      cleanupFailed();
+      reject(new Error('載入 Google 登入元件逾時，請確認網路連線正常。'));
+    }, 12000);
+
+    const onLoad = () => {
+      window.clearTimeout(timer);
+      const oauth2 = (window as PickerWindow).google?.accounts?.oauth2;
+      if (oauth2) {
+        resolve(oauth2);
+      } else {
+        cleanupFailed();
+        reject(new Error('Google 登入元件尚未就緒，請稍後重試。'));
+      }
+    };
+
+    const onError = () => {
+      window.clearTimeout(timer);
+      cleanupFailed();
+      reject(new Error('無法連線至 Google 登入服務，請檢查網路或廣告攔截器設定。'));
+    };
+
+    if (scriptEl) {
+      scriptEl.addEventListener('load', onLoad, { once: true });
+      scriptEl.addEventListener('error', onError, { once: true });
+      return;
+    }
+
+    scriptEl = document.createElement('script');
+    scriptEl.src = GIS_SCRIPT_URL;
+    scriptEl.async = true;
+    scriptEl.defer = true;
+    scriptEl.onload = onLoad;
+    scriptEl.onerror = onError;
+    document.head.appendChild(scriptEl);
+  });
+
+  return gisLoadPromise;
+}
+
+async function finalizeGoogleTokenConnection(
+  accessToken: string,
+  expiresAt: number | null,
+): Promise<BindDriveOutcome> {
+  try {
+    const [profile, workspaceFileId] = await Promise.all([
+      fetchGoogleUserProfile(accessToken),
+      findAppDataWorkspaceFile(accessToken),
+    ]);
     const loadedWorkspace = workspaceFileId
-      ? await readWorkspaceFromGoogleDrive(accessToken, workspaceFileId)
+      ? await downloadAppDataWorkspaceFile(accessToken, workspaceFileId)
       : null;
 
     activeLocalRootHandle = null;
     activeLocalAppDirHandle = null;
     activeGoogleRuntime = {
       accessToken,
-      accountLabel,
-      rootFolderId,
-      assetsFolderId,
-      exportsFolderId,
+      expiresAt,
+      profile,
       workspaceFileId,
     };
+    persistGoogleSession(accessToken, expiresAt);
+
+    const accountLabel = profile.email
+      ? `${profile.name} (${profile.email})`
+      : profile.name || 'Google 雲端硬碟';
 
     return {
       ok: true,
       provider: 'google-drive',
       accountLabel,
-      folderName: `Google Drive / ${WORKSPACE_FOLDER_NAME}`,
-      folderId: rootFolderId,
+      userName: profile.name,
+      userEmail: profile.email,
+      userAvatar: profile.picture,
+      tokenExpiresAt: expiresAt,
+      folderName: 'Google 雲端專屬存檔空間',
+      folderId: 'appDataFolder',
       loadedWorkspace,
       message: loadedWorkspace
-        ? `已綁定 Google Drive（${accountLabel}），並載入 ${loadedWorkspace.groups.filter((g) => !g.isEmpty).length} 個既有共讀群組！`
-        : `已綁定 Google Drive（${accountLabel}），並建立「${WORKSPACE_FOLDER_NAME}」專屬資料夾！`,
+        ? `已連線 Google 帳號（${profile.email || profile.name}），並載入 ${loadedWorkspace.groups.filter((g) => !g.isEmpty).length} 個雲端共讀群組。`
+        : `已連線 Google 帳號（${profile.email || profile.name}），已建立個人跨裝置雲端存檔。`,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Google Drive 綁定失敗。';
+    const message = err instanceof Error ? err.message : 'Google 雲端連線失敗。';
     return { ok: false, error: message };
   }
 }
 
-export async function connectGoogleDriveWithOAuthPopup(
-  rawClientId: string,
-): Promise<BindDriveOutcome> {
-  const clientId = rawClientId.trim();
-  if (!clientId) {
-    return { ok: false, error: '請先填入 Google Cloud OAuth 2.0 Web Client ID。' };
+export async function tryRestoreGoogleDriveSession(): Promise<BindDriveOutcome | null> {
+  const stored = readStoredGoogleSession();
+  if (!stored) return null;
+  const outcome = await finalizeGoogleTokenConnection(stored.accessToken, stored.expiresAt);
+  if (!outcome.ok) {
+    clearStoredGoogleSession();
+    return null;
   }
-  if (typeof window === 'undefined' || !window.location.origin.startsWith('http')) {
+  return outcome;
+}
+
+export async function connectGoogleDriveWithToken(rawToken: string): Promise<BindDriveOutcome> {
+  const accessToken = rawToken.trim().replace(/^Bearer\s+/i, '');
+  if (!accessToken) {
+    return { ok: false, error: '請填入有效的 Google Access Token。' };
+  }
+  return finalizeGoogleTokenConnection(accessToken, Date.now() + 50 * 60 * 1000);
+}
+
+export async function connectGoogleDriveWithOAuthPopup(
+  rawClientId?: string,
+  options?: GoogleOAuthOptions,
+): Promise<BindDriveOutcome> {
+  const { clientId } = resolveEffectiveGoogleClientId(rawClientId);
+  if (!isValidGoogleClientId(clientId)) {
     return {
       ok: false,
       error:
-        'Google OAuth 彈窗授權需在 http(s) 網址下執行；若您是雙擊本機 HTML 檔開啟，建議直接使用上方的「本機同步雲端資料夾」或貼上 Google Access Token！',
+        '尚未設定 Google Client ID。部署至 Vercel 請在環境變數填入 GOOGLE_CLIENT_ID，或於下方展開填入。',
     };
   }
-
-  const redirectUri = `${window.location.origin}${window.location.pathname}`;
-  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-  authUrl.searchParams.set('client_id', clientId);
-  authUrl.searchParams.set('redirect_uri', redirectUri);
-  authUrl.searchParams.set('response_type', 'token');
-  authUrl.searchParams.set('scope', GOOGLE_OAUTH_SCOPE);
-  authUrl.searchParams.set('include_granted_scopes', 'true');
-  authUrl.searchParams.set('prompt', 'consent');
-  authUrl.searchParams.set('state', 'toujuan-gdrive-oauth');
-
-  const popup = window.open(
-    authUrl.toString(),
-    'toujuan-gdrive-auth',
-    'width=520,height=640,menubar=no,toolbar=no,status=no',
-  );
-  if (!popup) {
+  if (!isSupportedOAuthOrigin()) {
     return {
       ok: false,
-      error: '瀏覽器攔截了 Google 登入彈窗，請允許彈出式視窗後再試一次。',
+      error: 'Google 帳號登入需在 Vercel 正式網址（https://）或 localhost 環境下使用。',
     };
   }
 
-  const tokenResult = await new Promise<{ readonly token?: string; readonly error?: string }>(
-    (resolve) => {
-      let settled = false;
-      const finish = (outcome: { readonly token?: string; readonly error?: string }) => {
-        if (settled) return;
-        settled = true;
-        window.removeEventListener('message', onMessage);
-        window.clearInterval(pollTimer);
-        window.clearTimeout(timeoutTimer);
-        resolve(outcome);
-      };
-
-      const onMessage = (event: MessageEvent) => {
-        if (event.origin !== window.location.origin) return;
-        const data = event.data as {
-          type?: string;
-          accessToken?: string;
-          error?: string;
-        } | null;
-        if (!data) return;
-        if (data.type === 'TOUJUAN_GDRIVE_OAUTH_TOKEN' && data.accessToken) {
-          finish({ token: data.accessToken });
-        } else if (data.type === 'TOUJUAN_GDRIVE_OAUTH_ERROR') {
-          finish({ error: `Google 授權未完成：${data.error || 'access_denied'}` });
-        }
-      };
-
-      const pollTimer = window.setInterval(() => {
-        if (popup.closed) {
-          finish({ error: 'Google 登入視窗已關閉，授權尚未完成。' });
-        }
-      }, 450);
-
-      const timeoutTimer = window.setTimeout(() => {
-        try {
-          popup.close();
-        } catch {
-          // ignore
-        }
-        finish({ error: 'Google 授權逾時，請重新點擊綁定。' });
-      }, 120000);
-
-      window.addEventListener('message', onMessage);
-    },
-  );
-
-  if (!tokenResult.token) {
-    return { ok: false, error: tokenResult.error || '未能取得 Google 授權 Token。' };
+  let oauth2: NonNullable<NonNullable<PickerWindow['google']>['accounts']>['oauth2'];
+  try {
+    oauth2 = await loadGoogleIdentityServices();
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '載入 Google 登入元件失敗。',
+    };
   }
-  return connectGoogleDriveWithToken(tokenResult.token);
+  if (!oauth2) {
+    return { ok: false, error: 'Google 登入元件未能初始化。' };
+  }
+
+  const loginHint = options?.switchAccount ? undefined : options?.loginHint?.trim() || undefined;
+  const promptMode = options?.switchAccount
+    ? 'select_account'
+    : loginHint
+      ? ''
+      : 'select_account';
+
+  const tokenResult = await new Promise<{
+    readonly accessToken?: string;
+    readonly expiresAt?: number;
+    readonly error?: string;
+  }>((resolve) => {
+    let settled = false;
+    const finish = (outcome: {
+      readonly accessToken?: string;
+      readonly expiresAt?: number;
+      readonly error?: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(outcome);
+    };
+
+    const timer = window.setTimeout(() => {
+      finish({ error: 'Google 登入授權逾時，請重新點擊連線。' });
+    }, OAUTH_POPUP_TIMEOUT_MS);
+
+    try {
+      const tokenClient = oauth2.initTokenClient({
+        client_id: clientId,
+        scope: GOOGLE_APPDATA_SCOPE,
+        hint: loginHint,
+        callback: (resp) => {
+          if (resp.error) {
+            finish({
+              error:
+                resp.error === 'access_denied'
+                  ? '您已取消 Google 雲端授權。'
+                  : `Google 授權未完成：${resp.error_description || resp.error}`,
+            });
+            return;
+          }
+          if (!resp.access_token) {
+            finish({ error: 'Google 未回傳存取憑證，請稍後再試。' });
+            return;
+          }
+          const expiresSec = Math.max(300, Number(resp.expires_in) || 3600);
+          finish({
+            accessToken: resp.access_token,
+            expiresAt: Date.now() + expiresSec * 1000,
+          });
+        },
+        error_callback: (err) => {
+          if (err?.type === 'popup_closed') {
+            finish({ error: 'Google 登入視窗已關閉。' });
+          } else if (err?.type === 'popup_failed_to_open') {
+            finish({ error: '瀏覽器攔截了 Google 登入視窗，請允許彈出視窗後重試。' });
+          } else {
+            finish({ error: err?.message || 'Google 登入發生異常。' });
+          }
+        },
+      });
+
+      tokenClient.requestAccessToken({
+        prompt: promptMode,
+        ...(loginHint ? { hint: loginHint } : {}),
+      });
+    } catch (err) {
+      finish({ error: err instanceof Error ? err.message : '啟動 Google 登入失敗。' });
+    }
+  });
+
+  if (!tokenResult.accessToken) {
+    return { ok: false, error: tokenResult.error || '未能完成 Google 登入授權。' };
+  }
+
+  return finalizeGoogleTokenConnection(
+    tokenResult.accessToken,
+    tokenResult.expiresAt ?? Date.now() + 55 * 60 * 1000,
+  );
 }
 
 // =============================================================================
-// 3. UNIFIED WORKSPACE READ / WRITE & BINARY ASSET VAULTING
+// 3. UNIFIED WORKSPACE READ / WRITE & ASSET ARCHIVING
 // =============================================================================
 export async function saveWorkspaceToActiveDrive(
   state: AppWorkspaceState,
-): Promise<{ readonly ok: boolean; readonly savedAt?: number; readonly error?: string }> {
+): Promise<{
+  readonly ok: boolean;
+  readonly savedAt?: number;
+  readonly tokenExpired?: boolean;
+  readonly error?: string;
+}> {
   const payload = buildPortableWorkspacePayload(state);
-  const jsonString = JSON.stringify(payload, null, 2);
+  const jsonString = JSON.stringify(payload);
 
   if (activeLocalAppDirHandle) {
     try {
@@ -783,7 +1059,7 @@ export async function saveWorkspaceToActiveDrive(
         create: true,
       });
       const writable = await fileHandle.createWritable();
-      await writable.write(jsonString);
+      await writable.write(JSON.stringify(payload, null, 2));
       await writable.close();
       return { ok: true, savedAt: payload.savedAt };
     } catch (err) {
@@ -795,36 +1071,43 @@ export async function saveWorkspaceToActiveDrive(
   }
 
   if (activeGoogleRuntime) {
-    try {
-      const blob = new Blob([jsonString], { type: 'application/json' });
-      const metadata = activeGoogleRuntime.workspaceFileId
-        ? { name: WORKSPACE_FILE_NAME }
-        : {
-            name: WORKSPACE_FILE_NAME,
-            parents: [activeGoogleRuntime.rootFolderId],
-          };
-      const uploaded = await uploadMultipartToGoogleDrive(
-        activeGoogleRuntime.accessToken,
-        metadata,
-        blob,
-        activeGoogleRuntime.workspaceFileId,
-      );
-      activeGoogleRuntime.workspaceFileId = uploaded.id;
-      return { ok: true, savedAt: payload.savedAt };
-    } catch (err) {
+    if (
+      typeof activeGoogleRuntime.expiresAt === 'number' &&
+      activeGoogleRuntime.expiresAt <= Date.now() + 10000
+    ) {
+      clearStoredGoogleSession();
+      activeGoogleRuntime = null;
       return {
         ok: false,
-        error: err instanceof Error ? err.message : '寫入 Google Drive 失敗',
+        tokenExpired: true,
+        error: 'Google 授權已過期，請點「重新連線 Google 雲端同步」。',
+      };
+    }
+    try {
+      const fileId = await uploadAppDataWorkspaceFile(
+        activeGoogleRuntime.accessToken,
+        jsonString,
+        activeGoogleRuntime.workspaceFileId,
+      );
+      activeGoogleRuntime.workspaceFileId = fileId;
+      return { ok: true, savedAt: payload.savedAt };
+    } catch (err) {
+      const expired = err instanceof GoogleAuthExpiredError;
+      return {
+        ok: false,
+        tokenExpired: expired,
+        error: err instanceof Error ? err.message : '備份至 Google 雲端失敗',
       };
     }
   }
 
-  return { ok: false, error: '尚未綁定個人雲端硬碟。' };
+  return { ok: false, error: '尚未登入 Google 雲端同步。' };
 }
 
 export async function loadWorkspaceFromActiveDrive(): Promise<{
   readonly ok: boolean;
   readonly payload?: DriveWorkspaceFilePayload;
+  readonly tokenExpired?: boolean;
   readonly error?: string;
 }> {
   if (activeLocalAppDirHandle) {
@@ -839,28 +1122,27 @@ export async function loadWorkspaceFromActiveDrive(): Promise<{
     try {
       const fileId =
         activeGoogleRuntime.workspaceFileId ||
-        (await findWorkspaceFileInGoogleDrive(
-          activeGoogleRuntime.accessToken,
-          activeGoogleRuntime.rootFolderId,
-        ));
+        (await findAppDataWorkspaceFile(activeGoogleRuntime.accessToken));
       if (!fileId) {
-        return { ok: false, error: 'Google Drive 尚未有「toujuan-workspace.json」存檔。' };
+        return { ok: false, error: 'Google 雲端尚未建立存檔紀錄。' };
       }
       activeGoogleRuntime.workspaceFileId = fileId;
-      const loaded = await readWorkspaceFromGoogleDrive(activeGoogleRuntime.accessToken, fileId);
+      const loaded = await downloadAppDataWorkspaceFile(activeGoogleRuntime.accessToken, fileId);
       if (!loaded) {
-        return { ok: false, error: '無法解析 Google Drive 中的工作區檔案。' };
+        return { ok: false, error: '無法解析 Google 雲端存檔內容。' };
       }
       return { ok: true, payload: loaded };
     } catch (err) {
+      const expired = err instanceof GoogleAuthExpiredError;
       return {
         ok: false,
-        error: err instanceof Error ? err.message : '讀取 Google Drive 存檔失敗',
+        tokenExpired: expired,
+        error: err instanceof Error ? err.message : '讀取 Google 雲端存檔失敗',
       };
     }
   }
 
-  return { ok: false, error: '尚未綁定個人雲端硬碟。' };
+  return { ok: false, error: '尚未登入 Google 雲端同步。' };
 }
 
 export async function archiveAssetToActiveDrive(
@@ -901,39 +1183,7 @@ export async function archiveAssetToActiveDrive(
         provider: 'local-folder',
         fileName,
         folderPath: `${WORKSPACE_FOLDER_NAME}/${subfolder}`,
-        error: err instanceof Error ? err.message : '歸檔檔案至本機雲端資料夾失敗',
-      };
-    }
-  }
-
-  if (activeGoogleRuntime) {
-    try {
-      const parentId =
-        subfolder === 'assets'
-          ? activeGoogleRuntime.assetsFolderId
-          : activeGoogleRuntime.exportsFolderId;
-      const uploaded = await uploadMultipartToGoogleDrive(
-        activeGoogleRuntime.accessToken,
-        {
-          name: fileName,
-          parents: [parentId],
-        },
-        blob,
-      );
-      return {
-        ok: true,
-        provider: 'google-drive',
-        fileId: uploaded.id,
-        fileName,
-        folderPath: `Google Drive/${WORKSPACE_FOLDER_NAME}/${subfolder}`,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        provider: 'google-drive',
-        fileName,
-        folderPath: `Google Drive/${WORKSPACE_FOLDER_NAME}/${subfolder}`,
-        error: err instanceof Error ? err.message : '歸檔檔案至 Google Drive 失敗',
+        error: err instanceof Error ? err.message : '寫入本機雲端資料夾失敗',
       };
     }
   }
@@ -943,6 +1193,6 @@ export async function archiveAssetToActiveDrive(
     provider: 'none',
     fileName,
     folderPath: '',
-    error: '尚未綁定個人雲端硬碟',
+    error: '未啟用本機資料夾歸檔',
   };
 }

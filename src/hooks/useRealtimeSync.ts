@@ -20,7 +20,9 @@ import {
   loadWorkspaceFromActiveDrive,
   reconnectSavedLocalCloudFolder,
   saveWorkspaceToActiveDrive,
+  tryRestoreGoogleDriveSession,
   type BindDriveOutcome,
+  type GoogleOAuthOptions,
 } from '../services/cloudDriveService';
 import {
   backendAddSubject,
@@ -130,9 +132,13 @@ function hydratePersonalDrive(raw?: Partial<PersonalDriveState>): PersonalDriveS
   return {
     provider:
       raw?.provider === 'local-folder' || raw?.provider === 'google-drive' ? raw.provider : 'none',
-    // Live file handle / OAuth access token must be re-activated after cold page reload
+    // Live file handle / OAuth access token is restored via sessionStorage on boot when still valid
     connected: false,
     accountLabel: typeof raw?.accountLabel === 'string' ? raw.accountLabel : base.accountLabel,
+    userName: typeof raw?.userName === 'string' ? raw.userName : '',
+    userEmail: typeof raw?.userEmail === 'string' ? raw.userEmail : '',
+    userAvatar: typeof raw?.userAvatar === 'string' ? raw.userAvatar : '',
+    tokenExpiresAt: typeof raw?.tokenExpiresAt === 'number' ? raw.tokenExpiresAt : null,
     folderName: typeof raw?.folderName === 'string' ? raw.folderName : base.folderName,
     folderId: typeof raw?.folderId === 'string' ? raw.folderId : base.folderId,
     googleClientId:
@@ -935,6 +941,10 @@ export function useRealtimeSync() {
               provider: outcome.provider,
               connected: true,
               accountLabel: outcome.accountLabel,
+              userName: outcome.userName ?? prev.cloud.personalDrive.userName ?? '',
+              userEmail: outcome.userEmail ?? prev.cloud.personalDrive.userEmail ?? '',
+              userAvatar: outcome.userAvatar ?? prev.cloud.personalDrive.userAvatar ?? '',
+              tokenExpiresAt: outcome.tokenExpiresAt ?? null,
               folderName: outcome.folderName,
               folderId: outcome.folderId,
               lastSavedAt: loaded ? loaded.savedAt : now,
@@ -970,6 +980,18 @@ export function useRealtimeSync() {
     [commitState, patchWorkspace],
   );
 
+  // Automatically restore unexpired Google session from sessionStorage across page reloads
+  useEffect(() => {
+    let cancelled = false;
+    void tryRestoreGoogleDriveSession().then((restored) => {
+      if (cancelled || !restored || !restored.ok) return;
+      void applyBindDriveOutcome(restored);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyBindDriveOutcome]);
+
   const bindLocalCloudFolder = useCallback(async (): Promise<BindDriveOutcome> => {
     const outcome = await connectLocalCloudFolder();
     return applyBindDriveOutcome(outcome);
@@ -981,8 +1003,8 @@ export function useRealtimeSync() {
   }, [applyBindDriveOutcome]);
 
   const bindGoogleDriveWithOAuth = useCallback(
-    async (clientId: string): Promise<BindDriveOutcome> => {
-      const outcome = await connectGoogleDriveWithOAuthPopup(clientId);
+    async (clientId: string, options?: GoogleOAuthOptions): Promise<BindDriveOutcome> => {
+      const outcome = await connectGoogleDriveWithOAuthPopup(clientId, options);
       return applyBindDriveOutcome(outcome);
     },
     [applyBindDriveOutcome],
@@ -1023,6 +1045,10 @@ export function useRealtimeSync() {
               provider: 'none',
               connected: false,
               accountLabel: '',
+              userName: '',
+              userEmail: '',
+              userAvatar: '',
+              tokenExpiresAt: null,
               folderName: '',
               folderId: '',
               hasSavedFolderHandle: false,
@@ -1056,6 +1082,21 @@ export function useRealtimeSync() {
       }));
       return { ok: true };
     }
+    if (res.tokenExpired) {
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: {
+          ...prev.cloud,
+          connected: prev.cloud.mode === 'personal-drive' ? false : prev.cloud.connected,
+          syncStatus: prev.cloud.mode === 'personal-drive' ? 'offline' : prev.cloud.syncStatus,
+          personalDrive: {
+            ...prev.cloud.personalDrive,
+            connected: false,
+            tokenExpiresAt: null,
+          },
+        },
+      }));
+    }
     return { ok: false, error: res.error };
   }, [patchWorkspace]);
 
@@ -1065,6 +1106,21 @@ export function useRealtimeSync() {
   }> => {
     const res = await loadWorkspaceFromActiveDrive();
     if (!res.ok || !res.payload) {
+      if (res.tokenExpired) {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            connected: prev.cloud.mode === 'personal-drive' ? false : prev.cloud.connected,
+            syncStatus: prev.cloud.mode === 'personal-drive' ? 'offline' : prev.cloud.syncStatus,
+            personalDrive: {
+              ...prev.cloud.personalDrive,
+              connected: false,
+              tokenExpiresAt: null,
+            },
+          },
+        }));
+      }
       return { ok: false, error: res.error };
     }
     const payload = res.payload;
@@ -1087,7 +1143,7 @@ export function useRealtimeSync() {
       true,
     );
     return { ok: true };
-  }, [commitState]);
+  }, [commitState, patchWorkspace]);
 
   const archiveAssetToCloudDrive = useCallback(
     async (

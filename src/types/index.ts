@@ -141,6 +141,10 @@ export interface PersonalDriveState {
   readonly provider: CloudDriveProvider;
   readonly connected: boolean;
   readonly accountLabel: string;
+  readonly userName?: string;
+  readonly userEmail?: string;
+  readonly userAvatar?: string;
+  readonly tokenExpiresAt?: number | null;
   readonly folderName: string;
   readonly folderId: string;
   readonly googleClientId: string;

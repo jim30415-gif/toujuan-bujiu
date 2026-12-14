@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Check,
+  CheckCircle2,
+  ChevronRight,
+  Cloud,
   Copy,
   Eye,
   EyeOff,
-  FolderOpen,
   HardDrive,
   KeyRound,
   Link2,
@@ -13,9 +15,8 @@ import {
   LogOut,
   RefreshCw,
   Save,
+  Settings2,
   Sparkles,
-  Unlink,
-  UploadCloud,
   UserPlus,
   Users,
   Wifi,
@@ -23,8 +24,12 @@ import {
   X,
 } from 'lucide-react';
 import { APP_COPY } from '../data/mockData';
-import type { BindDriveOutcome } from '../services/cloudDriveService';
-import { isLocalFolderPickerSupported } from '../services/cloudDriveService';
+import {
+  isValidGoogleClientId,
+  resolveEffectiveGoogleClientId,
+  type BindDriveOutcome,
+  type GoogleOAuthOptions,
+} from '../services/cloudDriveService';
 import { SUPABASE_SCHEMA_SQL } from '../services/supabaseSchema';
 import type {
   AuthActionResult,
@@ -52,7 +57,10 @@ export interface CloudSyncWidgetProps {
   readonly onTestSupabase?: (url: string, anonKey: string) => Promise<SupabaseTestResult>;
   readonly onBindLocalFolder?: () => Promise<BindDriveOutcome>;
   readonly onReconnectSavedLocalFolder?: () => Promise<BindDriveOutcome>;
-  readonly onBindGoogleDriveOAuth?: (clientId: string) => Promise<BindDriveOutcome>;
+  readonly onBindGoogleDriveOAuth?: (
+    clientId: string,
+    options?: GoogleOAuthOptions,
+  ) => Promise<BindDriveOutcome>;
   readonly onBindGoogleDriveToken?: (accessToken: string) => Promise<BindDriveOutcome>;
   readonly onUnbindDrive?: () => void;
   readonly onSaveNowToDrive?: () => Promise<{ readonly ok: boolean; readonly error?: string }>;
@@ -92,6 +100,27 @@ function getSealBadgeClass(token: CollaboratorPresence['accentToken']): string {
   }
 }
 
+const GoogleBrandMark: React.FC = () => (
+  <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+    <path
+      fill="#4285F4"
+      d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h6.45c-.28 1.49-1.12 2.75-2.38 3.6v2.99h3.85c2.25-2.07 3.57-5.13 3.57-8.62z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.85-2.99c-1.07.72-2.44 1.15-4.08 1.15-3.14 0-5.8-2.12-6.75-4.97H1.27v3.09C3.24 21.29 7.31 24 12 24z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M5.25 14.28A7.22 7.22 0 0 1 4.87 12c0-.79.14-1.56.38-2.28V6.63H1.27A11.98 11.98 0 0 0 0 12c0 1.94.46 3.77 1.27 5.37l3.98-3.09z"
+    />
+    <path
+      fill="#EA4335"
+      d="M12 4.75c1.76 0 3.34.61 4.59 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0 7.31 0 3.24 2.71 1.27 6.63l3.98 3.09c.95-2.85 3.61-4.97 6.75-4.97z"
+    />
+  </svg>
+);
+
 export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   cloud,
   onTriggerCloudSync,
@@ -100,10 +129,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   onAuthLogout,
   onSaveCloudConfig,
   onTestSupabase,
-  onBindLocalFolder,
-  onReconnectSavedLocalFolder,
   onBindGoogleDriveOAuth,
-  onBindGoogleDriveToken,
   onUnbindDrive,
   onSaveNowToDrive,
   onReloadFromDrive,
@@ -113,14 +139,13 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const [activeTab, setActiveTab] = useState<ModalTab>('drive');
   const [authMode, setAuthMode] = useState<AuthFormMode>('login');
 
-  // Tab 1: Personal Cloud Drive backup state
+  // Tab 1: Google Account Cross-Device Cloud Save state
   const [driveBusy, setDriveBusy] = useState(false);
   const [driveNotice, setDriveNotice] = useState<string | null>(null);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [googleClientIdDraft, setGoogleClientIdDraft] = useState(cloud.personalDrive.googleClientId);
-  const [googleTokenDraft, setGoogleTokenDraft] = useState('');
-  const [showTokenLogin, setShowTokenLogin] = useState(false);
-  const [showGoogleToken, setShowGoogleToken] = useState(false);
+  const [showApiConfigDetails, setShowApiConfigDetails] = useState(false);
+  const [cidSavedToast, setCidSavedToast] = useState(false);
 
   // Tab 2: Supabase collab state
   const [supabaseUrlDraft, setSupabaseUrlDraft] = useState(cloud.supabaseUrl);
@@ -149,9 +174,13 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const reduceMotion = useReducedMotion();
   const aiSavedTimerRef = useRef<number | null>(null);
   const sqlCopyTimerRef = useRef<number | null>(null);
+  const cidSavedTimerRef = useRef<number | null>(null);
 
   const drive = cloud.personalDrive;
-  const localFolderSupported = isLocalFolderPickerSupported();
+  const effectiveGoogle = resolveEffectiveGoogleClientId(googleClientIdDraft || drive.googleClientId);
+  const googleApiReady = isValidGoogleClientId(effectiveGoogle.clientId);
+  const hasRememberedGoogleUser = Boolean(drive.userEmail || drive.userName);
+  const isGoogleExpired = hasRememberedGoogleUser && !drive.connected;
   const isPersonalDriveActive = drive.connected;
   const isCollabLoggedIn = Boolean(cloud.user && cloud.connected);
   const isSyncing = cloud.syncStatus === 'syncing' || driveBusy || testingSupabase;
@@ -168,12 +197,14 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     setAiBaseUrlDraft(cloud.aiApiBaseUrl);
     setAiModelDraft(cloud.aiModel);
     setActiveTab(cloud.mode === 'supabase' && !drive.connected ? 'supabase' : 'drive');
+    setShowApiConfigDetails(false);
     setAuthError(null);
     setAuthSuccess(null);
     setDriveError(null);
     setDriveNotice(null);
     setSupabaseTestResult(null);
     setAiSaved(false);
+    setCidSavedToast(false);
     // Sync modal drafts only on open
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
@@ -182,6 +213,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     return () => {
       if (aiSavedTimerRef.current !== null) window.clearTimeout(aiSavedTimerRef.current);
       if (sqlCopyTimerRef.current !== null) window.clearTimeout(sqlCopyTimerRef.current);
+      if (cidSavedTimerRef.current !== null) window.clearTimeout(cidSavedTimerRef.current);
     };
   }, []);
 
@@ -199,8 +231,10 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const statusBadgeText = isCollabLoggedIn
     ? 'Supabase 共編中'
     : isPersonalDriveActive
-      ? '雲端硬碟已連線'
-      : '本機暫存';
+      ? 'Google 雲端同步中'
+      : isGoogleExpired
+        ? '授權逾時 · 需續連'
+        : '本機暫存';
 
   const statusAriaLabel = `${APP_COPY.cloudModal.title}（${statusBadgeText}）`;
 
@@ -209,32 +243,58 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
       ? isSyncing
         ? 'bg-gold-radiant opacity-95'
         : 'bg-pine-jade opacity-95'
-      : Boolean(cloud.supabaseUrl.trim()) || aiReady
-        ? 'bg-mineral-cyan dark:bg-mineral-cyan-soft opacity-90'
-        : 'border border-ink-mist/70 bg-xuan-paper dark:bg-night-ink opacity-70';
+      : isGoogleExpired
+        ? 'bg-gold-radiant opacity-90'
+        : Boolean(cloud.supabaseUrl.trim()) || aiReady
+          ? 'bg-mineral-cyan dark:bg-mineral-cyan-soft opacity-90'
+          : 'border border-ink-mist/70 bg-xuan-paper dark:bg-night-ink opacity-70';
 
   // ===========================================================================
-  // Tab 1: Personal Cloud Drive Backup Handlers
+  // Tab 1: Google Account Cloud Sync Handlers
   // ===========================================================================
-  const runDriveBind = async (action?: () => Promise<BindDriveOutcome>) => {
-    if (!action) return;
+  const handleGoogleConnect = async (switchAccount = false) => {
+    if (!onBindGoogleDriveOAuth) return;
+    const cid = effectiveGoogle.clientId;
+    if (!isValidGoogleClientId(cid)) {
+      setShowApiConfigDetails(true);
+      setDriveError(
+        '請先於下方展開填入 Google Client ID，或在 Vercel 專案環境變數中新增 GOOGLE_CLIENT_ID 後重新部屬。',
+      );
+      return;
+    }
     setDriveBusy(true);
     setDriveError(null);
     setDriveNotice(null);
     try {
-      const outcome = await action();
+      const outcome = await onBindGoogleDriveOAuth(cid, {
+        switchAccount,
+        loginHint: switchAccount ? undefined : drive.userEmail || undefined,
+      });
       if (!outcome.ok) {
         setDriveError(outcome.error);
-        if (outcome.blockedByIframe) {
-          setShowTokenLogin(true);
-        }
         return;
       }
       setDriveNotice(outcome.message);
-      setGoogleTokenDraft('');
     } finally {
       setDriveBusy(false);
     }
+  };
+
+  const handleSaveCustomClientId = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmed = googleClientIdDraft.trim();
+    if (trimmed && !isValidGoogleClientId(trimmed)) {
+      setDriveError('Client ID 格式不正確，應以 .apps.googleusercontent.com 結尾。');
+      return;
+    }
+    setDriveError(null);
+    onSaveCloudConfig?.({ googleClientId: trimmed });
+    setCidSavedToast(true);
+    if (cidSavedTimerRef.current !== null) window.clearTimeout(cidSavedTimerRef.current);
+    cidSavedTimerRef.current = window.setTimeout(() => {
+      setCidSavedToast(false);
+      cidSavedTimerRef.current = null;
+    }, 2000);
   };
 
   const handleSaveDriveNow = async () => {
@@ -245,9 +305,9 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     try {
       const res = await onSaveNowToDrive();
       if (res.ok) {
-        setDriveNotice('已將最新筆記資料備份至您的雲端硬碟。');
+        setDriveNotice('已將最新筆記資料同步備份至您的 Google 雲端空間。');
       } else {
-        setDriveError(res.error || '備份失敗，請重新確認雲端硬碟連線狀態。');
+        setDriveError(res.error || '同步備份失敗，請重新連線 Google 帳號。');
       }
     } finally {
       setDriveBusy(false);
@@ -262,9 +322,9 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     try {
       const res = await onReloadFromDrive();
       if (res.ok) {
-        setDriveNotice('已從您的雲端硬碟還原最新筆記備份。');
+        setDriveNotice('已從您的 Google 雲端還原最新筆記存檔。');
       } else {
-        setDriveError(res.error || '讀取雲端硬碟備份失敗。');
+        setDriveError(res.error || '讀取 Google 雲端備份失敗。');
       }
     } finally {
       setDriveBusy(false);
@@ -397,6 +457,8 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     }, 2000);
   };
 
+  const avatarInitial = (drive.userName || drive.userEmail || '書').charAt(0).toUpperCase();
+
   return (
     <>
       {/* Zero-text minimalist ink-outlined drifting cloud trigger */}
@@ -449,7 +511,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
         </span>
       </button>
 
-      {/* Streamlined 3-Tab Settings Modal: Cloud Backup | Supabase Collab | Universal AI API */}
+      {/* Streamlined 3-Tab Settings Modal: Google Cloud Sync | Supabase Collab | Universal AI API */}
       <AnimatePresence>
         {isOpen && (
           <motion.div
@@ -522,12 +584,18 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${
                         isPersonalDriveActive || isCollabLoggedIn
                           ? 'bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border-pine-jade/30'
-                          : 'bg-xuan-warm dark:bg-night-elevated text-ink-wash dark:text-ink-mist border-ink-deep/10 dark:border-ink-paper-light/10'
+                          : isGoogleExpired
+                            ? 'bg-gold-radiant/15 text-gold-deep dark:text-gold-glow border-gold-radiant/40'
+                            : 'bg-xuan-warm dark:bg-night-elevated text-ink-wash dark:text-ink-mist border-ink-deep/10 dark:border-ink-paper-light/10'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          isPersonalDriveActive || isCollabLoggedIn ? 'bg-pine-jade' : 'bg-ink-mist'
+                          isPersonalDriveActive || isCollabLoggedIn
+                            ? 'bg-pine-jade'
+                            : isGoogleExpired
+                              ? 'bg-gold-radiant'
+                              : 'bg-ink-mist'
                         }`}
                       />
                       {statusBadgeText}
@@ -545,7 +613,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                   </button>
                 </div>
 
-                {/* 3 Direct Equal Tabs: Cloud Backup | Supabase Collab | AI API */}
+                {/* 3 Direct Equal Tabs */}
                 <div
                   role="tablist"
                   aria-label="書庫設定分頁"
@@ -601,196 +669,227 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                 </div>
 
                 {/* ========================================================= */}
-                {/* TAB 1: 雲端備份 (Personal Cloud Drive Login & Backup)     */}
+                {/* TAB 1: Google 帳號跨裝置雲端存檔 (One-Click GIS Sign-In)   */}
                 {/* ========================================================= */}
                 {activeTab === 'drive' && (
                   <div className="space-y-3.5">
-                    {drive.connected ? (
-                      <div className="rounded-xl bg-xuan-warm/60 dark:bg-night-elevated/75 border border-pine-jade/35 p-4 space-y-3.5">
-                        <div className="flex items-center justify-between gap-3">
+                    <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/75 border border-ink-deep/10 dark:border-ink-paper-light/15 p-4 space-y-3.5">
+                      {/* Card Header + Status Pill */}
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink-deep dark:text-ink-paper-light">
+                          <Cloud className="w-4 h-4 text-mineral-cyan dark:text-mineral-cyan-soft shrink-0" />
+                          <span>Google 帳號跨裝置雲端存檔</span>
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+                            drive.connected
+                              ? 'bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border-pine-jade/35'
+                              : isGoogleExpired
+                                ? 'bg-gold-radiant/15 text-gold-deep dark:text-gold-glow border-gold-radiant/45'
+                                : 'bg-xuan-paper dark:bg-night-ink text-ink-wash dark:text-ink-mist border-ink-deep/10 dark:border-ink-paper-light/15'
+                          }`}
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full ${
+                              drive.connected
+                                ? 'bg-pine-jade'
+                                : isGoogleExpired
+                                  ? 'bg-gold-radiant'
+                                  : 'bg-ink-mist'
+                            }`}
+                          />
+                          <span>
+                            {drive.connected
+                              ? '已連線同步中'
+                              : isGoogleExpired
+                                ? '授權逾時 · 需續連'
+                                : '尚未登入'}
+                          </span>
+                        </span>
+                      </div>
+
+                      {/* Signed-In or Remembered Google Account Profile Row */}
+                      {(hasRememberedGoogleUser || drive.connected) && (
+                        <div className="flex items-center justify-between gap-3 pt-0.5">
                           <div className="flex items-center gap-3 min-w-0">
-                            <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border border-pine-jade/30 shrink-0">
-                              {drive.provider === 'google-drive' ? (
-                                <UploadCloud className="w-5 h-5" />
-                              ) : (
-                                <FolderOpen className="w-5 h-5" />
-                              )}
-                            </span>
+                            {drive.userAvatar ? (
+                              <img
+                                src={drive.userAvatar}
+                                alt={drive.userName || 'Google 頭像'}
+                                referrerPolicy="no-referrer"
+                                className="w-11 h-11 rounded-full object-cover border border-ink-deep/15 dark:border-ink-paper-light/20 shrink-0 bg-xuan-elevated"
+                              />
+                            ) : (
+                              <span className="w-11 h-11 rounded-full bg-xuan-elevated dark:bg-night-slate border border-ink-deep/15 dark:border-ink-paper-light/20 flex items-center justify-center font-kaiti text-base font-semibold text-ink-deep dark:text-ink-paper-light shrink-0">
+                                {avatarInitial}
+                              </span>
+                            )}
                             <div className="min-w-0">
                               <p className="text-sm font-semibold text-ink-deep dark:text-ink-paper-light truncate">
-                                {drive.folderName || '偷卷不揪書院'}
+                                {drive.userName || drive.folderName || 'Google 帳號'}
                               </p>
-                              <p className="text-xs text-ink-wash dark:text-ink-mist truncate">
-                                {drive.accountLabel}
+                              <p className="text-xs font-mono text-ink-wash dark:text-ink-mist truncate">
+                                {drive.userEmail || drive.accountLabel}
                               </p>
                             </div>
                           </div>
 
-                          <div className="text-right shrink-0">
-                            <p className="text-[11px] text-ink-mist">最近備份</p>
-                            <p className="text-xs font-mono tabular-nums text-ink-deep dark:text-ink-paper-light/90">
-                              {formatSyncTime(drive.lastSavedAt)}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2">
                           <button
                             type="button"
-                            onClick={() => void handleSaveDriveNow()}
                             disabled={driveBusy}
-                            className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-xs sm:text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
-                          >
-                            <Save className="w-4 h-4" />
-                            <span>{driveBusy ? '備份中⋯' : '立即備份'}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => void handleReloadDrive()}
-                            disabled={driveBusy}
-                            className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-deep dark:text-ink-paper-light hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs sm:text-sm font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
-                          >
-                            <RefreshCw className="w-4 h-4" />
-                            <span>從雲端還原</span>
-                          </button>
-                        </div>
-
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
                             onClick={() => {
                               onUnbindDrive?.();
-                              setDriveNotice('已登出雲端硬碟連線（已備份的檔案仍保留於您的雲端中）。');
+                              setDriveNotice('已登出 Google 帳號（雲端存檔仍安全保留於您的雲端空間）。');
                             }}
-                            className="inline-flex items-center gap-1 text-xs text-cinnabar dark:text-cinnabar-soft hover:underline"
+                            className="shrink-0 px-3 py-1.5 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-elevated/80 dark:bg-night-slate text-xs font-medium text-ink-wash dark:text-ink-paper-light/85 hover:text-cinnabar dark:hover:text-cinnabar-soft hover:border-cinnabar/40 transition-colors duration-150 tactile-press"
                           >
-                            <Unlink className="w-3.5 h-3.5" />
-                            <span>解除連線</span>
+                            登出
                           </button>
                         </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-3">
-                        {drive.hasSavedFolderHandle && onReconnectSavedLocalFolder && (
-                          <div className="rounded-xl bg-pine-jade/10 border border-pine-jade/30 px-3.5 py-2.5 flex items-center justify-between gap-3">
-                            <span className="text-xs font-medium text-ink-deep dark:text-ink-paper-light truncate">
-                              上次資料夾：{drive.folderName || '偷卷不揪書院'}
+                      )}
+
+                      {/* Primary Action Buttons (Exact UX: Sign In / Reconnect + Switch Account / Live Sync Controls) */}
+                      {!drive.connected ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={driveBusy}
+                            onClick={() => void handleGoogleConnect(false)}
+                            className="flex-1 inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2.5 rounded-xl bg-xuan-elevated text-ink-deep border border-ink-deep/15 shadow-xuan-whisper text-sm font-semibold hover:opacity-95 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                          >
+                            <GoogleBrandMark />
+                            <span>
+                              {driveBusy
+                                ? '連線 Google 中⋯'
+                                : isGoogleExpired
+                                  ? '重新連線 Google 雲端同步'
+                                  : '登入 Google 雲端同步'}
                             </span>
+                          </button>
+
+                          {isGoogleExpired && (
                             <button
                               type="button"
                               disabled={driveBusy}
-                              onClick={() => void runDriveBind(onReconnectSavedLocalFolder)}
-                              className="shrink-0 inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1 rounded-lg bg-pine-jade text-xuan-elevated text-xs font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                              onClick={() => void handleGoogleConnect(true)}
+                              className="shrink-0 inline-flex items-center justify-center min-h-[44px] px-3.5 py-2.5 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-paper/90 dark:bg-night-slate text-ink-deep dark:text-ink-paper-light text-xs sm:text-sm font-medium hover:bg-xuan-elevated dark:hover:bg-night-ink disabled:opacity-55 transition-colors duration-150 tactile-press"
                             >
-                              <RefreshCw className="w-3.5 h-3.5" />
-                              <span>重新連結</span>
+                              切換帳號
                             </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-xuan-elevated/85 dark:bg-night-slate/90 border border-ink-deep/10 dark:border-ink-paper-light/10">
+                              <span className="text-ink-wash dark:text-ink-mist">雲端存檔</span>
+                              <span className="font-medium text-pine-jade dark:text-highlight-celadon">
+                                已建立備份
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-xuan-elevated/85 dark:bg-night-slate/90 border border-ink-deep/10 dark:border-ink-paper-light/10">
+                              <span className="text-ink-wash dark:text-ink-mist">最近同步</span>
+                              <span className="font-mono tabular-nums font-medium text-pine-jade dark:text-highlight-celadon">
+                                {formatSyncTime(drive.lastSavedAt)}
+                              </span>
+                            </div>
                           </div>
-                        )}
 
-                        {/* Direct Google Drive Login Card */}
-                        <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-ink-deep/10 dark:border-ink-paper-light/15 p-4 space-y-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink-deep dark:text-ink-paper-light">
-                              <UploadCloud className="w-4 h-4 text-mineral-cyan dark:text-mineral-cyan-soft" />
-                              <span>登入 Google Drive 備份筆記</span>
-                            </span>
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => setShowTokenLogin((prev) => !prev)}
-                              className="text-[11px] font-medium text-mineral-cyan dark:text-mineral-cyan-soft hover:underline"
+                              onClick={() => void handleSaveDriveNow()}
+                              disabled={driveBusy}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-xs sm:text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
                             >
-                              {showTokenLogin ? '改用 OAuth 登入' : '改貼 Access Token'}
+                              <Save className="w-4 h-4" />
+                              <span>{driveBusy ? '同步中⋯' : '立即備份'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleReloadDrive()}
+                              disabled={driveBusy}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-elevated dark:bg-night-slate text-ink-deep dark:text-ink-paper-light hover:bg-xuan-paper dark:hover:bg-night-ink text-xs sm:text-sm font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
+                            >
+                              <RefreshCw className="w-4 h-4" />
+                              <span>從雲端還原</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleGoogleConnect(true)}
+                              disabled={driveBusy}
+                              className="shrink-0 inline-flex items-center justify-center min-h-[42px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/85 hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
+                            >
+                              切換帳號
                             </button>
                           </div>
+                        </div>
+                      )}
 
-                          {!showTokenLogin ? (
-                            <div className="space-y-2.5">
+                      {/* Collapsible Vercel Env / Google Cloud API Status Footer */}
+                      <div className="pt-1 border-t border-ink-deep/10 dark:border-ink-paper-light/10">
+                        <button
+                          type="button"
+                          onClick={() => setShowApiConfigDetails((prev) => !prev)}
+                          className="w-full flex items-center gap-1.5 py-1 text-left text-xs text-ink-wash dark:text-ink-paper-light/75 hover:text-ink-deep dark:hover:text-ink-paper-light transition-colors duration-150"
+                        >
+                          <ChevronRight
+                            className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                              showApiConfigDetails ? 'rotate-90' : ''
+                            }`}
+                          />
+                          {googleApiReady ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-pine-jade dark:text-highlight-celadon shrink-0" />
+                          ) : (
+                            <Settings2 className="w-3.5 h-3.5 text-gold-deep dark:text-gold-radiant shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {googleApiReady
+                              ? effectiveGoogle.fromEnv
+                                ? 'Google 雲端 API 已就緒（Vercel 環境變數）'
+                                : 'Google 雲端 API 已就緒（自訂 Client ID）'
+                              : '尚未設定 Google 雲端 API（點此填入或設定 Vercel 環境變數）'}
+                          </span>
+                        </button>
+
+                        {showApiConfigDetails && (
+                          <form onSubmit={handleSaveCustomClientId} className="mt-2 space-y-2">
+                            <div className="flex items-center gap-2">
                               <input
                                 id="gdrive-client-id"
                                 type="text"
                                 value={googleClientIdDraft}
                                 onChange={(e) => setGoogleClientIdDraft(e.target.value)}
-                                placeholder="Google OAuth Client ID（xxxx.apps.googleusercontent.com）"
-                                className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                                placeholder="選填自訂 Client ID（xxxx.apps.googleusercontent.com）"
+                                className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
                               />
                               <button
-                                type="button"
-                                disabled={driveBusy || !googleClientIdDraft.trim()}
-                                onClick={() => {
-                                  onSaveCloudConfig?.({
-                                    googleClientId: googleClientIdDraft.trim(),
-                                  });
-                                  void runDriveBind(
-                                    onBindGoogleDriveOAuth
-                                      ? () => onBindGoogleDriveOAuth(googleClientIdDraft.trim())
-                                      : undefined,
-                                  );
-                                }}
-                                className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
+                                type="submit"
+                                className="shrink-0 inline-flex items-center gap-1 min-h-[38px] px-3 py-1.5 rounded-lg bg-ink-deep dark:bg-bamboo-mid text-xuan-elevated dark:text-night-ink text-xs font-medium hover:opacity-90 transition-opacity duration-150 tactile-press"
                               >
-                                <UploadCloud className="w-4 h-4" />
-                                <span>{driveBusy ? '登入中⋯' : '登入 Google Drive'}</span>
+                                {cidSavedToast ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>已套用</span>
+                                  </>
+                                ) : (
+                                  <span>套用</span>
+                                )}
                               </button>
                             </div>
-                          ) : (
-                            <div className="space-y-2.5">
-                              <div className="relative">
-                                <input
-                                  id="gdrive-access-token"
-                                  type={showGoogleToken ? 'text' : 'password'}
-                                  value={googleTokenDraft}
-                                  onChange={(e) => setGoogleTokenDraft(e.target.value)}
-                                  placeholder="貼上 Google Drive Access Token（ya29...）"
-                                  className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl bg-xuan-elevated dark:bg-night-slate text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => setShowGoogleToken((prev) => !prev)}
-                                  aria-label={showGoogleToken ? '隱藏 Token' : '顯示 Token'}
-                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light p-1"
-                                >
-                                  {showGoogleToken ? (
-                                    <EyeOff className="w-3.5 h-3.5" />
-                                  ) : (
-                                    <Eye className="w-3.5 h-3.5" />
-                                  )}
-                                </button>
-                              </div>
-                              <button
-                                type="button"
-                                disabled={driveBusy || !googleTokenDraft.trim()}
-                                onClick={() =>
-                                  void runDriveBind(
-                                    onBindGoogleDriveToken
-                                      ? () => onBindGoogleDriveToken(googleTokenDraft.trim())
-                                      : undefined,
-                                  )
-                                }
-                                className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-sm font-medium hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
-                              >
-                                <Check className="w-4 h-4" />
-                                <span>{driveBusy ? '連線中⋯' : '連線 Google Drive'}</span>
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Secondary One-Click Local Cloud Folder Option (Google Drive / OneDrive / iCloud) */}
-                        {localFolderSupported && onBindLocalFolder && (
-                          <button
-                            type="button"
-                            disabled={driveBusy}
-                            onClick={() => void runDriveBind(onBindLocalFolder)}
-                            className="w-full inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-paper/80 dark:bg-night-ink/70 hover:bg-xuan-warm dark:hover:bg-night-elevated text-ink-deep dark:text-ink-paper-light text-xs sm:text-sm font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
-                          >
-                            <FolderOpen className="w-4 h-4 text-pine-jade dark:text-highlight-celadon shrink-0" />
-                            <span>或直接選擇本機雲端資料夾（Google Drive / OneDrive / iCloud）</span>
-                          </button>
+                            <p className="text-[11px] text-ink-mist leading-relaxed">
+                              部署至 Vercel 時，於專案 Settings → Environment Variables 新增{' '}
+                              <code className="font-mono text-ink-deep dark:text-ink-paper-light">
+                                GOOGLE_CLIENT_ID
+                              </code>{' '}
+                              並重新部屬即可自動就緒；存檔僅寫入個人 Google Drive 隱藏專屬空間（appDataFolder）。
+                            </p>
+                          </form>
                         )}
                       </div>
-                    )}
+                    </div>
 
                     {driveNotice && (
                       <p
