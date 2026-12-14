@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>隱私權政策 — 偷卷不揪</title>
+  <meta name="description" content="「偷卷不揪」共讀心智圖筆記軟體隱私權政策與 Google 帳號雲端存檔資料使用說明。" />
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='4' width='56' height='56' rx='10' fill='%23B33A2B'/%3E%3Crect x='9' y='9' width='46' height='46' rx='6' fill='none' stroke='%23FAF6EE' stroke-width='2' opacity='0.85'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' font-family='serif' fill='%23FAF6EE'%3E%E5%8D%B7%3C/text%3E%3C/svg%3E"
+  />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #FAF6EE;
+      --bg-warm: #F2EBDC;
+      --card: #FFFDF9;
+      --border: rgba(142, 115, 66, 0.24);
+      --ink: #1E1D1B;
+      --ink-wash: #5C5A54;
+      --ink-mist: #8F8B82;
+      --accent: #346273;
+      --cinnabar: #B33A2B;
+      --jade: #3B6B52;
+      --jade-bg: rgba(59, 107, 82, 0.09);
+      --jade-border: rgba(59, 107, 82, 0.3);
+      --code-bg: #F2EBDC;
+      --shadow: 0 18px 44px rgba(30, 29, 27, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #161614;
+        --bg-warm: #21201D;
+        --card: #21201D;
+        --border: rgba(200, 174, 120, 0.22);
+        --ink: #EDE7DA;
+        --ink-wash: #B8B3A8;
+        --ink-mist: #8F8B82;
+        --accent: #6999A8;
+        --cinnabar: #D86757;
+        --jade: #8BC9A8;
+        --jade-bg: rgba(59, 107, 82, 0.2);
+        --jade-border: rgba(139, 201, 168, 0.32);
+        --code-bg: #2B2A26;
+        --shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      background:
+        radial-gradient(ellipse at 18% 10%, rgba(200, 142, 75, 0.1) 0%, transparent 48%),
+        var(--bg);
+      color: var(--ink);
+      line-height: 1.8;
+      min-height: 100vh;
+      padding: 28px 16px 56px;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 22px;
+      box-shadow: var(--shadow);
+    }
+    @media (min-width: 640px) {
+      .wrap { padding: 40px 44px; }
+    }
+    .top-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: "LXGW WenKai TC", "Kaiti TC", "BiauKai", "DFKai-SB", "Songti TC", "Hiragino Mincho ProN", serif;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .seal {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 4px;
+      background: var(--cinnabar);
+      color: #FFFDF9;
+      font-size: 15px;
+      line-height: 1;
+    }
+    .nav-links {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .nav-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: var(--bg-warm);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .nav-btn:hover { border-color: var(--accent); color: var(--accent); }
+    h1 {
+      margin: 0 0 6px;
+      font-family: "LXGW WenKai TC", "Kaiti TC", "BiauKai", "DFKai-SB", "Songti TC", "Hiragino Mincho ProN", serif;
+      font-size: 28px;
+      letter-spacing: 0.04em;
+    }
+    .meta {
+      margin: 0 0 22px;
+      font-size: 13px;
+      color: var(--ink-mist);
+    }
+    .callout {
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--jade-bg);
+      border: 1px solid var(--jade-border);
+      color: var(--ink);
+      font-size: 14px;
+      margin: 0 0 24px;
+    }
+    .callout strong { color: var(--jade); }
+    h2 {
+      margin: 26px 0 10px;
+      font-size: 18px;
+      color: var(--ink);
+      border-left: 3px solid var(--cinnabar);
+      padding-left: 10px;
+    }
+    p, li {
+      font-size: 15px;
+      color: var(--ink-wash);
+    }
+    ul {
+      padding-left: 20px;
+      margin: 8px 0 14px;
+    }
+    li { margin-bottom: 6px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      background: var(--code-bg);
+      color: var(--accent);
+      padding: 2px 6px;
+      border-radius: 6px;
+      word-break: break-all;
+    }
+    a { color: var(--accent); }
+    footer {
+      margin-top: 32px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--ink-mist);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="top-nav">
+      <a class="brand" href="/">
+        <span class="seal">卷</span>
+        <span>偷卷不揪</span>
+      </a>
+      <nav class="nav-links" aria-label="頁面導覽">
+        <a class="nav-btn" href="/">← 返回應用程式</a>
+        <a class="nav-btn" href="/terms">服務條款</a>
+      </nav>
+    </header>
+
+    <h1>隱私權政策</h1>
+    <p class="meta">最後更新日期：2026 年 12 月 14 日 ｜ 適用應用程式：偷卷不揪（Toujuan Bujiu）</p>
+
+    <div class="callout">
+      <strong>核心原則：</strong>「偷卷不揪」採純前端架構運作，不設集中式追蹤伺服器，不會蒐集、販售或向第三方廣告商分享您的任何個人資料或筆記內容。所有本機筆記均儲存於您的瀏覽器，雲端備份僅存於您本人的 Google 雲端硬碟專屬空間或您自行連接的 Supabase 專案中。
+    </div>
+
+    <h2>一、資料儲存方式</h2>
+    <ul>
+      <li><strong>瀏覽器本機暫存</strong>：您的共讀群組、科目心智圖節點、手繪註記與偏好設定預設保存在您裝置瀏覽器的 <code>localStorage</code> 中。</li>
+      <li><strong>Google 帳號跨裝置雲端存檔（選用）</strong>：僅在您主動點擊「登入 Google 雲端同步」並同意授權後，才會將筆記存檔寫入您個人的 Google Drive 應用程式專屬空間。</li>
+      <li><strong>Supabase 即時共編（選用）</strong>：若您選擇輸入自己的 Supabase Project URL 與 Anon Key 進行多人共編，帳號驗證與即時同步資料只會直接傳輸至您自行建立與管理的 Supabase 專案。</li>
+      <li><strong>自訂 AI API（選用）</strong>：若您填入 OpenAI、Google Gemini、Anthropic Claude、OpenRouter 或其他相容 AI API Key 以解析 PDF，該金鑰僅儲存在您瀏覽器本機，請求直接由您的瀏覽器傳送至您指定的 AI 端點，絕不經由本應用開發者中轉或留存，且在匯出備份時會自動遮蔽清除。</li>
+    </ul>
+
+    <h2>二、Google 帳號與 Google Drive 資料使用說明</h2>
+    <p>當您使用「Google 帳號跨裝置雲端存檔」功能時，本應用透過 Google Identity Services（GIS）請求以下最小必要權限：</p>
+    <ul>
+      <li><code>openid</code>、<code>email</code>、<code>profile</code>：僅用於在設定介面顯示您的 Google 名稱、頭像與電子信箱，方便確認目前登入的同步帳號。</li>
+      <li><code>https://www.googleapis.com/auth/drive.appdata</code>：僅用於在您個人 Google 雲端硬碟的隱藏專屬資料夾（<code>appDataFolder</code>）中建立、讀取與更新本應用單一存檔（<code>toujuan_bujiu_cloud_save_v1.json</code>）。<strong>本應用無法檢視、存取、修改或刪除您 Google 雲端硬碟中的任何其他檔案或資料夾。</strong></li>
+    </ul>
+    <p>授權取得之短期存取憑證（Access Token）僅暫存於瀏覽器 <code>sessionStorage</code>，登出或關閉分頁後即自動清除。</p>
+
+    <h2>三、Google API 使用者資料有限使用聲明（Limited Use Disclosure）</h2>
+    <p>
+      本應用對從 Google API 所取得資訊的使用及傳輸至任何其他應用程式的行為，皆嚴格遵守
+      <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>（包含 Limited Use 規範）：
+    </p>
+    <ul>
+      <li>僅為提供您本人的跨裝置筆記備份與還原功能而存取資料。</li>
+      <li>絕不將任何 Google 使用者資料出售、出租、用於廣告定向，或用於訓練任何通用型人工智慧（AI）與機器學習模型。</li>
+      <li>除您主動操作之跨裝置雲端同步外，不會由人工讀取或向第三方揭露您的 Google 資料。</li>
+    </ul>
+
+    <h2>四、資料刪除與撤銷授權</h2>
+    <ul>
+      <li><strong>登出與清除本機資料</strong>：您可隨時於應用程式右上角雲朵視窗點擊「登出」，立即撤銷目前憑證並清除登入狀態；亦可透過瀏覽器清除網站資料以刪除本機暫存。</li>
+      <li><strong>撤銷 Google 存取權限</strong>：您可隨時前往 <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google 帳號第三方存取權限管理頁面</a> 移除「偷卷不揪」的授權，並於 Google Drive「設定 → 管理應用程式」中清除本應用的隱藏專屬空間資料。</li>
+    </ul>
+
+    <h2>五、隱私權政策修訂與聯絡方式</h2>
+    <p>本政策如因功能調整或法規更新而修訂，將直接公告於本頁面並更新上方日期。若您對本政策或資料處理有任何疑問，請聯繫：<a href="mailto:jim30415@gmail.com">jim30415@gmail.com</a>。</p>
+
+    <footer>
+      <span>© 2026 偷卷不揪（Toujuan Bujiu）</span>
+      <span><a href="/">回到首頁</a> · <a href="/terms">服務條款</a></span>
+    </footer>
+  </main>
+</body>
+</html>

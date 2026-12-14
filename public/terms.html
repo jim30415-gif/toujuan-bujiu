@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>服務條款 — 偷卷不揪</title>
+  <meta name="description" content="「偷卷不揪」共讀心智圖筆記軟體服務條款與使用規範。" />
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='4' width='56' height='56' rx='10' fill='%23B33A2B'/%3E%3Crect x='9' y='9' width='46' height='46' rx='6' fill='none' stroke='%23FAF6EE' stroke-width='2' opacity='0.85'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34' font-family='serif' fill='%23FAF6EE'%3E%E5%8D%B7%3C/text%3E%3C/svg%3E"
+  />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #FAF6EE;
+      --bg-warm: #F2EBDC;
+      --card: #FFFDF9;
+      --border: rgba(142, 115, 66, 0.24);
+      --ink: #1E1D1B;
+      --ink-wash: #5C5A54;
+      --ink-mist: #8F8B82;
+      --accent: #346273;
+      --cinnabar: #B33A2B;
+      --shadow: 0 18px 44px rgba(30, 29, 27, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #161614;
+        --bg-warm: #21201D;
+        --card: #21201D;
+        --border: rgba(200, 174, 120, 0.22);
+        --ink: #EDE7DA;
+        --ink-wash: #B8B3A8;
+        --ink-mist: #8F8B82;
+        --accent: #6999A8;
+        --cinnabar: #D86757;
+        --shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      background:
+        radial-gradient(ellipse at 18% 10%, rgba(200, 142, 75, 0.1) 0%, transparent 48%),
+        var(--bg);
+      color: var(--ink);
+      line-height: 1.8;
+      min-height: 100vh;
+      padding: 28px 16px 56px;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 22px;
+      box-shadow: var(--shadow);
+    }
+    @media (min-width: 640px) {
+      .wrap { padding: 40px 44px; }
+    }
+    .top-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: "LXGW WenKai TC", "Kaiti TC", "BiauKai", "DFKai-SB", "Songti TC", "Hiragino Mincho ProN", serif;
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .seal {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 4px;
+      background: var(--cinnabar);
+      color: #FFFDF9;
+      font-size: 15px;
+      line-height: 1;
+    }
+    .nav-links {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .nav-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: var(--bg-warm);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .nav-btn:hover { border-color: var(--accent); color: var(--accent); }
+    h1 {
+      margin: 0 0 6px;
+      font-family: "LXGW WenKai TC", "Kaiti TC", "BiauKai", "DFKai-SB", "Songti TC", "Hiragino Mincho ProN", serif;
+      font-size: 28px;
+      letter-spacing: 0.04em;
+    }
+    .meta {
+      margin: 0 0 22px;
+      font-size: 13px;
+      color: var(--ink-mist);
+    }
+    h2 {
+      margin: 26px 0 10px;
+      font-size: 18px;
+      color: var(--ink);
+      border-left: 3px solid var(--cinnabar);
+      padding-left: 10px;
+    }
+    p, li {
+      font-size: 15px;
+      color: var(--ink-wash);
+    }
+    ul {
+      padding-left: 20px;
+      margin: 8px 0 14px;
+    }
+    li { margin-bottom: 6px; }
+    a { color: var(--accent); }
+    footer {
+      margin-top: 32px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--ink-mist);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="top-nav">
+      <a class="brand" href="/">
+        <span class="seal">卷</span>
+        <span>偷卷不揪</span>
+      </a>
+      <nav class="nav-links" aria-label="頁面導覽">
+        <a class="nav-btn" href="/">← 返回應用程式</a>
+        <a class="nav-btn" href="/privacy">隱私權政策</a>
+      </nav>
+    </header>
+
+    <h1>服務條款</h1>
+    <p class="meta">最後更新日期：2026 年 12 月 14 日 ｜ 適用應用程式：偷卷不揪（Toujuan Bujiu）</p>
+
+    <h2>一、服務說明</h2>
+    <p>「偷卷不揪」（Toujuan Bujiu）是一款提供個人與讀書小組使用的免費網頁版心智圖筆記工具，支援心智圖編排、手繪註記、PDF 匯出與匯入、個人 Google 雲端跨裝置備份、以及由使用者自行串接之 Supabase 即時共編與 AI API 解析功能。</p>
+
+    <h2>二、使用者內容與智慧財產權</h2>
+    <ul>
+      <li>您在本應用中建立、編輯、上傳或匯出的所有文字、心智圖結構、圖片與 PDF 內容，其智慧財產權與所有權完全歸您或原權利人所有。</li>
+      <li>使用多人共編或上傳教材 PDF 時，請確保您已取得相關著作權人同意或符合合理使用規範，且不得透過本工具散播違法、侵權或惡意內容。</li>
+    </ul>
+
+    <h2>三、第三方服務串接說明</h2>
+    <ul>
+      <li><strong>Google Drive 雲端存檔</strong>：當您選擇連結個人 Google 帳號進行跨裝置存檔時，應同時遵守 Google 服務條款與隱私權政策；本應用僅存取您專屬的應用程式隱藏存檔空間。</li>
+      <li><strong>自訂 Supabase 與 AI API</strong>：您可自行填入個人 Supabase 專案或第三方 AI 服務 API Key（如 OpenAI、Google Gemini、Anthropic Claude 等）。相關費用、額度限制、資料傳輸與服務可用性均由各該第三方服務商依其條款負責。</li>
+    </ul>
+
+    <h2>四、資料備份與免責聲明</h2>
+    <ul>
+      <li>本應用依「現狀」（AS IS）免費提供，不對服務不中斷、無錯誤或特定用途適用性提供明示或默示保證。</li>
+      <li>未啟用雲端同步時，筆記僅保存於瀏覽器本機暫存，若清除瀏覽器資料、更換裝置或開啟無痕模式可能導致資料遺失，建議定期啟用 Google 雲端備份或匯出 PDF 留存。</li>
+    </ul>
+
+    <h2>五、條款修訂與聯絡方式</h2>
+    <p>開發者保留隨時更新、修改或調整本應用功能與本條款之權利；更新後繼續使用本應用即視為同意最新條款。如有任何問題或建議，歡迎聯繫：<a href="mailto:jim30415@gmail.com">jim30415@gmail.com</a>。</p>
+
+    <footer>
+      <span>© 2026 偷卷不揪（Toujuan Bujiu）</span>
+      <span><a href="/">回到首頁</a> · <a href="/privacy">隱私權政策</a></span>
+    </footer>
+  </main>
+</body>
+</html>

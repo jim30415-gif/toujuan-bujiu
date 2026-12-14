@@ -907,6 +907,26 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                         {driveError}
                       </p>
                     )}
+
+                    <div className="flex items-center justify-end gap-3 text-[11px] text-ink-mist px-1">
+                      <a
+                        href="/privacy"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:text-ink-deep dark:hover:text-ink-paper-light underline underline-offset-2 transition-colors duration-150"
+                      >
+                        隱私權政策
+                      </a>
+                      <span aria-hidden="true">·</span>
+                      <a
+                        href="/terms"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:text-ink-deep dark:hover:text-ink-paper-light underline underline-offset-2 transition-colors duration-150"
+                      >
+                        服務條款
+                      </a>
+                    </div>
                   </div>
                 )}
 
