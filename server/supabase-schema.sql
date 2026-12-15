@@ -173,3 +173,13 @@ begin
   alter publication supabase_realtime add table public.study_subjects;
 exception when duplicate_object then null;
 end $$;
+
+-- 7. Grant authenticated role privileges (RLS policies still enforce per-group membership)
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on table public.study_groups to authenticated;
+grant select, insert, update, delete on table public.study_group_members to authenticated;
+grant select, insert, update, delete on table public.study_subjects to authenticated;
+grant execute on function public.is_study_group_member(text) to authenticated;
+grant execute on function public.join_study_group_by_code(text, text, text, text) to authenticated;
+notify pgrst, 'reload schema';
+

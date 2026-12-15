@@ -174,4 +174,13 @@ begin
   alter publication supabase_realtime add table public.study_subjects;
 exception when duplicate_object then null;
 end $$;
+
+-- 7. 授權已登入使用者（authenticated）依 RLS 規則讀寫資料表與執行邀請碼函式
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on table public.study_groups to authenticated;
+grant select, insert, update, delete on table public.study_group_members to authenticated;
+grant select, insert, update, delete on table public.study_subjects to authenticated;
+grant execute on function public.is_study_group_member(text) to authenticated;
+grant execute on function public.join_study_group_by_code(text, text, text, text) to authenticated;
+notify pgrst, 'reload schema';
 `;
