@@ -1215,6 +1215,36 @@ export function startSupabaseGoogleOAuth(
   const authUrl = `${base}/auth/v1/authorize?${params.toString()}`;
   const startedAt = Date.now();
 
+  let inIframe = false;
+  try {
+    inIframe = window.self !== window.top;
+  } catch {
+    inIframe = true;
+  }
+
+  // In normal top-level browser tabs, direct same-tab redirect avoids Google's
+  // COOP `same-origin` header severing popup handles and works reliably on mobile/Safari.
+  if (!inIframe) {
+    try {
+      window.localStorage.removeItem(LS_SUPABASE_OAUTH_RESULT);
+      window.localStorage.setItem(
+        LS_SUPABASE_OAUTH_PENDING,
+        JSON.stringify({
+          mode: 'redirect',
+          includeDriveScope,
+          supabaseUrl: base,
+          supabaseAnonKey: cleanKey,
+          startedAt,
+        } satisfies PendingSupabaseOAuthMeta),
+      );
+    } catch {
+      // ignore storage restriction
+    }
+    window.location.assign(authUrl);
+    return Promise.resolve({ status: 'redirected' });
+  }
+
+  // Embedded iframe fallback: open centered popup (Google blocks iframe login)
   try {
     window.localStorage.removeItem(LS_SUPABASE_OAUTH_RESULT);
     window.localStorage.setItem(
@@ -1241,29 +1271,15 @@ export function startSupabaseGoogleOAuth(
     `width=${popupWidth},height=${popupHeight},left=${left},top=${top},resizable=yes,scrollbars=yes`,
   );
 
-  // Seamless full-page redirect fallback when popup is blocked (e.g. iOS Safari / mobile)
   if (!popup) {
-    try {
-      window.localStorage.setItem(
-        LS_SUPABASE_OAUTH_PENDING,
-        JSON.stringify({
-          mode: 'redirect',
-          includeDriveScope,
-          supabaseUrl: base,
-          supabaseAnonKey: cleanKey,
-          startedAt,
-        } satisfies PendingSupabaseOAuthMeta),
-      );
-    } catch {
-      // ignore
-    }
-    window.location.assign(authUrl);
-    return Promise.resolve({ status: 'redirected' });
+    return Promise.resolve({
+      status: 'error',
+      error: '瀏覽器封鎖了 Google 登入彈出視窗，請允許彈窗或於獨立分頁開啟正式網址。',
+    });
   }
 
   return new Promise<SupabaseGoogleOAuthStartResult>((resolve) => {
     let settled = false;
-    let closedSince: number | null = null;
 
     const cleanup = () => {
       window.removeEventListener('message', handleMessage);
@@ -1334,26 +1350,14 @@ export function startSupabaseGoogleOAuth(
     window.addEventListener('message', handleMessage);
     window.addEventListener('storage', handleStorage);
 
+    // Poll localStorage without aborting on popup.closed (Google's COOP header falsely reports closed=true)
     const pollTimer = window.setInterval(() => {
-      if (checkLocalStorageResult()) return;
-      try {
-        if (popup.closed) {
-          if (closedSince === null) {
-            closedSince = Date.now();
-          } else if (Date.now() - closedSince > 1500) {
-            finish({ status: 'error', error: '已關閉 Google 登入視窗，尚未完成登入。' });
-          }
-        } else {
-          closedSince = null;
-        }
-      } catch {
-        // Ignore cross-origin popup inspection quirks
-      }
-    }, 350);
+      checkLocalStorageResult();
+    }, 450);
 
     const timeoutTimer = window.setTimeout(() => {
       finish({ status: 'error', error: 'Google 登入逾時，請再試一次。' });
-    }, 120000);
+    }, 180000);
   });
 }
 
