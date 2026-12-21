@@ -20,6 +20,7 @@ import type { CloudSyncState, MindMapNode, SubjectMindMap } from '../types';
 export interface PdfImportModalProps {
   readonly isOpen: boolean;
   readonly isImporting: boolean;
+  readonly importProgress?: string;
   readonly cloud?: CloudSyncState;
   readonly onSaveAiConfig?: (patch: {
     readonly aiApiKey: string;
@@ -35,6 +36,7 @@ export interface PdfImportModalProps {
 export const PdfImportModal: React.FC<PdfImportModalProps> = ({
   isOpen,
   isImporting,
+  importProgress,
   cloud,
   onSaveAiConfig,
   onClose,
@@ -121,7 +123,8 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
       return;
     }
     setErrorMsg('');
-    setSourceLabel(file.name);
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    setSourceLabel(`${file.name} (${sizeMb} MB)`);
     try {
       const outcome = await onImportFile(file);
       setPreviewOutcome(outcome);
@@ -349,14 +352,15 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                   <div className="w-14 h-14 rounded-full bg-rootFill dark:bg-night-elevated border border-rootStroke/50 flex items-center justify-center shadow-nodes-pill">
                     <Loader2 className="w-6 h-6 text-gold-deep dark:text-rootStroke animate-spin" />
                   </div>
-                  <div className="space-y-1">
+                  <div className="space-y-1.5 px-4">
                     <p className="text-base font-semibold text-ink dark:text-ink-paper-light">
-                      {aiReady
-                        ? 'AI 正在研讀 PDF 並生成心智圖脈絡⋯'
-                        : copy.generatingLabel}
+                      {importProgress ||
+                        (aiReady
+                          ? 'AI 正在研讀 PDF 並生成心智圖脈絡⋯'
+                          : copy.generatingLabel)}
                     </p>
                     {sourceLabel && (
-                      <p className="text-xs text-muted dark:text-ink-mist font-mono truncate max-w-xs mx-auto">
+                      <p className="text-xs text-muted dark:text-ink-mist font-mono truncate max-w-sm mx-auto">
                         {sourceLabel}
                       </p>
                     )}
@@ -377,11 +381,13 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                                 : 'bg-rootFill dark:bg-rootStroke/20 border-rootStroke/40 text-gold-deep dark:text-rootStroke'
                           }`}
                         >
-                          {previewOutcome.source === 'gemini-ai'
-                            ? 'AI 解析完成'
-                            : previewOutcome.source === 'local-pdfjs'
-                              ? '本機 PDF 文字結構解析（設定 AI API 可升級多模態 AI 解析）'
-                              : '內建範例文件大綱'}
+                          {previewOutcome.notice
+                            ? previewOutcome.notice
+                            : previewOutcome.source === 'gemini-ai'
+                              ? `AI 解析完成${previewOutcome.model ? `（${previewOutcome.model}）` : ''}`
+                              : previewOutcome.source === 'local-pdfjs'
+                                ? '本機 PDF 文字結構解析（設定 AI API 可升級多模態 AI 解析）'
+                                : '內建範例文件大綱'}
                         </span>
                         <h3 className="text-lg font-bold text-ink dark:text-ink-paper-light mt-1.5">
                           {outlinePreview.root.text}
@@ -503,10 +509,10 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                         >
                           {copy.uploadCta}
                         </button>
-                        <p className="text-xs text-muted dark:text-ink-mist">
+                        <p className="text-xs text-muted dark:text-ink-mist leading-relaxed">
                           {aiReady
-                            ? '將以已設定的 AI API 自動辨識 PDF 內文、表格並建立心智圖'
-                            : '支援拖曳本機 PDF 講義、論文或筆記檔案至此'}
+                            ? '支援最高 150 MB PDF（Gemini ≤50 MB 原生多模態直讀；超大檔自動擷取全文或掃描頁送交 AI）'
+                            : '支援拖曳最高 150 MB 本機 PDF 講義、論文或筆記檔案至此'}
                         </p>
                       </div>
                     </div>

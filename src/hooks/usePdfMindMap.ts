@@ -4,7 +4,11 @@ import type { MindMapRelation, SubjectMindMap } from '../types';
 import {
   backendParsePdfWithAi,
   callUniversalAiPdfDirect,
+  CLAUDE_INLINE_MAX_BYTES,
   detectAiProvider,
+  GEMINI_FILES_API_MAX_BYTES,
+  GEMINI_INLINE_MAX_BYTES,
+  MAX_PDF_UPLOAD_BYTES,
   type AiPdfOutline,
 } from '../services/collabClient';
 import {
@@ -200,9 +204,154 @@ export function synthesizeMindMapFromText(
   return layoutOutlineToMindMap(title, sections);
 }
 
+const MAX_LOCAL_EXTRACT_PAGES = 120;
+const MAX_VISION_RENDER_PAGES = 12;
+
+async function loadPdfJsWithWorker() {
+  const pdfjs = await import('pdfjs-dist');
+  const g = globalThis as Record<string, unknown>;
+  if (!g.pdfjsWorker) {
+    const workerMod = await import('pdfjs-dist/build/pdf.worker.min.mjs');
+    g.pdfjsWorker = workerMod;
+  }
+  return pdfjs;
+}
+
+function computeSampledPageNumbers(totalPages: number, limit: number): readonly number[] {
+  if (totalPages <= limit) {
+    return Array.from({ length: totalPages }, (_, idx) => idx + 1);
+  }
+  const picked = new Set<number>();
+  const headCount = Math.min(12, Math.floor(limit * 0.25));
+  const tailCount = Math.min(6, Math.floor(limit * 0.15));
+  for (let p = 1; p <= headCount; p += 1) picked.add(p);
+  for (let p = Math.max(1, totalPages - tailCount + 1); p <= totalPages; p += 1) picked.add(p);
+
+  const remaining = limit - picked.size;
+  const midStart = headCount + 1;
+  const midEnd = Math.max(midStart, totalPages - tailCount);
+  const span = midEnd - midStart;
+  for (let i = 0; i < remaining; i += 1) {
+    const ratio = remaining <= 1 ? 0.5 : i / (remaining - 1);
+    const pageNo = Math.max(1, Math.min(totalPages, Math.round(midStart + span * ratio)));
+    picked.add(pageNo);
+  }
+  return Array.from(picked).sort((a, b) => a - b);
+}
+
+interface ExtractedPdfContent {
+  readonly text: string;
+  readonly numPages: number;
+  readonly extractedPages: number;
+}
+
+async function extractLocalPdfContent(
+  arrayBuffer: ArrayBuffer,
+  onProgress?: (status: string) => void,
+): Promise<ExtractedPdfContent> {
+  try {
+    onProgress?.('正在載入本機 PDF 解析引擎⋯');
+    const pdfjs = await loadPdfJsWithWorker();
+    // Pass a copy because pdf.js may transfer/detach the underlying typed array buffer
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(arrayBuffer.slice(0)),
+      useWorkerFetch: false,
+      isEvalSupported: false,
+    });
+    const pdfDoc = await loadingTask.promise;
+    const totalPages = pdfDoc.numPages;
+    const pagesToRead = computeSampledPageNumbers(totalPages, MAX_LOCAL_EXTRACT_PAGES);
+    const pageTexts: string[] = [];
+
+    for (let i = 0; i < pagesToRead.length; i += 1) {
+      const pageNo = pagesToRead[i];
+      if (i === 0 || i % 8 === 0 || i === pagesToRead.length - 1) {
+        onProgress?.(`正在擷取 PDF 文字（第 ${i + 1} / ${pagesToRead.length} 頁，總計 ${totalPages} 頁）⋯`);
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+      const page = await pdfDoc.getPage(pageNo);
+      const content = await page.getTextContent();
+      const lineStr = content.items
+        .map((item) => ('str' in item ? item.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (lineStr) {
+        pageTexts.push(`[第 ${pageNo} 頁]\n${lineStr}`);
+      }
+    }
+    await pdfDoc.destroy();
+    return {
+      text: pageTexts.join('\n\n'),
+      numPages: totalPages,
+      extractedPages: pagesToRead.length,
+    };
+  } catch {
+    return {
+      text: fallbackExtractTextFromPdfBytes(arrayBuffer),
+      numPages: 0,
+      extractedPages: 0,
+    };
+  }
+}
+
+async function renderPdfSamplePagesToJpeg(
+  arrayBuffer: ArrayBuffer,
+  maxPages = MAX_VISION_RENDER_PAGES,
+  onProgress?: (status: string) => void,
+): Promise<readonly string[]> {
+  try {
+    onProgress?.('偵測為掃描圖檔 PDF，正在壓縮代表性頁面供 AI 視覺辨識⋯');
+    const pdfjs = await loadPdfJsWithWorker();
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(arrayBuffer.slice(0)),
+      useWorkerFetch: false,
+      isEvalSupported: false,
+    });
+    const pdfDoc = await loadingTask.promise;
+    const totalPages = pdfDoc.numPages;
+    const pagesToRender = computeSampledPageNumbers(totalPages, maxPages);
+    const imagesBase64: string[] = [];
+
+    for (let i = 0; i < pagesToRender.length; i += 1) {
+      const pageNo = pagesToRender[i];
+      onProgress?.(`正在渲染掃描頁面（${i + 1} / ${pagesToRender.length} 頁）⋯`);
+      const page = await pdfDoc.getPage(pageNo);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const maxSide = Math.max(baseViewport.width, baseViewport.height, 1);
+      const targetScale = Math.min(1.5, 1100 / maxSide);
+      const viewport = page.getViewport({ scale: targetScale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      const cleanBase64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+      if (cleanBase64) {
+        imagesBase64.push(cleanBase64);
+      }
+      // Yield to keep spinner animation responsive
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    }
+
+    await pdfDoc.destroy();
+    return imagesBase64;
+  } catch {
+    return [];
+  }
+}
+
 export function usePdfMindMap() {
   const [isExporting, setIsExporting] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState('');
 
   const exportMindMapToPdf = useCallback(
     async (
@@ -404,7 +553,7 @@ export function usePdfMindMap() {
         const pageW = pdf.internal.pageSize.getWidth();
         const pageH = pdf.internal.pageSize.getHeight();
         pdf.addImage(imgData, 'PNG', 0, 0, pageW, pageH);
-        const filename = `偷卷不揪_${subjectName}_心智圖.pdf`;
+        const filename = `Nodes_${subjectName}_心智圖.pdf`;
         const blob = pdf.output('blob');
         pdf.save(filename);
         return { ok: true, filename, blob };
@@ -418,8 +567,20 @@ export function usePdfMindMap() {
   const importPdfFileToMindMap = useCallback(
     async (file: File, options?: PdfImportOptions): Promise<PdfImportOutcome> => {
       setIsImporting(true);
+      setImportProgress('正在讀取 PDF 檔案⋯');
+      const reportProgress = (status: string) => setImportProgress(status);
+
       try {
+        if (file.size > MAX_PDF_UPLOAD_BYTES) {
+          throw new Error(
+            'PDF 檔案超過 150 MB 瀏覽器處理上限，建議拆分章節後再上傳進行 AI 解析。',
+          );
+        }
+
+        const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+        reportProgress(`正在讀取 PDF（${sizeMb} MB）⋯`);
         const arrayBuffer = await file.arrayBuffer();
+
         const aiApiKey = (options?.aiApiKey || options?.geminiApiKey || '').trim();
         const aiApiBaseUrl = (options?.aiApiBaseUrl || '').trim();
         const aiModel = (options?.aiModel || '').trim();
@@ -427,65 +588,182 @@ export function usePdfMindMap() {
         const backendOnline = Boolean(options?.backendOnline);
         const aiBackendConfigured = Boolean(options?.aiBackendConfigured);
 
-        const extractLocalPdfText = async (): Promise<string> => {
-          try {
-            const pdfjs = await import('pdfjs-dist');
-            if (pdfjs.GlobalWorkerOptions) {
-              pdfjs.GlobalWorkerOptions.workerSrc = '';
-            }
-            const loadingTask = pdfjs.getDocument({
-              data: new Uint8Array(arrayBuffer),
-              useWorkerFetch: false,
-              isEvalSupported: false,
-            });
-            const pdfDoc = await loadingTask.promise;
-            const pageLimit = Math.min(pdfDoc.numPages, 15);
-            const pageTexts: string[] = [];
-            for (let pageNo = 1; pageNo <= pageLimit; pageNo += 1) {
-              const page = await pdfDoc.getPage(pageNo);
-              const content = await page.getTextContent();
-              const lineStr = content.items
-                .map((item) => ('str' in item ? item.str : ''))
-                .join(' ');
-              pageTexts.push(lineStr);
-            }
-            return pageTexts.join('\n');
-          } catch {
-            return fallbackExtractTextFromPdfBytes(arrayBuffer);
-          }
+        const buildLocalFallbackPayload = async (): Promise<{
+          readonly extractedText: string;
+          readonly pageImagesBase64: readonly string[];
+          readonly numPages: number;
+          readonly extractedPages: number;
+        }> => {
+          const extracted = await extractLocalPdfContent(arrayBuffer, reportProgress);
+          const trimmedText = extracted.text.trim();
+          const pageImagesBase64 =
+            trimmedText.length < 120
+              ? await renderPdfSamplePagesToJpeg(
+                  arrayBuffer,
+                  MAX_VISION_RENDER_PAGES,
+                  reportProgress,
+                )
+              : [];
+          return {
+            extractedText: trimmedText,
+            pageImagesBase64,
+            numPages: extracted.numPages,
+            extractedPages: extracted.extractedPages,
+          };
         };
 
         // 1. Universal AI API Parsing (Gemini / Claude / OpenAI / OpenRouter / Custom OpenAI-compatible)
         if (aiApiKey || aiApiBaseUrl || aiBackendConfigured) {
-          if (file.size > 15 * 1024 * 1024) {
-            throw new Error('PDF 檔案超過 15MB 上限，請壓縮後再上傳進行 AI 解析。');
-          }
-
           if (aiApiKey || aiApiBaseUrl) {
             const provider = detectAiProvider(aiApiKey, aiApiBaseUrl);
-            const pdfBase64 =
-              provider === 'gemini' || provider === 'anthropic'
-                ? arrayBufferToBase64(arrayBuffer)
-                : '';
-            const extractedText =
-              provider === 'openai-compatible' ? await extractLocalPdfText() : undefined;
 
+            // Tier A: Google Gemini
+            if (provider === 'gemini') {
+              const usesOfficialHost =
+                !aiApiBaseUrl ||
+                aiApiBaseUrl.toLowerCase().includes('generativelanguage.googleapis.com');
+
+              // A1. Fast inline native multimodal (<= 14 MB raw)
+              if (file.size <= GEMINI_INLINE_MAX_BYTES) {
+                reportProgress('正在編碼並送交 Gemini 原生多模態解析⋯');
+                const directRes = await callUniversalAiPdfDirect({
+                  pdfBase64: arrayBufferToBase64(arrayBuffer),
+                  filename: file.name,
+                  apiKey: aiApiKey,
+                  baseUrl: aiApiBaseUrl || undefined,
+                  model: aiModel || undefined,
+                  onProgress: reportProgress,
+                });
+                return {
+                  mindMap: buildMindMapFromAiOutline(directRes.outline),
+                  source: 'gemini-ai',
+                  model: directRes.model,
+                  notice: directRes.notice,
+                };
+              }
+
+              // A2. Native Gemini Files API upload (14 MB – 50 MB raw, up to 1,000 pages)
+              if (file.size <= GEMINI_FILES_API_MAX_BYTES && usesOfficialHost) {
+                try {
+                  const filesRes = await callUniversalAiPdfDirect({
+                    pdfFile: file,
+                    filename: file.name,
+                    apiKey: aiApiKey,
+                    baseUrl: aiApiBaseUrl || undefined,
+                    model: aiModel || undefined,
+                    onProgress: reportProgress,
+                  });
+                  return {
+                    mindMap: buildMindMapFromAiOutline(filesRes.outline),
+                    source: 'gemini-ai',
+                    model: filesRes.model,
+                    notice: filesRes.notice,
+                  };
+                } catch (filesErr) {
+                  const msg = filesErr instanceof Error ? filesErr.message : '';
+                  const isAuthError =
+                    msg.includes('API key not valid') ||
+                    msg.includes('HTTP 401') ||
+                    msg.includes('HTTP 403');
+                  if (isAuthError) {
+                    throw filesErr;
+                  }
+                  // Seamless fallback to local extraction / vision snapshots when Files API is blocked or exceeds 1,000 pages
+                  reportProgress('Files API 無法直傳，自動改以本機智慧擷取送交 Gemini⋯');
+                }
+              }
+
+              // A3. Large PDF (> 50 MB or custom proxy or Files API fallback): local full-text / vision-pages -> Gemini
+              const payload = await buildLocalFallbackPayload();
+              const largeRes = await callUniversalAiPdfDirect({
+                extractedText: payload.extractedText,
+                pageImagesBase64: payload.pageImagesBase64,
+                filename: file.name,
+                apiKey: aiApiKey,
+                baseUrl: aiApiBaseUrl || undefined,
+                model: aiModel || undefined,
+                onProgress: reportProgress,
+              });
+              const pageNote =
+                payload.numPages > 0 && largeRes.parseMode === 'text-extract'
+                  ? ` · 擷取 ${payload.extractedPages}/${payload.numPages} 頁`
+                  : '';
+              return {
+                mindMap: buildMindMapFromAiOutline(largeRes.outline),
+                source: 'gemini-ai',
+                model: largeRes.model,
+                notice: `${largeRes.notice || `AI 解析完成（${largeRes.model}）`}${pageNote}`,
+              };
+            }
+
+            // Tier B: Anthropic Claude
+            if (provider === 'anthropic') {
+              if (file.size <= CLAUDE_INLINE_MAX_BYTES) {
+                reportProgress('正在編碼並送交 Claude 原生 PDF 解析⋯');
+                const directRes = await callUniversalAiPdfDirect({
+                  pdfBase64: arrayBufferToBase64(arrayBuffer),
+                  filename: file.name,
+                  apiKey: aiApiKey,
+                  baseUrl: aiApiBaseUrl || undefined,
+                  model: aiModel || undefined,
+                  onProgress: reportProgress,
+                });
+                return {
+                  mindMap: buildMindMapFromAiOutline(directRes.outline),
+                  source: 'gemini-ai',
+                  model: directRes.model,
+                  notice: directRes.notice,
+                };
+              }
+
+              // > 22 MB: local full-text / scanned vision pages -> Claude
+              const payload = await buildLocalFallbackPayload();
+              const largeRes = await callUniversalAiPdfDirect({
+                extractedText: payload.extractedText,
+                pageImagesBase64: payload.pageImagesBase64,
+                filename: file.name,
+                apiKey: aiApiKey,
+                baseUrl: aiApiBaseUrl || undefined,
+                model: aiModel || undefined,
+                onProgress: reportProgress,
+              });
+              const pageNote =
+                payload.numPages > 0 && largeRes.parseMode === 'text-extract'
+                  ? ` · 擷取 ${payload.extractedPages}/${payload.numPages} 頁`
+                  : '';
+              return {
+                mindMap: buildMindMapFromAiOutline(largeRes.outline),
+                source: 'gemini-ai',
+                model: largeRes.model,
+                notice: `${largeRes.notice || `AI 解析完成（${largeRes.model}）`}${pageNote}`,
+              };
+            }
+
+            // Tier C: OpenAI / OpenRouter / DeepSeek / Groq / Custom OpenAI-compatible (any size up to 150 MB)
+            const payload = await buildLocalFallbackPayload();
             const directRes = await callUniversalAiPdfDirect({
-              pdfBase64,
-              extractedText,
+              extractedText: payload.extractedText,
+              pageImagesBase64: payload.pageImagesBase64,
               filename: file.name,
               apiKey: aiApiKey,
               baseUrl: aiApiBaseUrl || undefined,
               model: aiModel || undefined,
+              onProgress: reportProgress,
             });
+            const pageNote =
+              payload.numPages > 0 && directRes.parseMode === 'text-extract'
+                ? ` · 擷取 ${payload.extractedPages}/${payload.numPages} 頁`
+                : '';
             return {
               mindMap: buildMindMapFromAiOutline(directRes.outline),
               source: 'gemini-ai',
               model: directRes.model,
+              notice: `${directRes.notice || `AI 解析完成（${directRes.model}）`}${pageNote}`,
             };
           }
 
-          if (backendOnline && aiBackendConfigured) {
+          if (backendOnline && aiBackendConfigured && file.size <= GEMINI_INLINE_MAX_BYTES) {
+            reportProgress('正在透過後端 AI 服務解析 PDF⋯');
             const pdfBase64 = arrayBufferToBase64(arrayBuffer);
             const aiRes = await backendParsePdfWithAi(serverUrl, pdfBase64, file.name);
             return {
@@ -497,15 +775,19 @@ export function usePdfMindMap() {
         }
 
         // 2. Local pdfjs-dist Text Extraction Fallback (when no AI API Key is configured yet)
-        const extractedText = await extractLocalPdfText();
+        const extracted = await extractLocalPdfContent(arrayBuffer, reportProgress);
 
         return {
-          mindMap: synthesizeMindMapFromText(extractedText, file.name),
+          mindMap: synthesizeMindMapFromText(extracted.text, file.name),
           source: 'local-pdfjs',
-          notice: '本機 PDF 文字結構解析（設定任意 AI API Key 即可升級 AI 智慧生成）',
+          notice:
+            extracted.numPages > 0
+              ? `本機 PDF 文字結構解析（${extracted.extractedPages}/${extracted.numPages} 頁，設定 AI API 可升級 AI 智慧生成）`
+              : '本機 PDF 文字結構解析（設定任意 AI API Key 即可升級 AI 智慧生成）',
         };
       } finally {
         setIsImporting(false);
+        setImportProgress('');
       }
     },
     [],
@@ -530,6 +812,7 @@ export function usePdfMindMap() {
   return {
     isExporting,
     isImporting,
+    importProgress,
     exportMindMapToPdf,
     importPdfFileToMindMap,
     importSampleTextToMindMap,

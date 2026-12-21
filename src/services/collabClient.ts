@@ -26,11 +26,19 @@ export interface AiPdfOutline {
   readonly relations: readonly AiOutlineRelation[];
 }
 
+export type AiPdfParseMode =
+  | 'native-inline'
+  | 'gemini-files-api'
+  | 'text-extract'
+  | 'vision-pages';
+
 export interface AiPdfParseResult {
   readonly ok: true;
   readonly source: 'gemini-ai';
   readonly model: string;
   readonly outline: AiPdfOutline;
+  readonly parseMode?: AiPdfParseMode;
+  readonly notice?: string;
 }
 
 export interface BackendHealthStatus {
@@ -495,30 +503,142 @@ export function detectAiProvider(apiKey: string, baseUrl?: string): DetectedAiPr
   return 'openai-compatible';
 }
 
+export const GEMINI_INLINE_MAX_BYTES = 14 * 1024 * 1024;
+export const GEMINI_FILES_API_MAX_BYTES = 50 * 1024 * 1024;
+export const CLAUDE_INLINE_MAX_BYTES = 22 * 1024 * 1024;
+export const MAX_PDF_UPLOAD_BYTES = 150 * 1024 * 1024;
+
 export interface UniversalAiPdfRequest {
-  readonly pdfBase64: string;
+  readonly pdfBase64?: string;
+  readonly pdfFile?: Blob;
   readonly extractedText?: string;
+  readonly pageImagesBase64?: readonly string[];
   readonly filename: string;
   readonly apiKey: string;
   readonly baseUrl?: string;
   readonly model?: string;
+  readonly onProgress?: (status: string) => void;
 }
 
 /**
- * Direct Browser Gemini Multimodal PDF parser.
+ * Preserves head (50%), middle (30%), and tail (20%) when document text exceeds character budget
+ * so large multi-chapter textbooks retain full structural coverage.
  */
-export async function callGeminiPdfDirect(
-  pdfBase64: string,
+function sampleTextBudget(rawText: string, maxChars: number): string {
+  const trimmed = rawText.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const headLen = Math.floor(maxChars * 0.5);
+  const midLen = Math.floor(maxChars * 0.3);
+  const tailLen = Math.max(0, maxChars - headLen - midLen);
+  const midStart = Math.max(headLen, Math.floor((trimmed.length - midLen) / 2));
+  return [
+    trimmed.slice(0, headLen),
+    '\n\n[⋯ 中間略過部分內容，以下為中段重點 ⋯]\n\n',
+    trimmed.slice(midStart, midStart + midLen),
+    '\n\n[⋯ 以下為後段與結論重點 ⋯]\n\n',
+    trimmed.slice(trimmed.length - tailLen),
+  ].join('');
+}
+
+function isOfficialGeminiHost(baseHost: string): boolean {
+  return baseHost.toLowerCase().includes('generativelanguage.googleapis.com');
+}
+
+interface GeminiUploadedFile {
+  readonly name: string;
+  readonly uri: string;
+  readonly mimeType: string;
+}
+
+async function uploadPdfToGeminiFilesApi(
+  pdfFile: Blob,
+  apiKey: string,
+  baseHost: string,
+  onProgress?: (status: string) => void,
+): Promise<GeminiUploadedFile> {
+  const versionMatch = baseHost.match(/\/(v1(?:beta|alpha)?)(?:\/|$)/i);
+  const apiVersion = versionMatch ? versionMatch[1] : 'v1beta';
+  const uploadUrl = `https://generativelanguage.googleapis.com/upload/${apiVersion}/files?uploadType=media&key=${encodeURIComponent(
+    apiKey,
+  )}`;
+
+  const sizeMb = (pdfFile.size / (1024 * 1024)).toFixed(1);
+  onProgress?.(`正在透過 Gemini Files API 上傳原始 PDF（${sizeMb} MB）⋯`);
+
+  const uploadRes = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/pdf',
+    },
+    body: pdfFile,
+  });
+
+  if (!uploadRes.ok) {
+    const detail = await parseErrorMessage(uploadRes, `HTTP ${uploadRes.status}`);
+    throw new Error(`Gemini Files API 上傳失敗（${detail}）`);
+  }
+
+  const uploadJson = (await uploadRes.json()) as {
+    file?: { name?: string; uri?: string; state?: string; mimeType?: string };
+    name?: string;
+    uri?: string;
+    state?: string;
+    mimeType?: string;
+  };
+  const fileObj = uploadJson.file ?? uploadJson;
+  const fileName = fileObj.name || '';
+  const fileUri = fileObj.uri || '';
+  let state = fileObj.state || 'ACTIVE';
+
+  if (!fileName || !fileUri) {
+    throw new Error('Gemini Files API 未回傳有效檔案 URI。');
+  }
+
+  // Poll until file processing finishes (typically < 2s for PDFs)
+  if (state === 'PROCESSING') {
+    onProgress?.('等待 Gemini 雲端完成 PDF 索引處理⋯');
+    const statusUrl = `https://generativelanguage.googleapis.com/${apiVersion}/${fileName}?key=${encodeURIComponent(
+      apiKey,
+    )}`;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      const pollRes = await fetch(statusUrl);
+      if (!pollRes.ok) break;
+      const pollJson = (await pollRes.json()) as { state?: string; error?: { message?: string } };
+      state = pollJson.state || 'ACTIVE';
+      if (state === 'ACTIVE') break;
+      if (state === 'FAILED') {
+        throw new Error(pollJson.error?.message || 'Gemini 雲端處理此 PDF 失敗。');
+      }
+    }
+  }
+
+  return {
+    name: fileName,
+    uri: fileUri,
+    mimeType: fileObj.mimeType || 'application/pdf',
+  };
+}
+
+function deleteGeminiUploadedFileBestEffort(fileName: string, apiKey: string, baseHost: string): void {
+  const versionMatch = baseHost.match(/\/(v1(?:beta|alpha)?)(?:\/|$)/i);
+  const apiVersion = versionMatch ? versionMatch[1] : 'v1beta';
+  const deleteUrl = `https://generativelanguage.googleapis.com/${apiVersion}/${fileName}?key=${encodeURIComponent(
+    apiKey,
+  )}`;
+  void fetch(deleteUrl, { method: 'DELETE' }).catch(() => {
+    // Temp files expire automatically after 48h anyway
+  });
+}
+
+async function callGeminiParts(
+  parts: readonly Record<string, unknown>[],
   filename: string,
   apiKey: string,
   customModel?: string,
   customBaseUrl?: string,
-): Promise<AiPdfParseResult> {
+): Promise<{ readonly model: string; readonly outline: AiPdfOutline }> {
   const trimmedKey = apiKey.trim();
-  if (!trimmedKey) {
-    throw new Error('請先填入 AI API Key。');
-  }
-  const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/, '').trim();
   const model = customModel?.trim() || 'gemini-2.5-flash';
   const baseHost =
     customBaseUrl?.trim().replace(/\/+$/, '') || 'https://generativelanguage.googleapis.com/v1beta';
@@ -532,19 +652,7 @@ export async function callGeminiPdfDirect(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            {
-              inline_data: {
-                mime_type: 'application/pdf',
-                data: cleanBase64,
-              },
-            },
-            { text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${filename || 'document.pdf'}` },
-          ],
-        },
-      ],
+      contents: [{ parts }],
       generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.2,
@@ -576,19 +684,110 @@ export async function callGeminiPdfDirect(
   }
 
   return {
-    ok: true,
-    source: 'gemini-ai',
     model,
     outline: parseAiOutlineJson(rawText, filename),
   };
 }
 
 /**
+ * Direct Browser Gemini Multimodal PDF parser (inline <=14MB, Files API <=50MB, text/vision fallback).
+ */
+export async function callGeminiPdfDirect(
+  pdfBase64: string,
+  filename: string,
+  apiKey: string,
+  customModel?: string,
+  customBaseUrl?: string,
+): Promise<AiPdfParseResult> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    throw new Error('請先填入 AI API Key。');
+  }
+  const cleanBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/, '').trim();
+  const { model, outline } = await callGeminiParts(
+    [
+      {
+        inline_data: {
+          mime_type: 'application/pdf',
+          data: cleanBase64,
+        },
+      },
+      { text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${filename || 'document.pdf'}` },
+    ],
+    filename,
+    trimmedKey,
+    customModel,
+    customBaseUrl,
+  );
+
+  return {
+    ok: true,
+    source: 'gemini-ai',
+    model,
+    outline,
+    parseMode: 'native-inline',
+    notice: `AI 原生多模態解析完成（${model}）`,
+  };
+}
+
+/**
+ * Uploads a 14MB–50MB PDF directly through Gemini Files API (no base64 inflation) and generates MindMap.
+ */
+export async function callGeminiPdfViaFilesApi(
+  pdfFile: Blob,
+  filename: string,
+  apiKey: string,
+  customModel?: string,
+  customBaseUrl?: string,
+  onProgress?: (status: string) => void,
+): Promise<AiPdfParseResult> {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    throw new Error('請先填入 AI API Key。');
+  }
+  const baseHost =
+    customBaseUrl?.trim().replace(/\/+$/, '') || 'https://generativelanguage.googleapis.com/v1beta';
+  if (!isOfficialGeminiHost(baseHost)) {
+    throw new Error('自訂代理不支援官方 Gemini Files API。');
+  }
+
+  const uploaded = await uploadPdfToGeminiFilesApi(pdfFile, trimmedKey, baseHost, onProgress);
+  try {
+    onProgress?.('AI 正在研讀雲端完整 PDF 並建構心智圖⋯');
+    const { model, outline } = await callGeminiParts(
+      [
+        {
+          file_data: {
+            mime_type: uploaded.mimeType,
+            file_uri: uploaded.uri,
+          },
+        },
+        { text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${filename || 'document.pdf'}` },
+      ],
+      filename,
+      trimmedKey,
+      customModel,
+      customBaseUrl,
+    );
+    return {
+      ok: true,
+      source: 'gemini-ai',
+      model,
+      outline,
+      parseMode: 'gemini-files-api',
+      notice: `AI 大檔原生多模態解析完成（${model} · Files API）`,
+    };
+  } finally {
+    deleteGeminiUploadedFileBestEffort(uploaded.name, trimmedKey, baseHost);
+  }
+}
+
+/**
  * Provider-agnostic browser AI PDF-to-MindMap caller.
- * Automatically supports:
- * - Google Gemini (AIza...): native multimodal PDF
- * - Anthropic Claude (sk-ant-...): native PDF document block
- * - OpenAI, OpenRouter, DeepSeek, Groq, xAI, Ollama, or any OpenAI-compatible API endpoint
+ * Supports:
+ * - Google Gemini (AIza...): inline PDF (<=14MB), Files API PDF (<=50MB), text extraction (<=120K chars), or scanned page vision JPEGs
+ * - Anthropic Claude (sk-ant-...): native PDF (<=22MB), text extraction (<=90K chars), or scanned page vision JPEGs
+ * - OpenAI, OpenRouter, DeepSeek, Groq, xAI, Ollama, or any OpenAI-compatible endpoint: text extraction (<=48K chars) or vision JPEGs
  */
 export async function callUniversalAiPdfDirect(
   req: UniversalAiPdfRequest,
@@ -601,19 +800,138 @@ export async function callUniversalAiPdfDirect(
   }
 
   const provider = detectAiProvider(apiKey, baseUrl);
+  const pageImages = req.pageImagesBase64 ?? [];
+  const rawText = (req.extractedText || '').trim();
 
   if (provider === 'gemini') {
-    return callGeminiPdfDirect(req.pdfBase64, req.filename, apiKey, customModel, baseUrl);
+    if (req.pdfBase64) {
+      req.onProgress?.('AI 正在原生多模態研讀 PDF 並生成心智圖⋯');
+      return callGeminiPdfDirect(req.pdfBase64, req.filename, apiKey, customModel, baseUrl);
+    }
+
+    if (req.pdfFile && req.pdfFile.size <= GEMINI_FILES_API_MAX_BYTES) {
+      return callGeminiPdfViaFilesApi(
+        req.pdfFile,
+        req.filename,
+        apiKey,
+        customModel,
+        baseUrl,
+        req.onProgress,
+      );
+    }
+
+    if (rawText.length >= 120) {
+      req.onProgress?.('AI 正在分析大型 PDF 全文脈絡並建構心智圖⋯');
+      const budgeted = sampleTextBudget(rawText, 120000);
+      const { model, outline } = await callGeminiParts(
+        [
+          {
+            text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}\n\n以下為從大型 PDF 擷取的完整內文，請整理為心智圖 JSON：\n\n${budgeted}`,
+          },
+        ],
+        req.filename,
+        apiKey,
+        customModel,
+        baseUrl,
+      );
+      return {
+        ok: true,
+        source: 'gemini-ai',
+        model,
+        outline,
+        parseMode: 'text-extract',
+        notice: `AI 大檔全文解析完成（${model}）`,
+      };
+    }
+
+    if (pageImages.length > 0) {
+      req.onProgress?.(`AI 正在視覺辨識 ${pageImages.length} 張掃描頁面並建構心智圖⋯`);
+      const parts: Record<string, unknown>[] = pageImages.map((imgB64) => ({
+        inline_data: {
+          mime_type: 'image/jpeg',
+          data: imgB64,
+        },
+      }));
+      parts.push({
+        text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}\n以上為大型掃描 PDF 的代表性頁面，請綜合整理出完整心智圖 JSON。`,
+      });
+      const { model, outline } = await callGeminiParts(
+        parts,
+        req.filename,
+        apiKey,
+        customModel,
+        baseUrl,
+      );
+      return {
+        ok: true,
+        source: 'gemini-ai',
+        model,
+        outline,
+        parseMode: 'vision-pages',
+        notice: `AI 掃描頁面視覺解析完成（${model} · ${pageImages.length} 頁）`,
+      };
+    }
+
+    throw new Error('未能從此 PDF 讀取有效文字或頁面內容，請確認檔案未受密碼加密。');
   }
 
   if (provider === 'anthropic') {
     const model = customModel || 'claude-sonnet-4-20250514';
-    const cleanBase64 = req.pdfBase64.replace(/^data:application\/pdf;base64,/, '').trim();
     const endpoint = baseUrl
       ? baseUrl.endsWith('/messages')
         ? baseUrl
         : `${baseUrl.replace(/\/+$/, '')}/messages`
       : 'https://api.anthropic.com/v1/messages';
+
+    const contentBlocks: Record<string, unknown>[] = [];
+    let parseMode: AiPdfParseMode = 'native-inline';
+    let notice = `AI 原生多模態解析完成（${model}）`;
+
+    if (req.pdfBase64) {
+      req.onProgress?.('AI 正在原生多模態研讀 PDF 並生成心智圖⋯');
+      const cleanBase64 = req.pdfBase64.replace(/^data:application\/pdf;base64,/, '').trim();
+      contentBlocks.push({
+        type: 'document',
+        source: {
+          type: 'base64',
+          media_type: 'application/pdf',
+          data: cleanBase64,
+        },
+      });
+      contentBlocks.push({
+        type: 'text',
+        text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}`,
+      });
+    } else if (rawText.length >= 120) {
+      req.onProgress?.('AI 正在分析大型 PDF 全文脈絡並建構心智圖⋯');
+      parseMode = 'text-extract';
+      notice = `AI 大檔全文解析完成（${model}）`;
+      const budgeted = sampleTextBudget(rawText, 90000);
+      contentBlocks.push({
+        type: 'text',
+        text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}\n\n以下為從大型 PDF 擷取的內文，請整理為心智圖 JSON：\n\n${budgeted}`,
+      });
+    } else if (pageImages.length > 0) {
+      req.onProgress?.(`AI 正在視覺辨識 ${pageImages.length} 張掃描頁面並建構心智圖⋯`);
+      parseMode = 'vision-pages';
+      notice = `AI 掃描頁面視覺解析完成（${model} · ${pageImages.length} 頁）`;
+      pageImages.forEach((imgB64) => {
+        contentBlocks.push({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: 'image/jpeg',
+            data: imgB64,
+          },
+        });
+      });
+      contentBlocks.push({
+        type: 'text',
+        text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}\n以上為大型掃描 PDF 的代表性頁面，請綜合整理出完整心智圖 JSON。`,
+      });
+    } else {
+      throw new Error('未能從此 PDF 讀取有效文字或頁面內容，請確認檔案未受密碼加密。');
+    }
 
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -627,25 +945,7 @@ export async function callUniversalAiPdfDirect(
         model,
         max_tokens: 2048,
         temperature: 0.2,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'document',
-                source: {
-                  type: 'base64',
-                  media_type: 'application/pdf',
-                  data: cleanBase64,
-                },
-              },
-              {
-                type: 'text',
-                text: `${PDF_MINDMAP_SYSTEM_PROMPT}\n\n檔名：${req.filename || 'document.pdf'}`,
-              },
-            ],
-          },
-        ],
+        messages: [{ role: 'user', content: contentBlocks }],
       }),
     });
 
@@ -657,8 +957,8 @@ export async function callUniversalAiPdfDirect(
     const data = (await response.json()) as {
       content?: Array<{ type?: string; text?: string }>;
     };
-    const rawText = data.content?.find((item) => typeof item.text === 'string')?.text;
-    if (!rawText) {
+    const rawResp = data.content?.find((item) => typeof item.text === 'string')?.text;
+    if (!rawResp) {
       throw new Error('AI 未回傳有效結構文字，請稍後再試。');
     }
 
@@ -666,7 +966,9 @@ export async function callUniversalAiPdfDirect(
       ok: true,
       source: 'gemini-ai',
       model,
-      outline: parseAiOutlineJson(rawText, req.filename),
+      outline: parseAiOutlineJson(rawResp, req.filename),
+      parseMode,
+      notice,
     };
   }
 
@@ -680,18 +982,42 @@ export async function callUniversalAiPdfDirect(
     : `${resolvedBase}/chat/completions`;
   const model = customModel || (isOpenRouter ? 'google/gemini-2.5-flash' : 'gpt-4o-mini');
 
-  const textBody = (req.extractedText || '').trim().slice(0, 28000);
-  if (!textBody) {
-    throw new Error(
-      '此份 PDF 為純圖片掃描檔，未能擷取文字層；若使用 OpenAI 相容文字接口請上傳含文字層 PDF，或改用支援原生 PDF 的 Gemini / Claude API。',
-    );
-  }
-
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  let userMessageContent: string | Array<Record<string, unknown>>;
+  let parseMode: AiPdfParseMode = 'text-extract';
+  let notice = `AI 全文解析完成（${model}）`;
+
+  if (rawText.length >= 120) {
+    req.onProgress?.('AI 正在分析 PDF 全文脈絡並建構心智圖⋯');
+    const textBody = sampleTextBudget(rawText, 48000);
+    userMessageContent = `請根據以下 PDF（檔名：${req.filename || 'document.pdf'}）擷取的內文，回傳純 JSON 心智圖結構：\n\n${textBody}`;
+  } else if (pageImages.length > 0) {
+    req.onProgress?.(`AI 正在視覺辨識 ${pageImages.length} 張掃描頁面並建構心智圖⋯`);
+    parseMode = 'vision-pages';
+    notice = `AI 掃描頁面視覺解析完成（${model} · ${pageImages.length} 頁）`;
+    userMessageContent = [
+      {
+        type: 'text',
+        text: `請根據以下掃描 PDF（檔名：${req.filename || 'document.pdf'}）的代表性頁面圖片，整理並回傳純 JSON 心智圖結構：`,
+      },
+      ...pageImages.map((imgB64) => ({
+        type: 'image_url',
+        image_url: {
+          url: `data:image/jpeg;base64,${imgB64}`,
+          detail: 'low',
+        },
+      })),
+    ];
+  } else {
+    throw new Error(
+      '未能從此份 PDF 擷取文字或頁面影像，請確認檔案未受密碼加密，或改用支援原生 PDF 的 Gemini / Claude API。',
+    );
   }
 
   const response = await fetch(endpoint, {
@@ -702,10 +1028,7 @@ export async function callUniversalAiPdfDirect(
       temperature: 0.2,
       messages: [
         { role: 'system', content: PDF_MINDMAP_SYSTEM_PROMPT },
-        {
-          role: 'user',
-          content: `請根據以下 PDF（檔名：${req.filename || 'document.pdf'}）擷取的內文，回傳純 JSON 心智圖結構：\n\n${textBody}`,
-        },
+        { role: 'user', content: userMessageContent },
       ],
     }),
   });
@@ -718,8 +1041,8 @@ export async function callUniversalAiPdfDirect(
   const data = (await response.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
-  const rawText = data.choices?.[0]?.message?.content;
-  if (!rawText) {
+  const rawResp = data.choices?.[0]?.message?.content;
+  if (!rawResp) {
     throw new Error('AI 未回傳有效結構文字，請稍後再試。');
   }
 
@@ -727,7 +1050,9 @@ export async function callUniversalAiPdfDirect(
     ok: true,
     source: 'gemini-ai',
     model,
-    outline: parseAiOutlineJson(rawText, req.filename),
+    outline: parseAiOutlineJson(rawResp, req.filename),
+    parseMode,
+    notice,
   };
 }
 

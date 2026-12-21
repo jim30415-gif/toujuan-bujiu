@@ -155,6 +155,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const {
     isExporting,
     isImporting,
+    importProgress,
     exportMindMapToPdf,
     importPdfFileToMindMap,
     importSampleTextToMindMap,
@@ -1789,6 +1790,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       <PdfImportModal
         isOpen={isPdfModalOpen}
         isImporting={isImporting}
+        importProgress={importProgress}
         cloud={cloud}
         onSaveAiConfig={
           onSaveCloudConfig
