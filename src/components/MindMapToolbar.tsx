@@ -13,6 +13,7 @@ import {
   Loader2,
   LocateFixed,
   MousePointer2,
+  PaintBucket,
   PlusCircle,
   Sparkles,
   Trash2,
@@ -27,6 +28,7 @@ import {
   FONT_SIZE_OPTIONS,
   HIGHLIGHTER_COLORS,
   INK_TEXT_COLORS,
+  NODE_CARD_COLORS,
 } from '../data/mockData';
 import type {
   CloudSyncState,
@@ -34,6 +36,13 @@ import type {
   MindMapNode,
   MindMapTool,
 } from '../types';
+import {
+  COLOR_WHEEL_GRADIENT,
+  colorsMatch,
+  colorStringToHexInput,
+  hexToHighlighterRgba,
+  normalizeHexColor,
+} from '../utils/colorUtils';
 
 export interface MindMapToolbarProps {
   readonly subjectName: string;
@@ -46,6 +55,7 @@ export interface MindMapToolbarProps {
   readonly canPaste?: boolean;
   readonly defaultFontSize: number;
   readonly defaultTextColor: string;
+  readonly defaultNodeColor: string;
   readonly brushColor: string;
   readonly brushSize: number;
   readonly highlighterColor: string;
@@ -63,6 +73,7 @@ export interface MindMapToolbarProps {
   readonly onClearSelection?: () => void;
   readonly onChangeFontSize: (nextSize: number) => void;
   readonly onChangeTextColor: (hex: string) => void;
+  readonly onChangeNodeColor: (hex: string) => void;
   readonly onChangeBrushColor: (hex: string) => void;
   readonly onChangeBrushSize: (size: number) => void;
   readonly onChangeHighlighterColor: (hex: string) => void;
@@ -76,6 +87,74 @@ export interface MindMapToolbarProps {
   readonly onResetView: () => void;
   readonly onCancelConnect?: () => void;
 }
+
+interface ColorWheelPickerPillProps {
+  readonly value: string;
+  readonly isCustomActive: boolean;
+  readonly displayHex?: string;
+  readonly title: string;
+  readonly ariaLabel: string;
+  readonly pickerTestKey: 'text' | 'node' | 'brush' | 'highlighter';
+  readonly onChange: (hex: string) => void;
+}
+
+const ColorWheelPickerPill: React.FC<ColorWheelPickerPillProps> = ({
+  value,
+  isCustomActive,
+  displayHex,
+  title,
+  ariaLabel,
+  pickerTestKey,
+  onChange,
+}) => {
+  const swatchHex = displayHex ?? value;
+  const dataAttrs =
+    pickerTestKey === 'text'
+      ? { 'data-text-color-picker': 'true' }
+      : pickerTestKey === 'node'
+        ? { 'data-node-color-picker': 'true' }
+        : pickerTestKey === 'brush'
+          ? { 'data-brush-color-picker': 'true' }
+          : { 'data-highlighter-color-picker': 'true' };
+
+  return (
+    <label
+      title={title}
+      className={`relative inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border cursor-pointer shrink-0 transition-colors duration-150 ${
+        isCustomActive
+          ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light font-medium'
+          : 'border-line dark:border-night-border text-muted dark:text-ink-mist hover:border-borderStrong hover:text-ink dark:hover:text-ink-paper-light'
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        style={{ background: COLOR_WHEEL_GRADIENT }}
+        className="w-4 h-4 rounded-full p-[2px] shrink-0 flex items-center justify-center shadow-sm"
+      >
+        <span
+          style={isCustomActive ? { backgroundColor: swatchHex } : undefined}
+          className={`w-full h-full rounded-full ${
+            isCustomActive ? '' : 'bg-surface dark:bg-night-slate'
+          }`}
+        />
+      </span>
+      <span>調色盤</span>
+      {isCustomActive && (
+        <span className="hidden sm:inline font-mono text-[10px] uppercase opacity-75">
+          {swatchHex}
+        </span>
+      )}
+      <input
+        type="color"
+        value={value}
+        aria-label={ariaLabel}
+        onChange={(e) => onChange(e.target.value.toUpperCase())}
+        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+        {...dataAttrs}
+      />
+    </label>
+  );
+};
 
 function getSealAccentClass(token: CollaboratorPresence['accentToken']): string {
   switch (token) {
@@ -101,6 +180,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   canPaste = false,
   defaultFontSize,
   defaultTextColor,
+  defaultNodeColor,
   brushColor,
   brushSize,
   highlighterColor,
@@ -118,6 +198,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onClearSelection,
   onChangeFontSize,
   onChangeTextColor,
+  onChangeNodeColor,
   onChangeBrushColor,
   onChangeBrushSize,
   onChangeHighlighterColor,
@@ -131,15 +212,27 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onResetView,
   onCancelConnect,
 }) => {
-  const [textColorTrayOpen, setTextColorTrayOpen] = useState(false);
+  const [activeColorTray, setActiveColorTray] = useState<'none' | 'text' | 'node'>('none');
 
   const activeFontSize = selectedNode?.fontSize ?? defaultFontSize;
   const activeTextColor = selectedNode?.textColor ?? defaultTextColor;
+  const activeNodeColor = selectedNode
+    ? normalizeHexColor(selectedNode.nodeColor) ?? ''
+    : normalizeHexColor(defaultNodeColor) ?? '';
 
-  const activeTextColorMeta = useMemo(
-    () =>
-      INK_TEXT_COLORS.find((item) => item.hex === activeTextColor) ?? INK_TEXT_COLORS[0],
+  const activeTextPreset = useMemo(
+    () => INK_TEXT_COLORS.find((item) => colorsMatch(item.hex, activeTextColor)) ?? null,
     [activeTextColor],
+  );
+  const activeNodePreset = useMemo(
+    () => NODE_CARD_COLORS.find((item) => colorsMatch(item.hex, activeNodeColor)) ?? null,
+    [activeNodeColor],
+  );
+  const isCustomTextColor = !activeTextPreset;
+  const isCustomNodeColor = Boolean(activeNodeColor) && !activeNodePreset;
+  const isCustomBrushColor = !INK_TEXT_COLORS.some((item) => colorsMatch(item.hex, brushColor));
+  const isCustomHighlighterColor = !HIGHLIGHTER_COLORS.some((item) =>
+    colorsMatch(item.hex, highlighterColor),
   );
 
   const currentFontIdx = useMemo(() => {
@@ -171,8 +264,17 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   };
 
   const handleToolSelect = (tool: MindMapTool) => {
-    setTextColorTrayOpen(false);
+    setActiveColorTray('none');
     onChangeTool(tool);
+  };
+
+  const handleToggleColorTray = (tray: 'text' | 'node') => {
+    if (activeTool === 'brush' || activeTool === 'highlighter' || activeTool === 'eraser') {
+      onChangeTool('select');
+      setActiveColorTray(tray);
+      return;
+    }
+    setActiveColorTray((prev) => (prev === tray ? 'none' : tray));
   };
 
   const toolsCopy = APP_COPY.mindMapScene.tools;
@@ -192,9 +294,14 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
 
   const showDrawingSubBar =
     activeTool === 'brush' || activeTool === 'highlighter' || activeTool === 'eraser';
-  const showTextColorSubBar = !showDrawingSubBar && textColorTrayOpen;
+  const showTextColorSubBar = !showDrawingSubBar && activeColorTray === 'text';
+  const showNodeColorSubBar = !showDrawingSubBar && activeColorTray === 'node';
   const showMultiSelectSubBar =
-    !showDrawingSubBar && !showTextColorSubBar && !connectStatusText && selectedCount >= 2;
+    !showDrawingSubBar &&
+    !showTextColorSubBar &&
+    !showNodeColorSubBar &&
+    !connectStatusText &&
+    selectedCount >= 2;
 
   const syncDotClass =
     cloud.syncStatus === 'syncing'
@@ -317,20 +424,58 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
 
             <button
               type="button"
+              data-text-color-trigger="true"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setTextColorTrayOpen((prev) => !prev)}
+              onClick={() => handleToggleColorTray('text')}
               aria-expanded={showTextColorSubBar}
-              title={`文字顏色：${activeTextColorMeta.name}`}
-              className={`inline-flex items-center gap-1.5 px-1.5 lg:px-2 py-1.5 rounded-xl border text-xs shrink-0 ${
+              aria-label="文字顏色與調色盤"
+              title={`文字顏色：${activeTextPreset ? activeTextPreset.name : activeTextColor.toUpperCase()}`}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border text-xs shrink-0 transition-colors duration-150 ${
                 showTextColorSubBar
                   ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light'
-                  : 'border-line dark:border-night-border bg-paper dark:bg-night-elevated/90 text-muted dark:text-ink-paper-light hover:border-borderStrong'
+                  : 'border-line dark:border-night-border bg-paper dark:bg-night-elevated/90 text-ink dark:text-ink-paper-light hover:border-borderStrong'
               }`}
             >
-              <span
-                className={`w-3.5 h-3.5 rounded-full border border-borderStrong dark:border-surface/40 ${activeTextColorMeta.swatchClass}`}
-              />
-              <span className="hidden 2xl:inline">{activeTextColorMeta.name}</span>
+              <span className="flex flex-col items-center justify-center leading-none">
+                <span className="text-[12px] font-bold tracking-tight">A</span>
+                <span
+                  style={{ backgroundColor: activeTextColor }}
+                  className="w-4 h-[3px] rounded-full mt-0.5 border border-ink/15 dark:border-surface/30"
+                />
+              </span>
+              <span className="hidden 2xl:inline">
+                {activeTextPreset ? activeTextPreset.name : '自訂字色'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-node-color-trigger="true"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleToggleColorTray('node')}
+              aria-expanded={showNodeColorSubBar}
+              aria-label="節點底色與調色盤"
+              title={`節點底色：${activeNodeColor ? (activeNodePreset?.name ?? activeNodeColor) : '預設'}`}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border text-xs shrink-0 transition-colors duration-150 ${
+                showNodeColorSubBar
+                  ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light'
+                  : 'border-line dark:border-night-border bg-paper dark:bg-night-elevated/90 text-ink dark:text-ink-paper-light hover:border-borderStrong'
+              }`}
+            >
+              <span className="flex flex-col items-center justify-center leading-none">
+                <PaintBucket className="w-3.5 h-3.5 shrink-0" />
+                <span
+                  style={activeNodeColor ? { backgroundColor: activeNodeColor } : undefined}
+                  className={`w-4 h-[3px] rounded-full mt-0.5 ${
+                    activeNodeColor
+                      ? 'border border-ink/15 dark:border-surface/30'
+                      : 'bg-rootFill border border-rootStroke/70'
+                  }`}
+                />
+              </span>
+              <span className="hidden 2xl:inline">
+                {activeNodeColor ? (activeNodePreset?.name ?? '自訂底色') : '節點底色'}
+              </span>
             </button>
           </div>
 
@@ -372,8 +517,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
             >
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden md:inline lg:hidden">AI</span>
-              <span className="hidden lg:inline xl:hidden">AI PDF</span>
-              <span className="hidden xl:inline">{toolsCopy.importPdf}</span>
+              <span className="hidden lg:inline 2xl:hidden">AI PDF</span>
+              <span className="hidden 2xl:inline">{toolsCopy.importPdf}</span>
             </button>
 
             <button
@@ -388,7 +533,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
               ) : (
                 <FileDown className="w-3.5 h-3.5 text-danger dark:text-danger-soft shrink-0" />
               )}
-              <span className="hidden xl:inline">{toolsCopy.exportPdf}</span>
+              <span className="hidden xl:inline 2xl:hidden">匯出</span>
+              <span className="hidden 2xl:inline">{toolsCopy.exportPdf}</span>
             </button>
           </div>
 
@@ -494,18 +640,19 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
         </div>
       </div>
 
-      {/* Contextual Sub-Bar: Brush / Highlighter / Eraser OR Text Color Swatches */}
+      {/* Contextual Sub-Bar: Brush / Highlighter / Eraser OR Text / Node Color Swatches & Color Wheel */}
       {showDrawingSubBar && (
         <div
           key={`subbar-${activeTool}`}
-          className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-2.5 px-3.5 py-1.5 rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
+          data-drawing-subbar={activeTool}
+          className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-2xl sm:rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
         >
           {activeTool === 'brush' && (
             <>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-muted dark:text-ink-mist pr-0.5">顏色</span>
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <span className="text-[11px] text-muted dark:text-ink-mist pr-0.5">畫筆顏色</span>
                 {INK_TEXT_COLORS.map((color) => {
-                  const isPicked = brushColor === color.hex;
+                  const isPicked = colorsMatch(brushColor, color.hex);
                   return (
                     <button
                       key={color.id}
@@ -513,19 +660,29 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
                       onClick={() => onChangeBrushColor(color.hex)}
                       title={color.name}
                       aria-label={`畫筆顏色：${color.name}`}
-                      className={`w-5 h-5 rounded-full ${color.swatchClass} ${
+                      style={{ backgroundColor: color.hex }}
+                      className={`w-5 h-5 rounded-full transition-transform duration-150 ${
                         isPicked
-                          ? 'ring-2 ring-offset-2 ring-rootStroke ring-offset-surface dark:ring-offset-night-slate'
+                          ? 'ring-2 ring-offset-2 ring-rootStroke ring-offset-surface dark:ring-offset-night-slate scale-105'
                           : 'border border-borderStrong hover:opacity-85'
                       }`}
                     />
                   );
                 })}
+                <ColorWheelPickerPill
+                  value={colorStringToHexInput(brushColor, '#221F1D')}
+                  isCustomActive={isCustomBrushColor}
+                  displayHex={brushColor.toUpperCase()}
+                  title="開啟畫筆自訂調色盤"
+                  ariaLabel="自訂畫筆顏色調色盤"
+                  pickerTestKey="brush"
+                  onChange={onChangeBrushColor}
+                />
               </div>
 
               <span
                 aria-hidden="true"
-                className="w-px h-4 bg-line dark:bg-night-line"
+                className="hidden sm:block w-px h-4 bg-line dark:bg-night-line"
               />
 
               <div className="flex items-center gap-1">
@@ -551,10 +708,10 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
           )}
 
           {activeTool === 'highlighter' && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
               <span className="text-[11px] text-muted dark:text-ink-mist">螢光色調</span>
               {HIGHLIGHTER_COLORS.map((color) => {
-                const isPicked = highlighterColor === color.hex;
+                const isPicked = colorsMatch(highlighterColor, color.hex);
                 return (
                   <button
                     key={color.id}
@@ -575,6 +732,15 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
                   </button>
                 );
               })}
+              <ColorWheelPickerPill
+                value={colorStringToHexInput(highlighterColor, '#F7E38C')}
+                isCustomActive={isCustomHighlighterColor}
+                displayHex={colorStringToHexInput(highlighterColor, '#F7E38C').toUpperCase()}
+                title="開啟螢光筆自訂調色盤"
+                ariaLabel="自訂螢光筆顏色調色盤"
+                pickerTestKey="highlighter"
+                onChange={(hex) => onChangeHighlighterColor(hexToHighlighterRgba(hex, 0.52))}
+              />
             </div>
           )}
 
@@ -606,40 +772,145 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
       {showTextColorSubBar && (
         <div
           key="subbar-text-color"
-          className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
+          data-text-color-subbar="true"
+          className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 px-3.5 py-1.5 rounded-2xl sm:rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
         >
           <span className="text-[11px] text-muted dark:text-ink-mist">
             {selectedCount > 1
-              ? `批次調整 ${selectedCount} 個節點顏色`
+              ? `批次調整 ${selectedCount} 個節點字色`
               : selectedNode
                 ? '節點文字色'
                 : '預設文字色'}
           </span>
           {INK_TEXT_COLORS.map((color) => {
-            const isPicked = activeTextColor === color.hex;
+            const isPicked = colorsMatch(activeTextColor, color.hex);
             return (
               <button
                 key={color.id}
                 type="button"
+                data-text-color-swatch={color.id}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  onChangeTextColor(color.hex);
-                  setTextColorTrayOpen(false);
-                }}
+                onClick={() => onChangeTextColor(color.hex)}
                 title={color.name}
-                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs border ${
+                aria-label={`文字顏色：${color.name}`}
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs border transition-colors duration-150 ${
                   isPicked
                     ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light font-medium'
                     : 'border-transparent hover:bg-paper dark:hover:bg-night-elevated text-muted dark:text-ink-mist'
                 }`}
               >
                 <span
-                  className={`w-3.5 h-3.5 rounded-full ${color.swatchClass} border border-borderStrong`}
+                  style={{ backgroundColor: color.hex }}
+                  className="w-3.5 h-3.5 rounded-full border border-borderStrong shrink-0"
                 />
-                <span className="hidden md:inline">{color.name}</span>
+                <span className="hidden lg:inline">{color.name}</span>
               </button>
             );
           })}
+          <span aria-hidden="true" className="hidden sm:block w-px h-4 bg-line dark:bg-night-line" />
+          <ColorWheelPickerPill
+            value={colorStringToHexInput(activeTextColor, '#221F1D')}
+            isCustomActive={isCustomTextColor}
+            displayHex={activeTextColor.toUpperCase()}
+            title="開啟文字自訂調色盤"
+            ariaLabel="自訂文字顏色調色盤"
+            pickerTestKey="text"
+            onChange={onChangeTextColor}
+          />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setActiveColorTray('none')}
+            aria-label="關閉文字色盤"
+            title="關閉"
+            className="w-6 h-6 rounded-full inline-flex items-center justify-center text-muted hover:text-ink dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors duration-150"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {showNodeColorSubBar && (
+        <div
+          key="subbar-node-color"
+          data-node-color-subbar="true"
+          className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 px-3.5 py-1.5 rounded-2xl sm:rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
+        >
+          <span className="text-[11px] text-muted dark:text-ink-mist">
+            {selectedCount > 1
+              ? `批次調整 ${selectedCount} 個節點底色`
+              : selectedNode
+                ? '節點底色'
+                : '預設節點底色'}
+          </span>
+          {NODE_CARD_COLORS.map((color) => {
+            const isDefault = color.hex === '';
+            const isPicked = isDefault
+              ? !activeNodeColor
+              : colorsMatch(activeNodeColor, color.hex);
+
+            if (isDefault) {
+              return (
+                <button
+                  key={color.id}
+                  type="button"
+                  data-node-color-swatch={color.id}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onChangeNodeColor('')}
+                  title="恢復預設節點底色"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border transition-colors duration-150 ${
+                    isPicked
+                      ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light font-medium'
+                      : 'border-line dark:border-night-border hover:bg-paper dark:hover:bg-night-elevated text-muted dark:text-ink-mist'
+                  }`}
+                >
+                  <span className="w-3.5 h-3.5 rounded-full bg-surface dark:bg-night-slate border border-rootStroke/80 shrink-0" />
+                  <span>{color.name}</span>
+                </button>
+              );
+            }
+
+            return (
+              <button
+                key={color.id}
+                type="button"
+                data-node-color-swatch={color.id}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onChangeNodeColor(color.hex)}
+                title={`節點底色：${color.name}`}
+                aria-label={`節點底色：${color.name}`}
+                style={{ backgroundColor: color.hex }}
+                className={`w-5 h-5 rounded-full transition-transform duration-150 shrink-0 ${
+                  isPicked
+                    ? 'ring-2 ring-offset-2 ring-rootStroke ring-offset-surface dark:ring-offset-night-slate scale-105'
+                    : 'border border-borderStrong hover:opacity-85'
+                }`}
+              />
+            );
+          })}
+          <span aria-hidden="true" className="hidden sm:block w-px h-4 bg-line dark:bg-night-line" />
+          <ColorWheelPickerPill
+            value={colorStringToHexInput(
+              activeNodeColor || (selectedNode?.isRoot ? '#FCF0CE' : '#FFFFFF'),
+              '#FCF0CE',
+            )}
+            isCustomActive={isCustomNodeColor}
+            displayHex={activeNodeColor || undefined}
+            title="開啟節點底色自訂調色盤"
+            ariaLabel="自訂節點底色調色盤"
+            pickerTestKey="node"
+            onChange={onChangeNodeColor}
+          />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setActiveColorTray('none')}
+            aria-label="關閉節點色盤"
+            title="關閉"
+            className="w-6 h-6 rounded-full inline-flex items-center justify-center text-muted hover:text-ink dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors duration-150"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 

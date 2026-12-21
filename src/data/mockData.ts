@@ -365,6 +365,25 @@ export const HIGHLIGHTER_COLORS: readonly InkColorOption[] = [
   { id: 'sky', name: '霧藍螢光', hex: 'rgba(194, 215, 236, 0.55)', swatchClass: 'bg-highlight-sky' },
 ];
 
+export interface NodeCardColorOption {
+  readonly id: string;
+  readonly name: string;
+  readonly hex: string;
+}
+
+export const NODE_CARD_COLORS: readonly NodeCardColorOption[] = [
+  { id: 'default', name: '預設', hex: '' },
+  { id: 'gold', name: '暖琥珀', hex: '#FCF0CE' },
+  { id: 'sage', name: '鼠尾草綠', hex: '#E6F2EC' },
+  { id: 'blue', name: '霧灰藍', hex: '#E7EEF6' },
+  { id: 'clay', name: '淺陶土', hex: '#F9EBE5' },
+  { id: 'lavender', name: '柔霧紫', hex: '#ECE9F6' },
+  { id: 'rose', name: '煙燻玫瑰', hex: '#F8E5EA' },
+  { id: 'mint', name: '薄荷湖綠', hex: '#DFF1EC' },
+  { id: 'sand', name: '燕麥暖沙', hex: '#EFE7DA' },
+  { id: 'charcoal', name: '深炭墨', hex: '#2E2A27' },
+];
+
 export const FONT_SIZE_OPTIONS: readonly number[] = [14, 16, 18, 22, 26, 32, 36];
 
 export const BRUSH_SIZE_OPTIONS: readonly { readonly label: string; readonly size: number }[] = [

@@ -524,6 +524,7 @@ export function addCoreRootNode(
   preferredY: number,
   textColor?: string,
   fontSize = 24,
+  nodeColor?: string,
 ): { readonly nextNodes: readonly MindMapNode[]; readonly newNodeId: string } {
   const newNodeId = `node-root-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
@@ -577,6 +578,7 @@ export function addCoreRootNode(
     direction: null,
     fontSize: Math.max(20, fontSize),
     textColor: textColor ?? '#1E1D1B',
+    ...(nodeColor ? { nodeColor } : {}),
     isRoot: true,
   };
 
@@ -597,6 +599,7 @@ export function addBalancedBranchNode(
   direction: BranchDirection,
   initialText?: string,
   textColor?: string,
+  nodeColor?: string,
 ): { readonly nextNodes: readonly MindMapNode[]; readonly newNodeId: string } {
   const parent = nodes.find((n) => n.id === parentId);
   if (!parent) {
@@ -613,6 +616,7 @@ export function addBalancedBranchNode(
     direction,
     fontSize: Math.max(16, parent.fontSize - 2),
     textColor: textColor ?? parent.textColor,
+    ...(nodeColor ? { nodeColor } : {}),
   };
 
   const withNewNode = [...nodes, newNode];

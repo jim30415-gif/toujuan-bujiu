@@ -43,6 +43,7 @@ import type {
   SubjectIsland,
   SubjectMindMap,
 } from '../types';
+import { normalizeHexColor } from '../utils/colorUtils';
 
 export interface SubjectMindMapPageProps {
   readonly group: StudyGroup;
@@ -177,6 +178,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const [defaultFontSize, setDefaultFontSize] = useState<number>(18);
   const [defaultTextColor, setDefaultTextColor] = useState<string>(INK_TEXT_COLORS[0].hex);
+  const [defaultNodeColor, setDefaultNodeColor] = useState<string>('');
   const [brushColor, setBrushColor] = useState<string>(INK_TEXT_COLORS[0].hex);
   const [brushSize, setBrushSize] = useState<number>(BRUSH_SIZE_OPTIONS[1].size);
   const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
@@ -233,6 +235,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const erasedDuringGestureRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const autoFocusTimerRef = useRef<number | null>(null);
+  const colorUndoCoalesceRef = useRef<{
+    readonly kind: 'text' | 'node';
+    readonly selectionKey: string;
+    readonly timestamp: number;
+  } | null>(null);
 
   const flushActiveInlineEditor = useCallback(() => {
     const activeEl = document.activeElement as HTMLElement | null;
@@ -669,6 +676,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       worldCenterY,
       defaultTextColor,
       Math.max(24, defaultFontSize),
+      defaultNodeColor || undefined,
     );
     commitWithUndo((prev) => ({
       ...prev,
@@ -681,7 +689,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     setSelectedRelationId(null);
     setSelectedImageId(null);
     showToast('已新增獨立核心節點，雙擊可輸入文字');
-  }, [commitWithUndo, defaultFontSize, defaultTextColor, showToast]);
+  }, [commitWithUndo, defaultFontSize, defaultNodeColor, defaultTextColor, showToast]);
 
   // Keyboard shortcuts (Undo, Copy, Paste, Select All, Delete, Escape, Zoom reset)
   useEffect(() => {
@@ -871,6 +879,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         direction,
         undefined,
         defaultTextColor,
+        defaultNodeColor || undefined,
       );
       if (!result.newNodeId) return;
       commitWithUndo((prev) => ({
@@ -882,7 +891,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       setSelectedRelationId(null);
       setSelectedImageId(null);
     },
-    [commitWithUndo, defaultTextColor, flushActiveInlineEditor],
+    [commitWithUndo, defaultNodeColor, defaultTextColor, flushActiveInlineEditor],
   );
 
   const handleDeleteNode = useCallback(
@@ -1114,7 +1123,30 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [commitWithUndo, editingRelationId, selectedRelationId],
   );
 
-  // Typography callbacks (apply across ALL multi-selected nodes!)
+  // Typography & node card color callbacks (apply across ALL multi-selected nodes with coalesced undo!)
+  const applyCoalescedNodeStyle = useCallback(
+    (kind: 'text' | 'node', updater: (prev: SubjectMindMap) => SubjectMindMap) => {
+      const ids = selectedNodeIdsRef.current;
+      if (ids.length === 0) return;
+      const selectionKey = ids.join(',');
+      const now = Date.now();
+      const prevCoalesce = colorUndoCoalesceRef.current;
+      const shouldCoalesce =
+        prevCoalesce !== null &&
+        prevCoalesce.kind === kind &&
+        prevCoalesce.selectionKey === selectionKey &&
+        now - prevCoalesce.timestamp < 750;
+
+      colorUndoCoalesceRef.current = { kind, selectionKey, timestamp: now };
+      if (shouldCoalesce) {
+        onUpdateMindMap(updater);
+      } else {
+        commitWithUndo(updater);
+      }
+    },
+    [commitWithUndo, onUpdateMindMap],
+  );
+
   const handleChangeFontSize = useCallback(
     (nextSize: number) => {
       setDefaultFontSize(nextSize);
@@ -1131,16 +1163,39 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleChangeTextColor = useCallback(
     (hex: string) => {
-      setDefaultTextColor(hex);
+      const normalized = normalizeHexColor(hex) ?? hex;
+      setDefaultTextColor(normalized);
       const ids = selectedNodeIdsRef.current;
       if (ids.length === 0) return;
       const idSet = new Set(ids);
-      commitWithUndo((prev) => ({
+      applyCoalescedNodeStyle('text', (prev) => ({
         ...prev,
-        nodes: prev.nodes.map((n) => (idSet.has(n.id) ? { ...n, textColor: hex } : n)),
+        nodes: prev.nodes.map((n) => (idSet.has(n.id) ? { ...n, textColor: normalized } : n)),
       }));
     },
-    [commitWithUndo],
+    [applyCoalescedNodeStyle],
+  );
+
+  const handleChangeNodeColor = useCallback(
+    (hex: string) => {
+      const normalized = normalizeHexColor(hex) ?? '';
+      setDefaultNodeColor(normalized);
+      const ids = selectedNodeIdsRef.current;
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      applyCoalescedNodeStyle('node', (prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) => {
+          if (!idSet.has(n.id)) return n;
+          if (!normalized) {
+            const { nodeColor: _removed, ...rest } = n;
+            return rest;
+          }
+          return { ...n, nodeColor: normalized };
+        }),
+      }));
+    },
+    [applyCoalescedNodeStyle],
   );
 
   // Mounted canvas image callbacks
@@ -1682,6 +1737,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         canPaste={hasClipboardNodes}
         defaultFontSize={defaultFontSize}
         defaultTextColor={defaultTextColor}
+        defaultNodeColor={defaultNodeColor}
         brushColor={brushColor}
         brushSize={brushSize}
         highlighterColor={highlighterColor}
@@ -1705,6 +1761,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onClearSelection={() => setSelectedNodeIds([])}
         onChangeFontSize={handleChangeFontSize}
         onChangeTextColor={handleChangeTextColor}
+        onChangeNodeColor={handleChangeNodeColor}
         onChangeBrushColor={setBrushColor}
         onChangeBrushSize={setBrushSize}
         onChangeHighlighterColor={setHighlighterColor}

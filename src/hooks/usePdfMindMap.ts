@@ -17,6 +17,13 @@ import {
   layoutOutlineToMindMap,
   type OutlineSection,
 } from './useMindMapLayout';
+import {
+  DARK_SURFACE_INK,
+  deriveNodeBorderColor,
+  isDarkHexColor,
+  LIGHT_SURFACE_INK,
+  normalizeHexColor,
+} from '../utils/colorUtils';
 
 export interface PdfImportOptions {
   readonly serverUrl?: string;
@@ -410,14 +417,14 @@ export function usePdfMindMap() {
         ctx.lineWidth = 1.5;
         ctx.strokeRect(38, 38, canvas.width - 76, canvas.height - 76);
 
-        const kaitiCanvasStack =
-          '"LXGW WenKai TC", LXGWWenKaiTCEmbedded, "Kaiti TC", "STKaitiTC-Regular", "BiauKaiTC", "BiauKai", "DFKai-SB", "STKaiti", "Songti TC", "Hiragino Mincho ProN", serif';
+        const pdfFontStack =
+          '"Inter", "Noto Sans TC", "PingFang TC", -apple-system, BlinkMacSystemFont, sans-serif';
 
-        ctx.fillStyle = '#1E1D1B';
-        ctx.font = `bold 34px ${kaitiCanvasStack}`;
-        ctx.fillText(`偷卷不揪 · ${groupName} — ${subjectName}`, 64, 86);
-        ctx.fillStyle = '#8F8B82';
-        ctx.font = '20px "Noto Sans TC", "PingFang TC", -apple-system, sans-serif';
+        ctx.fillStyle = '#221F1D';
+        ctx.font = `bold 34px ${pdfFontStack}`;
+        ctx.fillText(`Nodes · ${groupName} — ${subjectName}`, 64, 86);
+        ctx.fillStyle = '#736D67';
+        ctx.font = `20px ${pdfFontStack}`;
         ctx.fillText(new Date().toLocaleDateString('zh-TW'), canvas.width - 210, 84);
 
         const fitScale = Math.min(
@@ -463,7 +470,7 @@ export function usePdfMindMap() {
           }
           if (item.caption) {
             ctx.fillStyle = '#5C5A54';
-            ctx.font = `14px ${kaitiCanvasStack}`;
+            ctx.font = `14px ${pdfFontStack}`;
             ctx.textAlign = 'center';
             ctx.fillText(item.caption, item.x + item.width / 2, item.y + item.height + 20);
           }
@@ -497,7 +504,7 @@ export function usePdfMindMap() {
           ctx.setLineDash([]);
           if (rel.label) {
             ctx.fillStyle = rel.color || '#B33A2B';
-            ctx.font = `15px ${kaitiCanvasStack}`;
+            ctx.font = `15px ${pdfFontStack}`;
             ctx.textAlign = 'center';
             ctx.fillText(rel.label, geom.labelX, geom.labelY);
           }
@@ -507,19 +514,31 @@ export function usePdfMindMap() {
         mindMap.nodes.forEach((node) => {
           const fontSize = node.fontSize || 18;
           ctx.save();
-          ctx.font = `${node.isRoot ? 'bold ' : ''}${fontSize}px ${kaitiCanvasStack}`;
+          ctx.font = `${node.isRoot ? 'bold ' : ''}${fontSize}px ${pdfFontStack}`;
           const textMetrics = ctx.measureText(node.text || '請輸入文本');
           const boxW = Math.max(124, textMetrics.width + 44);
           const boxH = Math.max(46, fontSize + 28);
 
-          ctx.fillStyle = node.isRoot ? '#F2EBDC' : '#FFFDF9';
-          ctx.strokeStyle = node.isRoot ? '#D4A23A' : 'rgba(142, 115, 66, 0.48)';
+          const customFill = normalizeHexColor(node.nodeColor);
+          ctx.fillStyle = customFill ?? (node.isRoot ? '#FCF0CE' : '#FFFFFF');
+          ctx.strokeStyle = customFill
+            ? deriveNodeBorderColor(customFill)
+            : node.isRoot
+              ? '#D6A848'
+              : '#DFD8CE';
           ctx.lineWidth = node.isRoot ? 2.5 : 1.5;
           drawRoundedRect(ctx, node.x - boxW / 2, node.y - boxH / 2, boxW, boxH, 12);
           ctx.fill();
           ctx.stroke();
 
-          ctx.fillStyle = node.textColor || '#1E1D1B';
+          const normTextColor = (node.textColor || LIGHT_SURFACE_INK).toUpperCase();
+          const isDefaultInk = normTextColor === LIGHT_SURFACE_INK || normTextColor === '#1E1D1B';
+          ctx.fillStyle =
+            customFill && isDefaultInk
+              ? isDarkHexColor(customFill)
+                ? DARK_SURFACE_INK
+                : LIGHT_SURFACE_INK
+              : node.textColor || LIGHT_SURFACE_INK;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(node.text || '請輸入文本', node.x, node.y + 1);

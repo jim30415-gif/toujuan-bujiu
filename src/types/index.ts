@@ -26,6 +26,7 @@ export interface MindMapNode {
   readonly direction: BranchDirection | null;
   readonly fontSize: number;
   readonly textColor: string;
+  readonly nodeColor?: string;
   readonly isRoot?: boolean;
   readonly width?: number;
   readonly height?: number;

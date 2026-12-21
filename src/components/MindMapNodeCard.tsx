@@ -2,6 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { APP_COPY, INK_TEXT_COLORS } from '../data/mockData';
 import type { BranchDirection, MindMapNode, MindMapTool } from '../types';
+import {
+  DARK_SURFACE_INK,
+  DARK_SURFACE_PLACEHOLDER,
+  deriveNodeBorderColor,
+  isDarkHexColor,
+  LIGHT_SURFACE_INK,
+  LIGHT_SURFACE_PLACEHOLDER,
+  normalizeHexColor,
+} from '../utils/colorUtils';
 
 export interface MindMapNodeCardProps {
   readonly node: MindMapNode;
@@ -288,9 +297,40 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     onStartEdit(node.id);
   };
 
-  const cardSurfaceClasses = node.isRoot
-    ? 'bg-rootFill dark:bg-rootStroke/25 border-[1.5px] border-rootStroke shadow-nodes-card px-6 py-3 min-w-[172px]'
-    : 'bg-surface dark:bg-night-slate border-[1.5px] border-line dark:border-night-border shadow-xuan-whisper px-5 py-2.5 min-w-[148px]';
+  const customNodeBg = normalizeHexColor(node.nodeColor);
+  const customBgIsDark = customNodeBg ? isDarkHexColor(customNodeBg) : false;
+  const customNodeBorder =
+    customNodeBg && !isConnectSource && !isSelected
+      ? deriveNodeBorderColor(customNodeBg)
+      : undefined;
+
+  const resolvedInputTextColor = useThemeInk
+    ? customNodeBg
+      ? customBgIsDark
+        ? DARK_SURFACE_INK
+        : LIGHT_SURFACE_INK
+      : undefined
+    : node.textColor;
+
+  const resolvedDisplayTextColor = useThemeInk
+    ? customNodeBg
+      ? isPlaceholderText
+        ? customBgIsDark
+          ? DARK_SURFACE_PLACEHOLDER
+          : LIGHT_SURFACE_PLACEHOLDER
+        : customBgIsDark
+          ? DARK_SURFACE_INK
+          : LIGHT_SURFACE_INK
+      : undefined
+    : node.textColor;
+
+  const cardSurfaceClasses = customNodeBg
+    ? node.isRoot
+      ? 'border-[1.5px] shadow-nodes-card px-6 py-3 min-w-[172px]'
+      : 'border-[1.5px] shadow-xuan-whisper px-5 py-2.5 min-w-[148px]'
+    : node.isRoot
+      ? 'bg-rootFill dark:bg-rootStroke/25 border-[1.5px] border-rootStroke shadow-nodes-card px-6 py-3 min-w-[172px]'
+      : 'bg-surface dark:bg-night-slate border-[1.5px] border-line dark:border-night-border shadow-xuan-whisper px-5 py-2.5 min-w-[148px]';
 
   const selectionClasses = isConnectSource
     ? 'ring-4 ring-blueStroke/40 border-blueStroke dark:border-mineral-cyan-soft shadow-nodes-card'
@@ -311,6 +351,15 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           : 'cursor-pointer';
 
   const handlesVisible = isSelected || isHovered;
+
+  const cardInlineStyle: React.CSSProperties | undefined =
+    (isInteractive && !isEditing) || customNodeBg
+      ? {
+          ...(isInteractive && !isEditing ? { touchAction: 'none' as const } : {}),
+          ...(customNodeBg ? { backgroundColor: customNodeBg } : {}),
+          ...(customNodeBorder ? { borderColor: customNodeBorder } : {}),
+        }
+      : undefined;
 
   return (
     <div
@@ -355,9 +404,11 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
         <div
           role="button"
           tabIndex={isInteractive ? 0 : -1}
+          data-node-id={node.id}
+          data-node-color={customNodeBg ?? ''}
           aria-label={`心智圖節點：${node.text}`}
           aria-selected={isSelected}
-          style={isInteractive && !isEditing ? { touchAction: 'none' } : undefined}
+          style={cardInlineStyle}
           onPointerDown={handleCardPointerDown}
           onPointerMove={handleCardPointerMove}
           onPointerUp={handleCardPointerUpOrCancel}
@@ -370,7 +421,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               onStartEdit(node.id);
             }
           }}
-          className={`relative rounded-node max-w-[280px] transition-[border-color,box-shadow] duration-150 ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
+          className={`relative rounded-node max-w-[280px] transition-[background-color,border-color,box-shadow] duration-150 ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
             isInteractive ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
         >
@@ -415,29 +466,32 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               }}
               style={{
                 fontSize: `${Math.max(16, node.fontSize)}px`,
-                color: useThemeInk ? undefined : node.textColor,
+                color: resolvedInputTextColor,
               }}
-              className={`bg-transparent outline-none text-center w-full min-w-[110px] leading-snug tracking-tight placeholder:text-muted-soft ${
-                node.isRoot ? 'font-bold' : 'font-medium'
-              } ${useThemeInk ? 'text-ink dark:text-ink-paper-light' : ''}`}
+              className={`bg-transparent outline-none text-center w-full min-w-[110px] leading-snug tracking-tight ${
+                customBgIsDark ? 'placeholder:text-ink-paper-light/60' : 'placeholder:text-muted-soft'
+              } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
+                useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
+              }`}
               aria-label="編輯節點文字"
             />
           ) : (
             <div
+              data-node-text="true"
               style={{
                 fontSize: `${node.fontSize}px`,
-                color: isPlaceholderText || useThemeInk ? undefined : node.textColor,
+                color: resolvedDisplayTextColor,
               }}
               className={`text-center leading-snug tracking-tight ${
                 (node.text || APP_COPY.defaultRootNodeText).length <= 10
                   ? 'whitespace-nowrap'
                   : 'break-words whitespace-pre-wrap'
               } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
-                isPlaceholderText
-                  ? 'text-muted-soft dark:text-ink-mist'
-                  : useThemeInk
-                    ? 'text-ink dark:text-ink-paper-light'
-                    : ''
+                useThemeInk && !customNodeBg
+                  ? isPlaceholderText
+                    ? 'text-muted-soft dark:text-ink-mist'
+                    : 'text-ink dark:text-ink-paper-light'
+                  : ''
               }`}
             >
               {node.text || APP_COPY.defaultRootNodeText}
