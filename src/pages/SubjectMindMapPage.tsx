@@ -191,6 +191,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const [isImageModalOpen, setIsImageModalOpen] = useState(false);
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
+  const [isAutoFocusingCamera, setIsAutoFocusingCamera] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<readonly SubjectMindMap[]>([]);
 
@@ -231,6 +232,166 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const isErasingRef = useRef(false);
   const erasedDuringGestureRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const autoFocusTimerRef = useRef<number | null>(null);
+
+  const flushActiveInlineEditor = useCallback(() => {
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (
+      activeEl &&
+      (activeEl.dataset.nodeEditor === 'true' ||
+        activeEl.dataset.relationEditor === 'true' ||
+        activeEl.dataset.captionEditor === 'true')
+    ) {
+      activeEl.blur();
+    }
+  }, []);
+
+  const focusWorldPointIntoTypingZone = useCallback(
+    (worldX: number, worldY: number, forceCenterWhenKeyboardOpen = false) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+
+      // Prevent mobile browsers from shifting document/canvas scroll offsets when virtual keyboard opens
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (canvas.scrollTop !== 0 || canvas.scrollLeft !== 0) {
+        canvas.scrollTop = 0;
+        canvas.scrollLeft = 0;
+      }
+
+      const rect = canvas.getBoundingClientRect();
+      const vv = window.visualViewport;
+      const vvLeft = vv?.offsetLeft ?? 0;
+      const vvTop = vv?.offsetTop ?? 0;
+      const vvWidth = vv?.width ?? window.innerWidth;
+      const vvHeight = vv?.height ?? window.innerHeight;
+      const keyboardHeight = Math.max(0, window.innerHeight - vvHeight - vvTop);
+      const isKeyboardLikelyOpen = keyboardHeight > 90;
+
+      const toolbarEl = document.querySelector<HTMLElement>('[data-mindmap-toolbar-header="true"]');
+      const toolbarBottom = toolbarEl ? toolbarEl.getBoundingClientRect().bottom : 64;
+
+      const safeTop = Math.max(vvTop + 12, toolbarBottom + 14);
+      const safeBottom = vvTop + vvHeight - 20;
+      const safeLeft = vvLeft + 24;
+      const safeRight = vvLeft + vvWidth - 24;
+
+      if (safeBottom <= safeTop + 36) return;
+
+      const cam = cameraRef.current;
+      const canvasCenterX = rect.left + rect.width * 0.5;
+      const canvasCenterY = rect.top + rect.height * 0.5;
+      const screenX = canvasCenterX + cam.panX + worldX * cam.zoom;
+      const screenY = canvasCenterY + cam.panY + worldY * cam.zoom;
+
+      const marginY = Math.min(44, (safeBottom - safeTop) * 0.22);
+      const marginX = Math.min(72, (safeRight - safeLeft) * 0.22);
+      const isOutsideSafeZone =
+        screenY < safeTop + marginY ||
+        screenY > safeBottom - marginY ||
+        screenX < safeLeft + marginX ||
+        screenX > safeRight - marginX;
+
+      if (!isOutsideSafeZone && !(forceCenterWhenKeyboardOpen && isKeyboardLikelyOpen)) {
+        return;
+      }
+
+      const targetScreenX = vvLeft + vvWidth * 0.5;
+      const targetScreenY = (safeTop + safeBottom) * 0.5;
+      const nextPanX = Math.round(targetScreenX - canvasCenterX - worldX * cam.zoom);
+      const nextPanY = Math.round(targetScreenY - canvasCenterY - worldY * cam.zoom);
+
+      if (Math.abs(nextPanX - cam.panX) < 3 && Math.abs(nextPanY - cam.panY) < 3) {
+        return;
+      }
+
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+      }
+      setIsAutoFocusingCamera(true);
+      setCamera((prev) => ({
+        ...prev,
+        panX: nextPanX,
+        panY: nextPanY,
+      }));
+      autoFocusTimerRef.current = window.setTimeout(() => {
+        setIsAutoFocusingCamera(false);
+        autoFocusTimerRef.current = null;
+      }, 260);
+    },
+    [],
+  );
+
+  const ensureNodeInTypingZone = useCallback(
+    (nodeId: string, forceCenterWhenKeyboardOpen = false) => {
+      const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      focusWorldPointIntoTypingZone(target.x, target.y, forceCenterWhenKeyboardOpen);
+    },
+    [focusWorldPointIntoTypingZone],
+  );
+
+  const ensureRelationInTypingZone = useCallback(
+    (relationId: string, forceCenterWhenKeyboardOpen = false) => {
+      const rel = mindMapRef.current.relations.find((r) => r.id === relationId);
+      if (!rel) return;
+      const findPos = (id: string): { readonly x: number; readonly y: number } | null => {
+        const node = mindMapRef.current.nodes.find((n) => n.id === id);
+        if (node) return { x: node.x, y: node.y };
+        const img = mindMapRef.current.images.find((i) => i.id === id);
+        if (img) return { x: img.x + (img.width + 24) * 0.5, y: img.y + (img.height + 52) * 0.5 };
+        return null;
+      };
+      const a = findPos(rel.sourceId);
+      const b = findPos(rel.targetId);
+      if (!a || !b) return;
+      const midX = (a.x + b.x) * 0.5 + (rel.labelOffsetX ?? 0);
+      const midY = (a.y + b.y) * 0.5 + (rel.labelOffsetY ?? 0);
+      focusWorldPointIntoTypingZone(midX, midY, forceCenterWhenKeyboardOpen);
+    },
+    [focusWorldPointIntoTypingZone],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Track mobile/tablet virtual keyboard open/resize and smoothly center the active editor into the typing zone
+  useEffect(() => {
+    if (!editingNodeId && !editingRelationId) return undefined;
+
+    const recenter = (forceCenter: boolean) => {
+      if (editingNodeId) {
+        ensureNodeInTypingZone(editingNodeId, forceCenter);
+      } else if (editingRelationId) {
+        ensureRelationInTypingZone(editingRelationId, forceCenter);
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(() => recenter(true));
+    const t1 = window.setTimeout(() => recenter(true), 140);
+    const t2 = window.setTimeout(() => recenter(true), 340);
+
+    const vv = window.visualViewport;
+    const handleViewportChange = () => {
+      recenter(true);
+    };
+    vv?.addEventListener('resize', handleViewportChange);
+    vv?.addEventListener('scroll', handleViewportChange);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      vv?.removeEventListener('resize', handleViewportChange);
+      vv?.removeEventListener('scroll', handleViewportChange);
+    };
+  }, [editingNodeId, editingRelationId, ensureNodeInTypingZone, ensureRelationInTypingZone]);
 
   const panGestureRef = useRef<{
     pointerId: number;
@@ -648,36 +809,50 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     return null;
   }, [mindMap.nodes, mindMap.images, connectSourceId]);
 
-  const handleChangeTool = useCallback((tool: MindMapTool) => {
-    setActiveTool(tool);
-    setConnectSourceId(null);
-    setEditingNodeId(null);
-    setEditingRelationId(null);
-    setMarqueeRect(null);
-    if (tool !== 'eraser') {
-      setEraserPreview(null);
-    }
-  }, []);
+  const handleChangeTool = useCallback(
+    (tool: MindMapTool) => {
+      flushActiveInlineEditor();
+      setActiveTool(tool);
+      setConnectSourceId(null);
+      setEditingNodeId(null);
+      setEditingRelationId(null);
+      setMarqueeRect(null);
+      if (tool !== 'eraser') {
+        setEraserPreview(null);
+      }
+    },
+    [flushActiveInlineEditor],
+  );
 
   // Node callbacks (supports single select & Shift/Ctrl additive toggle multi-select)
-  const handleSelectNode = useCallback((nodeId: string, additive = false) => {
-    if (additive) {
-      setSelectedNodeIds((prev) =>
-        prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
-      );
-      setEditingNodeId(null);
-    } else {
-      setSelectedNodeIds([nodeId]);
-    }
-    setSelectedRelationId(null);
-    setSelectedImageId(null);
-    setEditingRelationId(null);
-  }, []);
+  const handleSelectNode = useCallback(
+    (nodeId: string, additive = false) => {
+      if (editingNodeId && editingNodeId !== nodeId) {
+        flushActiveInlineEditor();
+        setEditingNodeId(null);
+      }
+      if (editingRelationId) {
+        flushActiveInlineEditor();
+        setEditingRelationId(null);
+      }
+      if (additive) {
+        setSelectedNodeIds((prev) =>
+          prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
+        );
+        setEditingNodeId(null);
+      } else {
+        setSelectedNodeIds([nodeId]);
+      }
+      setSelectedRelationId(null);
+      setSelectedImageId(null);
+    },
+    [editingNodeId, editingRelationId, flushActiveInlineEditor],
+  );
 
   const handleCommitNodeText = useCallback(
     (nodeId: string, nextText: string) => {
       const existing = mindMapRef.current.nodes.find((n) => n.id === nodeId);
-      setEditingNodeId(null);
+      setEditingNodeId((prev) => (prev === nodeId ? null : prev));
       if (!existing || existing.text === nextText) return;
       commitWithUndo((prev) => ({
         ...prev,
@@ -689,6 +864,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleAddBranch = useCallback(
     (parentId: string, direction: BranchDirection) => {
+      flushActiveInlineEditor();
       const result = addBalancedBranchNode(
         mindMapRef.current.nodes,
         parentId,
@@ -706,7 +882,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       setSelectedRelationId(null);
       setSelectedImageId(null);
     },
-    [commitWithUndo, defaultTextColor],
+    [commitWithUndo, defaultTextColor, flushActiveInlineEditor],
   );
 
   const handleDeleteNode = useCallback(
@@ -1269,6 +1445,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     // Marquee box selection: dedicated 'marquee' tool OR Shift+Drag in 'select' mode
     if (activeTool === 'marquee' || (activeTool === 'select' && e.shiftKey)) {
+      flushActiveInlineEditor();
       e.currentTarget.setPointerCapture(e.pointerId);
       const worldPt = clientToWorld(e.clientX, e.clientY);
       const baseIds = e.shiftKey ? selectedNodeIdsRef.current : [];
@@ -1295,12 +1472,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Empty canvas click/drag in select or connect mode: deselect & pan
+    // Empty canvas click/drag in select or connect mode: flush & save any open editor, deselect & pan
+    flushActiveInlineEditor();
     setSelectedNodeIds([]);
     setEditingNodeId(null);
     setSelectedRelationId(null);
     setEditingRelationId(null);
     setSelectedImageId(null);
+    setIsAutoFocusingCamera(false);
 
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsPanning(true);
@@ -1569,7 +1748,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             transform: `translate3d(${camera.panX}px, ${camera.panY}px, 0) scale(${camera.zoom})`,
             transformOrigin: '0 0',
           }}
-          className="absolute w-0 h-0"
+          className={`absolute w-0 h-0 ${
+            isAutoFocusingCamera ? 'transition-transform duration-200 ease-out' : ''
+          }`}
         >
           {/* 1. Highlighter strokes BELOW nodes & frames */}
           <FreehandInkLayer
@@ -1589,6 +1770,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               isConnectMode={activeTool === 'connect'}
               isConnectSource={connectSourceId === item.id}
               onSelect={(id) => {
+                flushActiveInlineEditor();
                 setSelectedImageId(id);
                 setSelectedNodeIds([]);
                 setSelectedRelationId(null);
@@ -1622,14 +1804,22 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             editingRelationId={editingRelationId}
             interactive={activeTool === 'select' || activeTool === 'connect'}
             onSelectRelation={(id) => {
+              if (editingNodeId || (editingRelationId && editingRelationId !== id)) {
+                flushActiveInlineEditor();
+              }
               setSelectedRelationId(id);
               setSelectedNodeIds([]);
               setSelectedImageId(null);
               setEditingNodeId(null);
             }}
-            onStartEditRelation={(id) => setEditingRelationId(id)}
+            onStartEditRelation={(id) => {
+              if (editingNodeId) flushActiveInlineEditor();
+              setEditingNodeId(null);
+              setEditingRelationId(id);
+            }}
             onUpdateRelationLabel={handleUpdateRelationLabel}
             onFinishEditRelation={() => setEditingRelationId(null)}
+            onTypingRelationActivity={(id) => ensureRelationInTypingZone(id, false)}
             onDeleteRelation={handleDeleteRelation}
             onRelationTransformStart={handleRelationTransformStart}
             onUpdateRelationControl={handleUpdateRelationControl}
@@ -1661,11 +1851,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 activeTool={activeTool}
                 onSelect={handleSelectNode}
                 onStartEdit={(id) => {
+                  if (editingNodeId && editingNodeId !== id) flushActiveInlineEditor();
+                  if (editingRelationId) flushActiveInlineEditor();
+                  setEditingRelationId(null);
                   setSelectedNodeIds([id]);
                   setEditingNodeId(id);
                 }}
                 onCommitText={handleCommitNodeText}
                 onCancelEdit={() => setEditingNodeId(null)}
+                onTypingActivity={(id) => ensureNodeInTypingZone(id, false)}
                 onAddBranch={handleAddBranch}
                 onDeleteNode={handleDeleteNode}
                 onDragStart={handleNodeDragStart}

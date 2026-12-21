@@ -18,6 +18,7 @@ export interface MindMapNodeCardProps {
   readonly onStartEdit: (nodeId: string) => void;
   readonly onCommitText: (nodeId: string, nextText: string) => void;
   readonly onCancelEdit: () => void;
+  readonly onTypingActivity?: (nodeId: string) => void;
   readonly onAddBranch: (nodeId: string, direction: BranchDirection) => void;
   readonly onDeleteNode: (nodeId: string) => void;
   readonly onDragStart: (nodeId: string) => void;
@@ -76,6 +77,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   onStartEdit,
   onCommitText,
   onCancelEdit,
+  onTypingActivity,
   onAddBranch,
   onDeleteNode,
   onDragStart,
@@ -91,6 +93,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const [isPanningFromNode, setIsPanningFromNode] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const prevEditingRef = useRef(false);
+  const draftTextRef = useRef(node.text);
+  const committedRef = useRef(false);
+  const canceledByEscapeRef = useRef(false);
+  const onCommitTextRef = useRef(onCommitText);
+  onCommitTextRef.current = onCommitText;
+
   const pointerStateRef = useRef<{
     mode: CardPointerMode;
     pointerId: number;
@@ -107,18 +115,48 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
 
   useEffect(() => {
     if (isEditing && !prevEditingRef.current) {
-      setDraftText(isPlaceholderText ? '' : node.text);
-      const frameId = window.requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      });
+      const initial = isPlaceholderText ? '' : node.text;
+      draftTextRef.current = initial;
+      committedRef.current = false;
+      canceledByEscapeRef.current = false;
+      setDraftText(initial);
       prevEditingRef.current = true;
+      const focusNow = () => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        if (initial) {
+          el.select();
+        }
+      };
+      focusNow();
+      const frameId = window.requestAnimationFrame(() => {
+        if (document.activeElement !== inputRef.current) {
+          focusNow();
+        }
+      });
       return () => window.cancelAnimationFrame(frameId);
     }
-    if (!isEditing) {
+    if (!isEditing && prevEditingRef.current) {
       prevEditingRef.current = false;
+      // Belt-and-suspenders auto-save if editing exited via outside click/tap before blur finished
+      if (!canceledByEscapeRef.current && !committedRef.current) {
+        committedRef.current = true;
+        const trimmed = draftTextRef.current.trim();
+        onCommitTextRef.current(node.id, trimmed || APP_COPY.defaultRootNodeText);
+      }
     }
-  }, [isEditing, isPlaceholderText, node.text]);
+  }, [isEditing, isPlaceholderText, node.id, node.text]);
+
+  useEffect(() => {
+    return () => {
+      if (prevEditingRef.current && !canceledByEscapeRef.current && !committedRef.current) {
+        committedRef.current = true;
+        const trimmed = draftTextRef.current.trim();
+        onCommitTextRef.current(node.id, trimmed || APP_COPY.defaultRootNodeText);
+      }
+    };
+  }, [node.id]);
 
   useEffect(() => {
     if (activeTool !== 'select' || isEditing) {
@@ -134,7 +172,11 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     normalizedColor === DEFAULT_INK_HEX.toUpperCase() || normalizedColor === LEGACY_INK_HEX;
 
   const commitEditing = () => {
-    const trimmed = draftText.trim();
+    if (committedRef.current || canceledByEscapeRef.current) return;
+    committedRef.current = true;
+    const latestValue = inputRef.current?.value ?? draftTextRef.current;
+    draftTextRef.current = latestValue;
+    const trimmed = latestValue.trim();
     onCommitText(node.id, trimmed || APP_COPY.defaultRootNodeText);
   };
 
@@ -337,18 +379,37 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               ref={inputRef}
               type="text"
               data-node-editor="true"
+              enterKeyHint="done"
               value={draftText}
               placeholder={APP_COPY.defaultRootNodeText}
               onPointerDown={(e) => e.stopPropagation()}
-              onChange={(e) => setDraftText(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                draftTextRef.current = next;
+                setDraftText(next);
+                onTypingActivity?.(node.id);
+              }}
+              onCompositionUpdate={(e) => {
+                draftTextRef.current = e.currentTarget.value;
+                onTypingActivity?.(node.id);
+              }}
+              onCompositionEnd={(e) => {
+                const next = e.currentTarget.value;
+                draftTextRef.current = next;
+                setDraftText(next);
+                onTypingActivity?.(node.id);
+              }}
               onBlur={commitEditing}
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.key === 'Enter') {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   e.preventDefault();
                   commitEditing();
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
+                  canceledByEscapeRef.current = true;
+                  committedRef.current = true;
                   onCancelEdit();
                 }
               }}
@@ -362,37 +423,24 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               aria-label="編輯節點文字"
             />
           ) : (
-            <div className="flex items-center justify-center gap-2">
-              <span
-                aria-hidden="true"
-                style={!node.isRoot && !useThemeInk ? { backgroundColor: node.textColor } : undefined}
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  node.isRoot
-                    ? 'bg-rootStroke'
-                    : useThemeInk
-                      ? 'bg-sageStroke/75 dark:bg-sageStroke'
-                      : ''
-                }`}
-              />
-              <div
-                style={{
-                  fontSize: `${node.fontSize}px`,
-                  color: isPlaceholderText || useThemeInk ? undefined : node.textColor,
-                }}
-                className={`text-center leading-snug tracking-tight ${
-                  (node.text || APP_COPY.defaultRootNodeText).length <= 10
-                    ? 'whitespace-nowrap'
-                    : 'break-words whitespace-pre-wrap'
-                } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
-                  isPlaceholderText
-                    ? 'text-muted-soft dark:text-ink-mist'
-                    : useThemeInk
-                      ? 'text-ink dark:text-ink-paper-light'
-                      : ''
-                }`}
-              >
-                {node.text || APP_COPY.defaultRootNodeText}
-              </div>
+            <div
+              style={{
+                fontSize: `${node.fontSize}px`,
+                color: isPlaceholderText || useThemeInk ? undefined : node.textColor,
+              }}
+              className={`text-center leading-snug tracking-tight ${
+                (node.text || APP_COPY.defaultRootNodeText).length <= 10
+                  ? 'whitespace-nowrap'
+                  : 'break-words whitespace-pre-wrap'
+              } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
+                isPlaceholderText
+                  ? 'text-muted-soft dark:text-ink-mist'
+                  : useThemeInk
+                    ? 'text-ink dark:text-ink-paper-light'
+                    : ''
+              }`}
+            >
+              {node.text || APP_COPY.defaultRootNodeText}
             </div>
           )}
 

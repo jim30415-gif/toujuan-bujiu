@@ -115,7 +115,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
       return;
     }
     const frameId = window.requestAnimationFrame(() => {
-      captionInputRef.current?.focus();
+      captionInputRef.current?.focus({ preventScroll: true });
       captionInputRef.current?.select();
     });
     return () => window.cancelAnimationFrame(frameId);
@@ -392,6 +392,8 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
             <input
               ref={captionInputRef}
               type="text"
+              data-caption-editor="true"
+              enterKeyHint="done"
               value={captionDraft}
               placeholder="輸入圖片標題⋯"
               onChange={(e) => setCaptionDraft(e.target.value)}
@@ -399,6 +401,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.key === 'Enter') {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   e.preventDefault();
                   commitCaption();
                 } else if (e.key === 'Escape') {

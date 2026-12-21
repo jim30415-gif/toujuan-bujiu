@@ -209,10 +209,13 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
       className="fixed top-2.5 inset-x-2.5 sm:inset-x-4 z-40 pointer-events-none flex flex-col items-center gap-2"
     >
       {/* Main Floating Nodes Glass Toolbar */}
-      <div className="pointer-events-auto max-w-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill rounded-2xl px-2 py-1.5">
+      <div
+        data-mindmap-toolbar-header="true"
+        className="pointer-events-auto max-w-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill rounded-2xl px-2 py-1.5"
+      >
         <div
           data-mindmap-toolbar-inner="true"
-          className="flex flex-wrap items-center justify-center gap-x-1 lg:gap-x-1.5 gap-y-1.5"
+          className="flex flex-nowrap overflow-x-auto no-scrollbar sm:flex-wrap sm:overflow-visible items-center justify-start sm:justify-center gap-x-1 lg:gap-x-1.5 gap-y-1.5"
         >
           {/* 1. Back button + Subject Title */}
           <div className="flex items-center gap-1 lg:gap-1.5 shrink-0 pr-0.5">

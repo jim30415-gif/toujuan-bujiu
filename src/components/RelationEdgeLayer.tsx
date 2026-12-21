@@ -22,6 +22,7 @@ export interface RelationEdgeLayerProps {
   readonly onStartEditRelation: (relationId: string) => void;
   readonly onUpdateRelationLabel: (relationId: string, nextLabel: string) => void;
   readonly onFinishEditRelation: () => void;
+  readonly onTypingRelationActivity?: (relationId: string) => void;
   readonly onDeleteRelation: (relationId: string) => void;
   readonly onRelationTransformStart?: () => void;
   readonly onUpdateRelationControl?: (
@@ -74,6 +75,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   onStartEditRelation,
   onUpdateRelationLabel,
   onFinishEditRelation,
+  onTypingRelationActivity,
   onDeleteRelation,
   onRelationTransformStart,
   onUpdateRelationControl,
@@ -87,6 +89,11 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const prevEditingIdRef = useRef<string | null>(null);
+  const draftLabelRef = useRef('');
+  const committedRelationIdRef = useRef<string | null>(null);
+  const canceledByEscapeRef = useRef(false);
+  const onUpdateRelationLabelRef = useRef(onUpdateRelationLabel);
+  onUpdateRelationLabelRef.current = onUpdateRelationLabel;
   const dragRef = useRef<ActiveRelationDrag | null>(null);
   const suppressNextClickRef = useRef<number>(0);
 
@@ -134,17 +141,34 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   );
 
   useEffect(() => {
+    const prevId = prevEditingIdRef.current;
+    const nextId = editingRelation?.id ?? null;
+
+    if (prevId && prevId !== nextId) {
+      if (!canceledByEscapeRef.current && committedRelationIdRef.current !== prevId) {
+        committedRelationIdRef.current = prevId;
+        const trimmed = draftLabelRef.current.trim();
+        onUpdateRelationLabelRef.current(prevId, trimmed || APP_COPY.defaultRelationLabel);
+      }
+    }
+
     if (!editingRelation) {
       prevEditingIdRef.current = null;
       return;
     }
-    if (prevEditingIdRef.current === editingRelation.id) return;
+    if (prevId === editingRelation.id) return;
     prevEditingIdRef.current = editingRelation.id;
+    committedRelationIdRef.current = null;
+    canceledByEscapeRef.current = false;
     const isPlaceholder = editingRelation.label === APP_COPY.defaultRelationLabel;
-    setDraftLabel(isPlaceholder ? '' : editingRelation.label);
+    const initial = isPlaceholder ? '' : editingRelation.label;
+    draftLabelRef.current = initial;
+    setDraftLabel(initial);
     const frameId = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
+      inputRef.current?.focus({ preventScroll: true });
+      if (initial) {
+        inputRef.current?.select();
+      }
     });
     return () => window.cancelAnimationFrame(frameId);
   }, [editingRelation]);
@@ -203,7 +227,11 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   }, [relations, endpointMap]);
 
   const commitDraft = (relationId: string) => {
-    const trimmed = draftLabel.trim();
+    if (canceledByEscapeRef.current || committedRelationIdRef.current === relationId) return;
+    committedRelationIdRef.current = relationId;
+    const latestValue = inputRef.current?.value ?? draftLabelRef.current;
+    draftLabelRef.current = latestValue;
+    const trimmed = latestValue.trim();
     onUpdateRelationLabel(relationId, trimmed || APP_COPY.defaultRelationLabel);
     onFinishEditRelation();
   };
@@ -577,16 +605,38 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   <input
                     ref={inputRef}
                     type="text"
+                    data-relation-editor="true"
+                    enterKeyHint="done"
                     value={draftLabel}
                     placeholder={APP_COPY.defaultRelationLabel}
-                    onChange={(e) => setDraftLabel(e.target.value)}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      draftLabelRef.current = next;
+                      setDraftLabel(next);
+                      onTypingRelationActivity?.(relation.id);
+                    }}
+                    onCompositionUpdate={(e) => {
+                      draftLabelRef.current = e.currentTarget.value;
+                      onTypingRelationActivity?.(relation.id);
+                    }}
+                    onCompositionEnd={(e) => {
+                      const next = e.currentTarget.value;
+                      draftLabelRef.current = next;
+                      setDraftLabel(next);
+                      onTypingRelationActivity?.(relation.id);
+                    }}
                     onBlur={() => commitDraft(relation.id)}
                     onKeyDown={(e) => {
+                      e.stopPropagation();
                       if (e.key === 'Enter') {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         e.preventDefault();
                         commitDraft(relation.id);
                       } else if (e.key === 'Escape') {
                         e.preventDefault();
+                        canceledByEscapeRef.current = true;
+                        committedRelationIdRef.current = relation.id;
                         onFinishEditRelation();
                       }
                     }}

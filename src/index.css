@@ -498,6 +498,15 @@
   background-image: radial-gradient(rgba(243, 238, 230, 0.10) 1.2px, transparent 1.2px);
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
