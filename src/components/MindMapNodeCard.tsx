@@ -32,6 +32,7 @@ export interface MindMapNodeCardProps {
 type CardPointerMode = 'pending-select-or-pan' | 'panning-canvas' | 'selected-drag-or-edit';
 
 const DEFAULT_INK_HEX = INK_TEXT_COLORS[0].hex;
+const LEGACY_INK_HEX = '#1E1D1B';
 
 const DIRECTION_BUTTONS: readonly {
   readonly dir: BranchDirection;
@@ -128,7 +129,9 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const isInteractive = activeTool === 'select' || activeTool === 'connect';
   const showDirectionButtons =
     activeTool === 'select' && !isEditing && !isDragging && !isMultiSelected;
-  const useThemeInk = node.textColor === DEFAULT_INK_HEX;
+  const normalizedColor = node.textColor.toUpperCase();
+  const useThemeInk =
+    normalizedColor === DEFAULT_INK_HEX.toUpperCase() || normalizedColor === LEGACY_INK_HEX;
 
   const commitEditing = () => {
     const trimmed = draftText.trim();
@@ -244,16 +247,16 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   };
 
   const cardSurfaceClasses = node.isRoot
-    ? 'bg-xuan-warm dark:bg-night-elevated border-2 border-gold-radiant/80 dark:border-gold-radiant/70 shadow-xuan-float px-7 py-3.5 min-w-[176px]'
-    : 'bg-xuan-elevated dark:bg-night-slate border border-bamboo-deep/40 dark:border-bamboo-mid/40 shadow-xuan-whisper px-5 py-2.5 min-w-[152px]';
+    ? 'bg-rootFill dark:bg-rootStroke/25 border-[1.5px] border-rootStroke shadow-nodes-card px-6 py-3 min-w-[172px]'
+    : 'bg-surface dark:bg-night-slate border-[1.5px] border-line dark:border-night-border shadow-xuan-whisper px-5 py-2.5 min-w-[148px]';
 
   const selectionClasses = isConnectSource
-    ? 'ring-4 ring-mineral-cyan/45 border-mineral-cyan dark:border-mineral-cyan-soft shadow-xuan-float'
+    ? 'ring-4 ring-blueStroke/40 border-blueStroke dark:border-mineral-cyan-soft shadow-nodes-card'
     : isSelected
-      ? 'ring-2 ring-gold-radiant/75 dark:ring-gold-radiant/75 border-gold-radiant shadow-xuan-float'
+      ? 'ring-2 ring-rootStroke/80 border-rootStroke shadow-nodes-card'
       : isConnectMode
-        ? 'hover:border-mineral-cyan hover:ring-2 hover:ring-mineral-cyan/30'
-        : 'hover:border-bamboo-deep/75 dark:hover:border-bamboo-light/60';
+        ? 'hover:border-blueStroke hover:ring-2 hover:ring-blueStroke/30'
+        : 'hover:border-borderStrong dark:hover:border-ink-mist/60';
 
   const cursorClass = isConnectMode
     ? 'cursor-crosshair'
@@ -306,7 +309,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       )}
 
       <div className="relative z-10">
-        {/* Main Calligraphy Node Card */}
+        {/* Main Nodes Mind-Map Card */}
         <div
           role="button"
           tabIndex={isInteractive ? 0 : -1}
@@ -325,24 +328,10 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               onStartEdit(node.id);
             }
           }}
-          className={`relative rounded-node max-w-[280px] ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
+          className={`relative rounded-node max-w-[280px] transition-[border-color,box-shadow] duration-150 ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
             isInteractive ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
         >
-          {/* Subtle inner traditional corner accents on the root node */}
-          {node.isRoot && (
-            <>
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-1.5 left-1.5 w-2 h-2 border-t border-l border-gold-deep/45 dark:border-gold-radiant/45 rounded-tl-[2px]"
-              />
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute bottom-1.5 right-1.5 w-2 h-2 border-b border-r border-gold-deep/45 dark:border-gold-radiant/45 rounded-br-[2px]"
-              />
-            </>
-          )}
-
           {isEditing ? (
             <input
               ref={inputRef}
@@ -367,36 +356,49 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                 fontSize: `${Math.max(16, node.fontSize)}px`,
                 color: useThemeInk ? undefined : node.textColor,
               }}
-              className={`font-kaiti bg-transparent outline-none text-center w-full min-w-[110px] leading-snug tracking-wide placeholder:text-ink-mist/75 ${
-                node.isRoot ? 'font-semibold' : 'font-normal'
-              } ${useThemeInk ? 'text-ink-deep dark:text-ink-paper-light' : ''}`}
-              aria-label="編輯節點正楷文字"
+              className={`bg-transparent outline-none text-center w-full min-w-[110px] leading-snug tracking-tight placeholder:text-muted-soft ${
+                node.isRoot ? 'font-bold' : 'font-medium'
+              } ${useThemeInk ? 'text-ink dark:text-ink-paper-light' : ''}`}
+              aria-label="編輯節點文字"
             />
           ) : (
-            <div
-              style={{
-                fontSize: `${node.fontSize}px`,
-                color: isPlaceholderText || useThemeInk ? undefined : node.textColor,
-              }}
-              className={`font-kaiti text-center leading-snug tracking-wide ${
-                (node.text || APP_COPY.defaultRootNodeText).length <= 10
-                  ? 'whitespace-nowrap'
-                  : 'break-words whitespace-pre-wrap'
-              } ${node.isRoot ? 'font-semibold' : 'font-normal'} ${
-                isPlaceholderText
-                  ? 'text-ink-mist dark:text-ink-mist'
-                  : useThemeInk
-                    ? 'text-ink-deep dark:text-ink-paper-light'
-                    : ''
-              }`}
-            >
-              {node.text || APP_COPY.defaultRootNodeText}
+            <div className="flex items-center justify-center gap-2">
+              <span
+                aria-hidden="true"
+                style={!node.isRoot && !useThemeInk ? { backgroundColor: node.textColor } : undefined}
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  node.isRoot
+                    ? 'bg-rootStroke'
+                    : useThemeInk
+                      ? 'bg-sageStroke/75 dark:bg-sageStroke'
+                      : ''
+                }`}
+              />
+              <div
+                style={{
+                  fontSize: `${node.fontSize}px`,
+                  color: isPlaceholderText || useThemeInk ? undefined : node.textColor,
+                }}
+                className={`text-center leading-snug tracking-tight ${
+                  (node.text || APP_COPY.defaultRootNodeText).length <= 10
+                    ? 'whitespace-nowrap'
+                    : 'break-words whitespace-pre-wrap'
+                } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
+                  isPlaceholderText
+                    ? 'text-muted-soft dark:text-ink-mist'
+                    : useThemeInk
+                      ? 'text-ink dark:text-ink-paper-light'
+                      : ''
+                }`}
+              >
+                {node.text || APP_COPY.defaultRootNodeText}
+              </div>
             </div>
           )}
 
           {/* Connect Source Indicator Badge */}
           {isConnectSource && (
-            <span className="pointer-events-none absolute -top-3 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-mineral-cyan text-xuan-elevated text-[11px] font-sans tracking-wide whitespace-nowrap shadow-sm">
+            <span className="pointer-events-none absolute -top-3 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-blueStroke text-surface text-[11px] font-medium tracking-wide whitespace-nowrap shadow-sm">
               關聯起點
             </span>
           )}
@@ -419,7 +421,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
             title={node.isRoot ? '刪除核心節點' : '刪除分支節點'}
             className="pointer-events-auto absolute -top-3 -right-3 w-7 h-7 flex items-center justify-center z-30 tactile-press"
           >
-            <span className="w-6 h-6 rounded-full bg-xuan-elevated dark:bg-night-elevated border border-cinnabar/45 text-cinnabar dark:text-cinnabar-soft shadow-xuan-whisper hover:bg-cinnabar hover:text-xuan-elevated hover:border-cinnabar flex items-center justify-center transition-colors duration-150">
+            <span className="w-6 h-6 rounded-full bg-surface dark:bg-night-elevated border border-danger/45 text-danger dark:text-danger-soft shadow-nodes-pill hover:bg-danger hover:text-surface hover:border-danger flex items-center justify-center transition-colors duration-150">
               <Trash2 className="w-3 h-3" />
             </span>
           </button>
@@ -444,7 +446,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                   : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto'
               }`}
             >
-              <span className="w-[26px] h-[26px] rounded-full bg-xuan-elevated/95 dark:bg-night-elevated/95 border border-bamboo-deep/55 dark:border-bamboo-mid/60 text-bamboo-bark dark:text-bamboo-light shadow-xuan-whisper hover:bg-gold-radiant hover:text-xuan-elevated hover:border-gold-deep dark:hover:bg-gold-radiant dark:hover:text-night-ink flex items-center justify-center transition-colors duration-150">
+              <span className="w-[26px] h-[26px] rounded-full bg-surface/95 dark:bg-night-elevated/95 border border-borderStrong dark:border-night-border text-ink dark:text-ink-paper-light shadow-nodes-pill hover:bg-ink hover:text-surface hover:border-ink dark:hover:bg-rootStroke dark:hover:text-night-ink dark:hover:border-rootStroke flex items-center justify-center transition-colors duration-150">
                 <Plus className="w-3.5 h-3.5 stroke-[2.4]" />
               </span>
             </button>

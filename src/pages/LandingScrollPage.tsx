@@ -1,15 +1,15 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Plus, Trash2 } from 'lucide-react';
-import BambooSlipItem from '../components/BambooSlipItem';
+import { ArrowRight, Pause, Play, Plus, RefreshCw, X } from 'lucide-react';
 import CloudSyncWidget, { type CloudSyncWidgetProps } from '../components/CloudSyncWidget';
-import GroupActionModal, { type GroupActionModalProps } from '../components/GroupActionModal';
-import InkstoneOrnament from '../components/InkstoneOrnament';
-import { InkWashCursorLayer } from '../components/InkWashCursorLayer';
+import { NodesLogoMark } from '../components/NodesIcons';
+import { GROUP_THEME_COLORS } from '../data/mockData';
+import type { JoinGroupResult } from '../hooks/useRealtimeSync';
 import type {
   AuthActionResult,
   CloudConfigPatch,
   CloudSyncState,
+  RoomIconKey,
   StudyGroup,
 } from '../types';
 
@@ -18,10 +18,18 @@ export interface LandingScrollPageProps {
   readonly cloud: CloudSyncState;
   readonly darkMode: boolean;
   readonly isPortalActive?: boolean;
-  readonly onAddEmptySlip: () => string;
-  readonly onCreateGroupOnSlip: GroupActionModalProps['onCreateGroup'];
-  readonly onDeleteGroup?: (groupId: string) => void;
-  readonly onJoinGroupByCode: GroupActionModalProps['onJoinGroup'];
+  readonly onAddEmptySlip?: () => string;
+  readonly onCreateGroupOnSlip?: (slipId: string, name: string, sealText: string) => StudyGroup;
+  readonly onCreateGroupDirect: (
+    name: string,
+    options?: {
+      readonly code?: string;
+      readonly themeColor?: string;
+      readonly iconKey?: RoomIconKey;
+    },
+  ) => StudyGroup;
+  readonly onDeleteGroup: (groupId: string) => void;
+  readonly onJoinGroupByCode: (slipId: string, code: string) => JoinGroupResult;
   readonly onEnterGroup: (group: StudyGroup, clientX: number, clientY: number) => void;
   readonly onToggleCloud: () => void;
   readonly onTriggerCloudSync: () => void;
@@ -48,225 +56,89 @@ export interface LandingScrollPageProps {
   readonly onReloadFromDrive?: CloudSyncWidgetProps['onReloadFromDrive'];
 }
 
-interface BambooRollerCylinderProps {
-  readonly bodyScaleRef: React.RefObject<HTMLDivElement>;
-  readonly stavesRef: React.RefObject<HTMLDivElement>;
-  readonly spiralRef: React.RefObject<SVGGElement>;
-  readonly waistTieRef: React.RefObject<HTMLDivElement>;
-  readonly isUnrolled: boolean;
-  readonly onClick: () => void;
-  readonly ariaLabel: string;
-  readonly title: string;
+const HIDDEN_RECENT_STORAGE_KEY = 'nodes_hidden_recent_rooms_v1';
+const LAST_VISITED_STORAGE_KEY = 'nodes_room_last_visited_v1';
+const CYCLE_DURATION = 16000;
+const LOBBY_PREFIXES = ['NDS', 'MAP', 'UXB', 'DEV', 'MTG'] as const;
+
+function generateNodesRoomCode(): string {
+  const prefix = LOBBY_PREFIXES[Math.floor(Math.random() * LOBBY_PREFIXES.length)];
+  const num = Math.floor(1000 + Math.random() * 9000);
+  return `${prefix}-${num}`;
 }
 
-const STAVE_REPEAT_WIDTH = 14; // px per rolled bamboo slat ridge for seamless cyclic rotation
-const STAVE_SLATS = Array.from({ length: 14 }, (_, idx) => idx);
+function loadHiddenRecentIds(): readonly string[] {
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
-/**
- * Unified Persistent Rolled Bamboo Cylinder Spindle.
- * Serves as BOTH the initial centered collapsed bamboo scroll AND the left unrolled roller,
- * guaranteeing 100% visual continuity (zero cutout swap, naturally lit in both light & dark modes).
- * Rotates physically (spiral endcap + cyclic bamboo staves) and dynamically tapers thinner as
- * slips unroll rightward (or thickens when slips wind leftward back onto the roll).
- */
-const BambooRollerCylinder: React.FC<BambooRollerCylinderProps> = ({
-  bodyScaleRef,
-  stavesRef,
-  spiralRef,
-  waistTieRef,
-  isUnrolled,
-  onClick,
-  ariaLabel,
-  title,
-}) => {
-  const uid = useId().replace(/:/g, '');
+function saveHiddenRecentIds(ids: readonly string[]): void {
+  try {
+    window.localStorage.setItem(HIDDEN_RECENT_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
 
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={ariaLabel}
-      title={title}
-      data-unrolled={isUnrolled ? 'true' : 'false'}
-      className={[
-        'group relative shrink-0 px-0.5 py-2 rounded-2xl focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant cursor-pointer',
-        isUnrolled ? 'tactile-press' : 'bamboo-roll-trigger',
-      ].join(' ')}
-    >
-      {/* Subtle grounded ambient desk shadow behind cylinder (eliminates cutout look in dark mode) */}
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute -inset-x-6 inset-y-4 rounded-full bamboo-roller-ambient-halo"
-      />
+function loadLastVisitedMap(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(LAST_VISITED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
 
-      <div
-        ref={bodyScaleRef}
-        style={{ transformOrigin: 'right center' }}
-        className="relative flex flex-col items-center w-[68px] sm:w-[78px] h-[396px] sm:h-[456px] max-h-[73dvh] will-change-transform"
-      >
-        {/* Top 3D Perspective Concentric Rolled-Bamboo Spiral Endcap (live rotating) */}
-        <svg
-          viewBox="0 0 64 26"
-          className="relative z-20 -mb-[10px] w-full h-[22px] sm:h-[26px] overflow-visible shrink-0"
-          fill="none"
-          aria-hidden="true"
-        >
-          <defs>
-            <radialGradient id={`${uid}-cap`} cx="44%" cy="40%" r="60%">
-              <stop offset="0%" style={{ stopColor: 'var(--bamboo-honey-highlight)' }} />
-              <stop offset="65%" style={{ stopColor: 'var(--bamboo-honey-mid)' }} />
-              <stop offset="100%" style={{ stopColor: 'var(--bamboo-honey-shadow)' }} />
-            </radialGradient>
-          </defs>
-          <ellipse
-            cx="32"
-            cy="13"
-            rx="30"
-            ry="11.5"
-            fill={`url(#${uid}-cap)`}
-            stroke="var(--bamboo-seam-dark)"
-            strokeWidth="1.2"
-          />
-          {/* Perspective foreshortening wrapper so spiral rotates naturally in 3D oval plane */}
-          <g transform="translate(32 13) scale(1 0.38)">
-            <g ref={spiralRef}>
-              <path
-                d="M25 0 A25 25 0 1 1 -24 -4 A21 21 0 1 1 20 3 A16.5 16.5 0 1 1 -15 -3 A12 12 0 1 1 11 2 A7.5 7.5 0 1 1 -6 -1.5 A3.5 3.5 0 1 1 3 0"
-                stroke="var(--bamboo-seam-dark)"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-                opacity="0.82"
-              />
-              {/* Radial bamboo slat cross-cut ticks around spiral */}
-              <path
-                d="M0 -24 V-18 M23 -6 L17 -4 M15 19 L11 14 M-16 18 L-12 13 M-24 -5 L-18 -3 M-10 -22 L-8 -16"
-                stroke="var(--bamboo-seam-dark)"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-                opacity="0.65"
-              />
-              <circle cx="0" cy="0" r="3.2" fill="var(--bamboo-seam-dark)" opacity="0.78" />
-            </g>
-          </g>
-        </svg>
+function saveLastVisitedMap(map: Record<string, number>): void {
+  try {
+    window.localStorage.setItem(LAST_VISITED_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage restrictions
+  }
+}
 
-        {/* Main Cylindrical Rolled Bamboo Body with Rotating Staves */}
-        <div className="relative z-10 flex-1 w-full rounded-b-[18px] rounded-t-[6px] overflow-hidden border border-bamboo-bark/75 dark:border-night-ink/90 bamboo-roller-body">
-          {/* Horizontally translating bamboo slat strip (100% GPU transform) */}
-          <div
-            ref={stavesRef}
-            className="absolute inset-y-0 -left-[28px] flex h-full will-change-transform"
-            style={{ width: `${STAVE_SLATS.length * STAVE_REPEAT_WIDTH}px` }}
-          >
-            {STAVE_SLATS.map((slat) => (
-              <span
-                key={slat}
-                aria-hidden="true"
-                style={{ width: `${STAVE_REPEAT_WIDTH}px` }}
-                className="block h-full shrink-0 bamboo-slip-surface border-r border-bamboo-bark/85 dark:border-night-ink/85"
-              />
-            ))}
-          </div>
+function formatRelativeTime(timestamp: number): string {
+  const diffMs = Math.max(0, Date.now() - timestamp);
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return '剛剛';
+  if (diffMin < 60) return `${diffMin} 分鐘前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小時前`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return '昨天';
+  if (diffDay < 7) return `${diffDay} 天前`;
+  return '上週';
+}
 
-          {/* Cylindrical 3D Light-to-Shadow Contour Overlay (naturally darkened edges in night mode) */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 bamboo-roller-shade"
-          />
+function easeOutCubic(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
+}
 
-          {/* Subtle carved horizontal bamboo node grooves wrapping the cylinder */}
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute top-[24.5%] inset-x-0 h-[2px] bg-bamboo-bark/40 dark:bg-night-ink/55 border-b border-xuan-elevated/15 dark:border-bamboo-mid/10"
-          />
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute top-[75.5%] inset-x-0 h-[2px] bg-bamboo-bark/40 dark:bg-night-ink/55 border-b border-xuan-elevated/15 dark:border-bamboo-mid/10"
-          />
+function easeInOutQuad(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
+}
 
-          {/* Upper Braided Hemp Cord wrapped around the rolled cylinder (aligns with slips) */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute top-[11.2%] inset-x-0 h-[5.5px] flex flex-col justify-between"
-          >
-            <span className="block w-full h-[2px] bamboo-hemp-cord" />
-            <span className="block w-full h-[2px] bamboo-hemp-cord opacity-90" />
-          </div>
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
 
-          {/* Lower Braided Hemp Cord wrapped around the rolled cylinder (aligns with slips) */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute bottom-[11.2%] inset-x-0 h-[5.5px] flex flex-col justify-between"
-          >
-            <span className="block w-full h-[2px] bamboo-hemp-cord" />
-            <span className="block w-full h-[2px] bamboo-hemp-cord opacity-90" />
-          </div>
-
-          {/* Center Waist Hemp Tie Band (tight when rolled up; loosens smoothly as scroll unrolls) */}
-          <div
-            ref={waistTieRef}
-            aria-hidden="true"
-            className="pointer-events-none absolute top-1/2 -translate-y-1/2 inset-x-0 h-[9px] flex flex-col justify-between will-change-[opacity]"
-          >
-            <span className="block w-full h-[3.5px] bamboo-hemp-cord" />
-            <span className="block w-full h-[3.5px] bamboo-hemp-cord opacity-95" />
-          </div>
-        </div>
-
-        {/* Organic Trailing Hemp Twine Knot & Loose Cord Ends on Outer Left Waist */}
-        <svg
-          viewBox="0 0 38 78"
-          className="pointer-events-none absolute top-[46%] -left-[16px] w-[26px] h-[56px] z-20 overflow-visible"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M32 14 C18 14 14 28 8 44 C5 52 4 62 7 70"
-            stroke="var(--hemp-dark)"
-            strokeWidth="3.2"
-            strokeLinecap="round"
-          />
-          <path
-            d="M32 14 C18 14 14 28 8 44 C5 52 4 62 7 70"
-            stroke="var(--hemp-light)"
-            strokeWidth="1.4"
-            strokeDasharray="3 3"
-            strokeLinecap="round"
-          />
-          <path
-            d="M32 18 C22 24 20 38 18 54"
-            stroke="var(--hemp-mid)"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-          />
-          <circle
-            cx="30"
-            cy="15"
-            r="4.2"
-            fill="var(--hemp-mid)"
-            stroke="var(--hemp-dark)"
-            strokeWidth="1.2"
-          />
-        </svg>
-
-        {/* Soft Grounded Contact Shadow beneath cylinder (pure radial-gradient, zero blur) */}
-        <span
-          aria-hidden="true"
-          className="pointer-events-none -mt-1 w-[112%] h-4 rounded-full bamboo-roller-contact-shadow"
-        />
-      </div>
-    </button>
-  );
-};
+const DEFAULT_DOT_COLORS = ['#5E8E78', '#5C81A8', '#C67B5D', '#7C72A8', '#D6A848'] as const;
 
 export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   groups,
   cloud,
   darkMode,
-  isPortalActive = false,
-  onAddEmptySlip,
-  onCreateGroupOnSlip,
-  onDeleteGroup,
+  onCreateGroupDirect,
   onJoinGroupByCode,
   onEnterGroup,
   onToggleCloud,
@@ -288,978 +160,1174 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   onSaveNowToDrive,
   onReloadFromDrive,
 }) => {
-  const [isUnrolled, setIsUnrolled] = useState(false);
-  const [isDraggingTrack, setIsDraggingTrack] = useState(false);
-  const [selectedSlipId, setSelectedSlipId] = useState<string | null>(null);
-  const [activatingSlipId, setActivatingSlipId] = useState<string | null>(null);
-  const [modalSlipId, setModalSlipId] = useState<string | null>(null);
-  const [pendingDeleteGroup, setPendingDeleteGroup] = useState<StudyGroup | null>(null);
-
-  // Direct DOM refs for 120fps zero-re-render center->left roll, drag momentum & cylinder physics
-  const rowRef = useRef<HTMLDivElement>(null);
-  const rollerTranslateRef = useRef<HTMLDivElement>(null);
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const trackContentRef = useRef<HTMLDivElement>(null);
-  const creaseShadowRef = useRef<HTMLSpanElement>(null);
-  const leftBodyScaleRef = useRef<HTMLDivElement>(null);
-  const leftStavesRef = useRef<HTMLDivElement>(null);
-  const leftSpiralRef = useRef<SVGGElement>(null);
-  const waistTieRef = useRef<HTMLDivElement>(null);
-
-  // Physics engine mutable refs
-  const centerShiftRef = useRef(0);
-  const unrolledAnchorRef = useRef(0); // Dynamic left roll stop based on group count (keeps small counts centered)
-  const targetUnrolledAnchorRef = useRef(0);
-  const hasMeasuredAnchorRef = useRef(false);
-  const isUnrolledRef = useRef(false);
-  const offsetRef = useRef(0);
-  const maxScrollRef = useRef(0);
-  const velocityRef = useRef(0);
-  const targetOffsetRef = useRef<number | null>(null);
-  const spinOffsetRef = useRef(0);
-  const spinVelocityRef = useRef(0);
-  const unrollProgressRef = useRef(0); // 0 = centered thick full roll; 1 = unrolled rightward from dynamic anchor
-  const targetUnrollRef = useRef(0);
-  const rafIdRef = useRef<number | null>(null);
-  const lastFrameTimeRef = useRef(0);
-
-  // Pointer drag state refs
-  const dragStateRef = useRef<{
-    active: boolean;
-    engaged: boolean;
-    pointerId: number;
-    startX: number;
-    startOffset: number;
-    startTime: number;
-    lastX: number;
-    lastTime: number;
-  }>({
-    active: false,
-    engaged: false,
-    pointerId: -1,
-    startX: 0,
-    startOffset: 0,
-    startTime: 0,
-    lastX: 0,
-    lastTime: 0,
-  });
-  const suppressClickUntilRef = useRef(0);
-  const activateTimerRef = useRef<number | null>(null);
   const reduceMotion = useReducedMotion();
 
-  /**
-   * Synchronously applies GPU-composited transforms to the unified Bamboo Scroll:
-   * - Center-to-balanced-anchor rolling travel (`rollerX: centerShift -> unrolledAnchor`)
-   *   * Few groups: rolls only as far left as needed so the entire scroll stays balanced & centered
-   *   * Many groups: smoothly reaches the far-left anchor (0) and activates horizontal press-drag scrolling
-   * - Rightward bamboo-slip peeling reveal (glued seamlessly to the cylinder's right tangent edge)
-   * - Physically accurate cylindrical rotation & thickness:
-   *   * Collapsed (u=0): thickest (scaleX=1.0), centered on the Xuan paper desk
-   *   * Unrolling (u: 0->1): rolls leftward & thins smoothly (1.0 -> 0.50) as slips peel out right
-   *   * Dragging LEFT-TO-RIGHT (dx > 0, offset decreases / 越展開): left cylinder THINS (0.88 -> 0.42)
-   *   * Dragging RIGHT-TO-LEFT (dx < 0, offset increases / 越收進左捲): left cylinder THICKENS (0.50 -> 0.88)
-   */
-  const applyTransforms = useCallback(() => {
-    const u = unrollProgressRef.current;
-    const centerShift = centerShiftRef.current;
-    const unrolledAnchor = unrolledAnchorRef.current;
-    const offset = offsetRef.current;
-    const maxScroll = maxScrollRef.current;
+  // Room input & recent dropdown state
+  const [roomCode, setRoomCode] = useState('');
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [joiningRoom, setJoiningRoom] = useState(false);
+  const [hiddenRecentIds, setHiddenRecentIds] = useState<readonly string[]>(loadHiddenRecentIds);
+  const [lastVisitedMap, setLastVisitedMap] = useState<Record<string, number>>(loadLastVisitedMap);
 
-    // 1. Unified bamboo roller horizontal position: centered (u=0) -> group-count-balanced anchor (u=1)
-    const rollerX = unrolledAnchor + (centerShift - unrolledAnchor) * (1 - u);
-    if (rollerTranslateRef.current) {
-      rollerTranslateRef.current.style.transform = `translate3d(${rollerX.toFixed(2)}px, 0, 0)`;
-    }
-    if (creaseShadowRef.current) {
-      creaseShadowRef.current.style.transform = `translate3d(${rollerX.toFixed(2)}px, 0, 0)`;
-    }
+  // Create new group modal state
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [generatedCode, setGeneratedCode] = useState(generateNodesRoomCode);
+  const [selectedColor, setSelectedColor] = useState<string>(GROUP_THEME_COLORS[0].hex);
 
-    // 2. Physical rolling rotation synced with BOTH horizontal travel AND slip dragging
-    // Rolling LEFT (rollerX decreases) or dragging slips LEFT into left roller (offset increases)
-    // rotates the cylinder's front slats leftward; reverse rotates rightward proportionally.
-    const rollTravelPx = -rollerX * 0.92;
-    const totalRotationPx = offset + rollTravelPx + spinOffsetRef.current;
+  // Background demo stage zoom & play/pause state
+  const [bgZoom, setBgZoom] = useState(100);
+  const [isPlaying, setIsPlaying] = useState(!reduceMotion);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
 
-    const modStave =
-      (((-totalRotationPx * 0.55) % STAVE_REPEAT_WIDTH) + STAVE_REPEAT_WIDTH) % STAVE_REPEAT_WIDTH;
-    if (leftStavesRef.current) {
-      leftStavesRef.current.style.transform = `translate3d(${modStave.toFixed(2)}px, 0, 0)`;
-    }
+  // Lightweight toast state
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
-    const angleDeg = totalRotationPx * 0.78;
-    if (leftSpiralRef.current) {
-      leftSpiralRef.current.style.transform = `rotate(${angleDeg.toFixed(2)}deg)`;
-    }
+  const roomInputAreaRef = useRef<HTMLDivElement>(null);
+  const roomInputRef = useRef<HTMLInputElement>(null);
+  const createNameInputRef = useRef<HTMLInputElement>(null);
+  const latestGroupsRef = useRef(groups);
+  latestGroupsRef.current = groups;
 
-    // 3. Physically accurate left cylinder diameter:
-    // - Collapsed (u=0): full thick roll (1.0)
-    // - Unrolled (u=1, offset=0): thin spindle (0.50) because slips are laid flat to the right
-    // - Dragging RIGHT-TO-LEFT (dx < 0, offset grows -> slips wind INTO left roll): THICKENS (0.50 -> 0.88)
-    // - Dragging LEFT-TO-RIGHT (dx > 0, offset shrinks / negative -> 越展開): THINS (0.88 -> 0.50 -> 0.42)
-    const baseUnrolledScale = 0.5;
-    const maxWoundScale = 0.88;
-    let unrolledScale: number;
-    if (maxScroll > 4) {
-      const woundRatio = Math.max(-0.22, Math.min(1.12, offset / maxScroll));
-      unrolledScale = baseUnrolledScale + woundRatio * (maxWoundScale - baseUnrolledScale);
-    } else {
-      const elasticRatio = Math.max(-0.34, Math.min(0.65, offset / 180));
-      unrolledScale = baseUnrolledScale + elasticRatio * 0.24;
-    }
-    const targetScaleX = 1.0 * (1 - u) + unrolledScale * u;
-    const leftScaleX = Math.max(0.4, Math.min(1.02, targetScaleX));
+  // Background 16-second demo stage refs (direct imperative updates for zero React re-render cost)
+  const sceneContentRef = useRef<HTMLDivElement>(null);
+  const edgeRefs = useRef<Record<string, SVGPathElement | null>>({});
+  const nodeRefs = useRef<Record<string, HTMLElement | SVGElement | null>>({});
+  const miniMapRefs = useRef<Record<string, SVGElement | null>>({});
+  const cursorRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const insightTextRef = useRef<HTMLSpanElement>(null);
+  const insightCaretRef = useRef<HTMLSpanElement>(null);
 
-    if (leftBodyScaleRef.current) {
-      leftBodyScaleRef.current.style.transform = `scaleX(${leftScaleX.toFixed(3)})`;
-    }
-
-    // Waist binding band stays taut when rolled up and loosens smoothly while unrolling
-    if (waistTieRef.current) {
-      const tieOpacity = Math.max(0.18, 1 - u * 0.82);
-      waistTieRef.current.style.opacity = tieOpacity.toFixed(3);
-    }
-
-    // 4. Bamboo slips track position & clean peel-out reveal glued to the roller's right edge
-    if (trackContentRef.current) {
-      const trackX = rollerX - offset;
-      trackContentRef.current.style.transform = `translate3d(${trackX.toFixed(2)}px, 0, 0)`;
-    }
-
-    const viewport = viewportRef.current;
-    if (viewport) {
-      const webkitStyle = viewport.style as CSSStyleDeclaration & { webkitClipPath?: string };
-      if (u <= 0.012) {
-        viewport.style.visibility = 'hidden';
-        viewport.style.opacity = '0';
-        viewport.style.pointerEvents = 'none';
-        const collapsedClip = 'inset(-90px 100% -90px 0px)';
-        viewport.style.clipPath = collapsedClip;
-        webkitStyle.webkitClipPath = collapsedClip;
-      } else if (u < 0.996) {
-        const viewportW = viewport.clientWidth || window.innerWidth;
-        const contentW = trackContentRef.current?.scrollWidth || viewportW;
-        const availableRightSpan = Math.max(0, viewportW - rollerX);
-        const contentSpan = Math.min(availableRightSpan, contentW + 28);
-        const revealSpan = u * contentSpan;
-        const leftClip = Math.max(0, rollerX - 4);
-        const rightEdge = Math.min(viewportW, rollerX + revealSpan);
-        const rightClip = Math.max(0, viewportW - rightEdge);
-        const activeClip = `inset(-90px ${rightClip.toFixed(1)}px -90px ${leftClip.toFixed(1)}px)`;
-        viewport.style.visibility = 'visible';
-        viewport.style.opacity = Math.min(1, u * 3.6).toFixed(3);
-        viewport.style.pointerEvents = u > 0.78 ? 'auto' : 'none';
-        viewport.style.clipPath = activeClip;
-        webkitStyle.webkitClipPath = activeClip;
-      } else {
-        viewport.style.visibility = 'visible';
-        viewport.style.opacity = '1';
-        viewport.style.pointerEvents = 'auto';
-        // Keep left mask anchored to rollerX so rubber-banding slips disappear smoothly into the cylinder
-        const openClip =
-          rollerX > 1
-            ? `inset(-90px -24px -90px ${Math.max(0, rollerX - 3).toFixed(1)}px)`
-            : 'none';
-        viewport.style.clipPath = openClip;
-        webkitStyle.webkitClipPath = openClip;
-      }
-    }
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 2400);
   }, []);
 
-  const stopPhysicsLoop = useCallback(() => {
-    if (rafIdRef.current !== null) {
-      window.cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-  }, []);
-
-  const startPhysicsLoop = useCallback(() => {
-    if (rafIdRef.current !== null) return;
-    lastFrameTimeRef.current = performance.now();
-
-    const step = (now: number) => {
-      const dt = Math.min(32, Math.max(4, now - lastFrameTimeRef.current));
-      lastFrameTimeRef.current = now;
-      const frameRatio = dt / 16.667;
-
-      let keepRunning = false;
-
-      // 1. Center <-> Balanced-Left rolling & unroll/roll-up progression
-      const unrollDelta = targetUnrollRef.current - unrollProgressRef.current;
-      if (Math.abs(unrollDelta) > 0.0025) {
-        const rate = targetUnrollRef.current > unrollProgressRef.current ? 0.115 : 0.13;
-        unrollProgressRef.current += unrollDelta * Math.min(1, rate * frameRatio);
-        keepRunning = true;
-      } else {
-        unrollProgressRef.current = targetUnrollRef.current;
-      }
-
-      // 1b. Smooth dynamic anchor glide when adding/deleting slips while unrolled
-      const anchorDelta = targetUnrolledAnchorRef.current - unrolledAnchorRef.current;
-      if (Math.abs(anchorDelta) > 0.35) {
-        unrolledAnchorRef.current += anchorDelta * Math.min(1, 0.16 * frameRatio);
-        keepRunning = true;
-      } else {
-        unrolledAnchorRef.current = targetUnrolledAnchorRef.current;
-      }
-
-      // 2. Gentle spin impulse decay (wheel nudge / add slip feedback)
-      if (Math.abs(spinVelocityRef.current) > 0.08) {
-        spinOffsetRef.current += spinVelocityRef.current * frameRatio;
-        spinVelocityRef.current *= Math.pow(0.9, frameRatio);
-        keepRunning = true;
-      } else {
-        spinVelocityRef.current = 0;
-      }
-
-      // 3. Track horizontal scroll physics (when user is not actively holding pointer)
-      if (!dragStateRef.current.engaged) {
-        const maxScroll = maxScrollRef.current;
-
-        if (targetOffsetRef.current !== null) {
-          const clampedTarget = Math.max(0, Math.min(maxScroll, targetOffsetRef.current));
-          const delta = clampedTarget - offsetRef.current;
-          if (Math.abs(delta) < 0.45) {
-            offsetRef.current = clampedTarget;
-            targetOffsetRef.current = null;
-          } else {
-            offsetRef.current += delta * Math.min(1, 0.2 * frameRatio);
-            keepRunning = true;
-          }
-        } else {
-          // Apply inertial momentum glide
-          if (Math.abs(velocityRef.current) > 0.08) {
-            offsetRef.current += velocityRef.current * dt;
-            const isOutOfBounds = offsetRef.current < 0 || offsetRef.current > maxScroll;
-            const friction = isOutOfBounds ? 0.72 : 0.93;
-            velocityRef.current *= Math.pow(friction, frameRatio);
-            keepRunning = true;
-          } else {
-            velocityRef.current = 0;
-          }
-
-          // Rubber-banding spring snap-back if beyond [0, maxScroll]
-          if (offsetRef.current < 0) {
-            offsetRef.current *= Math.pow(0.8, frameRatio);
-            if (Math.abs(offsetRef.current) < 0.35) {
-              offsetRef.current = 0;
-            } else {
-              keepRunning = true;
-            }
-          } else if (offsetRef.current > maxScroll) {
-            const overscroll = offsetRef.current - maxScroll;
-            const nextOverscroll = overscroll * Math.pow(0.8, frameRatio);
-            if (nextOverscroll < 0.35) {
-              offsetRef.current = maxScroll;
-            } else {
-              offsetRef.current = maxScroll + nextOverscroll;
-              keepRunning = true;
-            }
-          }
-        }
-      }
-
-      applyTransforms();
-
-      if (keepRunning) {
-        rafIdRef.current = window.requestAnimationFrame(step);
-      } else {
-        rafIdRef.current = null;
-      }
-    };
-
-    rafIdRef.current = window.requestAnimationFrame(step);
-  }, [applyTransforms]);
-
-  const measureGeometry = useCallback(() => {
-    const row = rowRef.current;
-    const roller = rollerTranslateRef.current;
-    const viewport = viewportRef.current;
-    const content = trackContentRef.current;
-
-    let rowLeft = 0;
-    let rollerW = 78;
-    let centerShift = 0;
-
-    if (row && roller) {
-      const rowRect = row.getBoundingClientRect();
-      rowLeft = rowRect.left;
-      rollerW = roller.offsetWidth || 78;
-      // Exact horizontal offset that places the collapsed cylinder dead-center in the viewport
-      centerShift = Math.max(0, window.innerWidth / 2 - (rowLeft + rollerW / 2));
-      centerShiftRef.current = centerShift;
-    }
-
-    if (viewport && content) {
-      const viewportW = viewport.clientWidth || 0;
-      const contentW = content.scrollWidth || 0;
-
-      // Dynamically compute the unrolled cylinder stop based on group count (contentW):
-      // Thinned cylinder left edge = rowLeft + anchor + rollerW * 0.50;
-      // Slips right edge = rowLeft + rollerW - 6 + anchor + contentW.
-      // Solving (leftEdge + rightEdge) / 2 = window.innerWidth / 2 centers the entire scroll cleanly.
-      const idealCenteredAnchor =
-        (window.innerWidth - contentW - 1.5 * rollerW + 6) / 2 - rowLeft;
-      const maxAnchorFittingViewport = Math.max(0, viewportW - contentW);
-      const nextTargetAnchor = Math.max(
-        0,
-        Math.min(centerShift, maxAnchorFittingViewport, idealCenteredAnchor),
-      );
-
-      targetUnrolledAnchorRef.current = nextTargetAnchor;
-      if (!hasMeasuredAnchorRef.current || reduceMotion || !isUnrolledRef.current) {
-        unrolledAnchorRef.current = nextTargetAnchor;
-        hasMeasuredAnchorRef.current = true;
-      }
-
-      const effectiveViewportW = Math.max(0, viewportW - nextTargetAnchor);
-      const maxScroll = Math.max(0, contentW - effectiveViewportW);
-      maxScrollRef.current = maxScroll;
-      if (!dragStateRef.current.engaged && offsetRef.current > maxScroll) {
-        offsetRef.current = maxScroll;
-      }
-    } else {
-      targetUnrolledAnchorRef.current = 0;
-      unrolledAnchorRef.current = 0;
-      maxScrollRef.current = 0;
-    }
-
-    applyTransforms();
-
-    if (
-      isUnrolledRef.current &&
-      !reduceMotion &&
-      Math.abs(targetUnrolledAnchorRef.current - unrolledAnchorRef.current) > 0.5
-    ) {
-      startPhysicsLoop();
-    }
-  }, [applyTransforms, reduceMotion, startPhysicsLoop]);
-
-  // Synchronously position the collapsed scroll dead-center BEFORE first paint (zero left-jump!)
-  useLayoutEffect(() => {
-    measureGeometry();
-  }, [measureGeometry]);
-
-  // Keep centered anchor and scroll bounds synced across resizes and slip additions/deletions
   useEffect(() => {
-    const viewport = viewportRef.current;
-    const content = trackContentRef.current;
-    const rafMeasure = window.requestAnimationFrame(() => {
-      measureGeometry();
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Build visible recent rooms list from real workspace groups (excluding legacy empty slips & locally hidden rows)
+  const visibleRecentRooms = useMemo(() => {
+    const hiddenSet = new Set(hiddenRecentIds);
+    return groups
+      .filter((g) => !g.isEmpty && !hiddenSet.has(g.id))
+      .map((g, idx) => ({
+        group: g,
+        color: g.themeColor || DEFAULT_DOT_COLORS[idx % DEFAULT_DOT_COLORS.length],
+        lastTime: lastVisitedMap[g.id] ?? g.createdAt,
+      }))
+      .sort((a, b) => b.lastTime - a.lastTime);
+  }, [groups, hiddenRecentIds, lastVisitedMap]);
+
+  const filteredRooms = useMemo(() => {
+    const q = roomCode.trim().replace(/^#/, '').toLowerCase();
+    if (!q) return visibleRecentRooms;
+    return visibleRecentRooms.filter(
+      (item) =>
+        item.group.code.toLowerCase().includes(q) ||
+        item.group.name.toLowerCase().includes(q),
+    );
+  }, [visibleRecentRooms, roomCode]);
+
+  const markGroupVisited = useCallback((groupId: string) => {
+    setHiddenRecentIds((prev) => {
+      if (!prev.includes(groupId)) return prev;
+      const next = prev.filter((id) => id !== groupId);
+      saveHiddenRecentIds(next);
+      return next;
     });
+    setLastVisitedMap((prev) => {
+      const next = { ...prev, [groupId]: Date.now() };
+      saveLastVisitedMap(next);
+      return next;
+    });
+  }, []);
 
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => measureGeometry());
-      if (viewport) resizeObserver.observe(viewport);
-      if (content) resizeObserver.observe(content);
-      if (rowRef.current) resizeObserver.observe(rowRef.current);
-    }
-    window.addEventListener('resize', measureGeometry);
-
-    return () => {
-      window.cancelAnimationFrame(rafMeasure);
-      window.removeEventListener('resize', measureGeometry);
-      resizeObserver?.disconnect();
-    };
-  }, [groups.length, measureGeometry]);
-
-  useEffect(() => {
-    return () => {
-      stopPhysicsLoop();
-      if (activateTimerRef.current !== null) window.clearTimeout(activateTimerRef.current);
-    };
-  }, [stopPhysicsLoop]);
-
-  const handleToggleRoll = useCallback(() => {
-    if (!isUnrolled) {
-      // Unroll: roll smoothly from CENTER -> balanced left anchor while tapering thinner and peeling slips right
-      isUnrolledRef.current = true;
-      setIsUnrolled(true);
-      offsetRef.current = 0;
-      targetOffsetRef.current = null;
-      velocityRef.current = 0;
-      measureGeometry();
-      // Snap anchor directly to measured target before unrolling so travel starts cleanly from center -> target
-      unrolledAnchorRef.current = targetUnrolledAnchorRef.current;
-
-      if (reduceMotion) {
-        unrollProgressRef.current = 1;
-        targetUnrollRef.current = 1;
-        applyTransforms();
-      } else {
-        targetUnrollRef.current = 1;
-        startPhysicsLoop();
-      }
-      return;
-    }
-
-    // Roll back up: wind slips back into left cylinder, thicken to 1.0, and roll back to CENTER
-    isUnrolledRef.current = false;
-    setSelectedSlipId(null);
-    setModalSlipId(null);
-    setPendingDeleteGroup(null);
-    setIsUnrolled(false);
-    velocityRef.current = 0;
-
-    if (reduceMotion) {
-      offsetRef.current = 0;
-      targetOffsetRef.current = null;
-      unrollProgressRef.current = 0;
-      targetUnrollRef.current = 0;
-      applyTransforms();
-    } else {
-      targetOffsetRef.current = 0;
-      targetUnrollRef.current = 0;
-      startPhysicsLoop();
-    }
-  }, [isUnrolled, reduceMotion, measureGeometry, applyTransforms, startPhysicsLoop]);
-
-  const handleTrackPointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!isUnrolled) return;
-      if (event.button !== 0 && event.pointerType === 'mouse') return;
-      const targetEl = event.target as HTMLElement | null;
-      if (targetEl?.closest('[data-roller-control="true"], [data-slip-delete="true"]')) return;
-
-      velocityRef.current = 0;
-      targetOffsetRef.current = null;
-      dragStateRef.current = {
-        active: true,
-        engaged: false,
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startOffset: offsetRef.current,
-        startTime: performance.now(),
-        lastX: event.clientX,
-        lastTime: performance.now(),
-      };
+  const handleHideRecentRow = useCallback(
+    (groupId: string, event: React.MouseEvent) => {
+      event.stopPropagation();
+      setHiddenRecentIds((prev) => {
+        if (prev.includes(groupId)) return prev;
+        const next = [...prev, groupId];
+        saveHiddenRecentIds(next);
+        return next;
+      });
+      setActiveIndex(-1);
+      showToast('已從近期紀錄移除（房間資料仍保留）');
     },
-    [isUnrolled],
+    [showToast],
   );
 
-  const handleTrackPointerMove = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      const drag = dragStateRef.current;
-      if (!drag.active || drag.pointerId !== event.pointerId) return;
+  const handleClearRecentHistory = useCallback(
+    (event: React.MouseEvent) => {
+      event.stopPropagation();
+      const allRealIds = groups.filter((g) => !g.isEmpty).map((g) => g.id);
+      setHiddenRecentIds(allRealIds);
+      saveHiddenRecentIds(allRealIds);
+      setActiveIndex(-1);
+      showToast('已清除近期紀錄（未刪除任何雲端群組）');
+    },
+    [groups, showToast],
+  );
 
-      const now = performance.now();
-      const dxTotal = event.clientX - drag.startX;
-      const heldMs = now - drag.startTime;
+  const enterExistingGroup = useCallback(
+    (group: StudyGroup) => {
+      markGroupVisited(group.id);
+      setDropdownOpen(false);
+      setActiveIndex(-1);
+      onEnterGroup(group, window.innerWidth * 0.5, window.innerHeight * 0.5);
+    },
+    [markGroupVisited, onEnterGroup],
+  );
 
-      if (!drag.engaged) {
-        if (Math.abs(dxTotal) > 6 || (heldMs > 180 && Math.abs(dxTotal) > 2)) {
-          drag.engaged = true;
-          drag.startX = event.clientX;
-          drag.startOffset = offsetRef.current;
-          drag.lastX = event.clientX;
-          drag.lastTime = now;
-          setIsDraggingTrack(true);
-          try {
-            viewportRef.current?.setPointerCapture(event.pointerId);
-          } catch {
-            // Pointer capture may fail if pointer already left; drag continues gracefully
-          }
-        } else {
+  const handleEnterRoomByCode = useCallback(
+    async (rawCode: string) => {
+      const cleaned = rawCode.trim().replace(/^#/, '').toUpperCase();
+      if (!cleaned || joiningRoom) return;
+
+      // Direct match among existing real groups (even if hidden from recent list)
+      const directMatch = latestGroupsRef.current.find(
+        (g) => !g.isEmpty && g.code.toUpperCase() === cleaned,
+      );
+      if (directMatch) {
+        enterExistingGroup(directMatch);
+        return;
+      }
+
+      setJoiningRoom(true);
+      try {
+        const result = onJoinGroupByCode(`grp-${Date.now()}`, cleaned);
+        const resolved = result.pending ? await result.pending : result;
+        if (!resolved.ok) {
+          showToast(resolved.error || `找不到房間碼 ${cleaned}`);
           return;
         }
-      }
-
-      const dxFromEngage = event.clientX - drag.startX;
-      const rawOffset = drag.startOffset - dxFromEngage;
-      const maxScroll = maxScrollRef.current;
-
-      // Organic iOS-style rubber-banding resistance past left or right boundary
-      let dampedOffset = rawOffset;
-      if (rawOffset < 0) {
-        const over = -rawOffset;
-        dampedOffset = -(over / (1 + over * 0.0065)) * 0.45;
-      } else if (rawOffset > maxScroll) {
-        const over = rawOffset - maxScroll;
-        dampedOffset = maxScroll + (over / (1 + over * 0.0065)) * 0.45;
-      }
-
-      const dt = Math.max(4, now - drag.lastTime);
-      const stepDelta = -(event.clientX - drag.lastX);
-      const instantVelocity = stepDelta / dt;
-      velocityRef.current = velocityRef.current * 0.45 + instantVelocity * 0.55;
-
-      drag.lastX = event.clientX;
-      drag.lastTime = now;
-      offsetRef.current = dampedOffset;
-      applyTransforms();
-    },
-    [applyTransforms],
-  );
-
-  const handleTrackPointerUp = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      const drag = dragStateRef.current;
-      if (!drag.active || drag.pointerId !== event.pointerId) return;
-
-      const wasEngaged = drag.engaged;
-      drag.active = false;
-      drag.engaged = false;
-
-      if (wasEngaged) {
-        suppressClickUntilRef.current = performance.now() + 140;
-        setIsDraggingTrack(false);
-        try {
-          if (viewportRef.current?.hasPointerCapture(event.pointerId)) {
-            viewportRef.current.releasePointerCapture(event.pointerId);
+        const targetId = resolved.groupId;
+        window.setTimeout(() => {
+          const found =
+            latestGroupsRef.current.find((g) => g.id === targetId) ||
+            latestGroupsRef.current.find((g) => !g.isEmpty && g.code.toUpperCase() === cleaned);
+          if (found) {
+            enterExistingGroup(found);
           }
-        } catch {
-          // Ignore release mismatch
-        }
-        velocityRef.current = Math.max(-2.4, Math.min(2.4, velocityRef.current));
-        startPhysicsLoop();
+        }, 20);
+      } finally {
+        setJoiningRoom(false);
       }
     },
-    [startPhysicsLoop],
+    [joiningRoom, enterExistingGroup, onJoinGroupByCode, showToast],
   );
 
-  const handleTrackWheel = useCallback(
-    (event: React.WheelEvent<HTMLDivElement>) => {
-      if (!isUnrolled) return;
-      const maxScroll = maxScrollRef.current;
-      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-      if (Math.abs(delta) < 0.5) return;
+  const handleOpenCreateModal = useCallback(() => {
+    setNewGroupName('');
+    setGeneratedCode(generateNodesRoomCode());
+    setSelectedColor(GROUP_THEME_COLORS[0].hex);
+    setCreateOpen(true);
+    setDropdownOpen(false);
+    window.setTimeout(() => createNameInputRef.current?.focus(), 80);
+  }, []);
 
-      velocityRef.current = 0;
-      const currentTarget = targetOffsetRef.current ?? offsetRef.current;
-      if (maxScroll > 2) {
-        targetOffsetRef.current = Math.max(0, Math.min(maxScroll, currentTarget + delta * 0.9));
-      } else {
-        spinVelocityRef.current = Math.max(-14, Math.min(14, delta * 0.14));
-      }
-      startPhysicsLoop();
+  const handleCreateSubmit = useCallback(
+    (event: React.FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const trimmed = newGroupName.trim();
+      if (!trimmed) return;
+      const created = onCreateGroupDirect(trimmed, {
+        code: generatedCode.trim().toUpperCase(),
+        themeColor: selectedColor,
+        iconKey: 'nodes',
+      });
+      setCreateOpen(false);
+      enterExistingGroup(created);
     },
-    [isUnrolled, startPhysicsLoop],
+    [newGroupName, generatedCode, selectedColor, onCreateGroupDirect, enterExistingGroup],
   );
 
-  const triggerGroupEntry = useCallback(
-    (group: StudyGroup, clientX: number, clientY: number) => {
-      setActivatingSlipId(group.id);
-      setSelectedSlipId(null);
-      onEnterGroup(group, clientX, clientY);
-      if (activateTimerRef.current !== null) {
-        window.clearTimeout(activateTimerRef.current);
-      }
-      activateTimerRef.current = window.setTimeout(() => {
-        setActivatingSlipId(null);
-      }, 1960);
-    },
-    [onEnterGroup],
-  );
-
-  const handleSlipClick = useCallback(
-    (group: StudyGroup, event: React.MouseEvent<HTMLButtonElement>) => {
-      if (!isUnrolled) return;
-      if (performance.now() < suppressClickUntilRef.current) {
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-
-      if (group.isEmpty) {
-        setSelectedSlipId(null);
-        setModalSlipId(group.id);
-        return;
-      }
-
-      const hasFineHover =
-        typeof window !== 'undefined' &&
-        window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-
-      if (!hasFineHover && selectedSlipId !== group.id) {
-        setSelectedSlipId(group.id);
-        return;
-      }
-
-      const rect = event.currentTarget.getBoundingClientRect();
-      const originX = rect.left + rect.width / 2;
-      const originY = rect.top + rect.height / 2;
-      triggerGroupEntry(group, originX, originY);
-    },
-    [isUnrolled, selectedSlipId, triggerGroupEntry],
-  );
-
-  const handleAddEmptySlip = useCallback(() => {
-    if (!isUnrolled) return;
-    if (performance.now() < suppressClickUntilRef.current) return;
-    onAddEmptySlip();
-    setSelectedSlipId(null);
-
-    window.requestAnimationFrame(() => {
-      measureGeometry();
-      if (maxScrollRef.current > 0) {
-        targetOffsetRef.current = maxScrollRef.current;
-        startPhysicsLoop();
-      } else if (!reduceMotion) {
-        spinVelocityRef.current = 6;
-        startPhysicsLoop();
-      }
-    });
-  }, [isUnrolled, onAddEmptySlip, measureGeometry, startPhysicsLoop, reduceMotion]);
-
-  const handleRequestDeleteSlip = useCallback(
-    (group: StudyGroup) => {
-      if (!isUnrolled || !onDeleteGroup) return;
-      if (performance.now() < suppressClickUntilRef.current) return;
-
-      if (group.isEmpty) {
-        onDeleteGroup(group.id);
-        setSelectedSlipId((prev) => (prev === group.id ? null : prev));
-        window.requestAnimationFrame(() => {
-          measureGeometry();
-        });
-        return;
-      }
-
-      setPendingDeleteGroup(group);
-    },
-    [isUnrolled, onDeleteGroup, measureGeometry],
-  );
-
-  const handleConfirmDeleteGroup = useCallback(() => {
-    if (!pendingDeleteGroup || !onDeleteGroup) return;
-    const deletedId = pendingDeleteGroup.id;
-    setPendingDeleteGroup(null);
-    setSelectedSlipId((prev) => (prev === deletedId ? null : prev));
-    onDeleteGroup(deletedId);
-
-    window.requestAnimationFrame(() => {
-      measureGeometry();
-    });
-  }, [pendingDeleteGroup, onDeleteGroup, measureGeometry]);
-
+  // Close dropdown on outside click
   useEffect(() => {
-    if (!pendingDeleteGroup) return undefined;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setPendingDeleteGroup(null);
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        roomInputAreaRef.current &&
+        !roomInputAreaRef.current.contains(event.target as Node)
+      ) {
+        setDropdownOpen(false);
+        setActiveIndex(-1);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [pendingDeleteGroup]);
+    document.addEventListener('click', handleOutsideClick);
+    return () => document.removeEventListener('click', handleOutsideClick);
+  }, []);
 
-  const handleGroupJoined = useCallback(
-    (groupId: string) => {
-      setSelectedSlipId(groupId);
-      window.requestAnimationFrame(() => {
-        measureGeometry();
-        const viewport = viewportRef.current;
-        const content = trackContentRef.current;
-        if (!viewport || !content) return;
-        const slipEl = content.querySelector<HTMLElement>(`[data-slip-id="${groupId}"]`);
-        if (!slipEl) return;
-        const effectiveViewportW = Math.max(0, viewport.clientWidth - unrolledAnchorRef.current);
-        const target = Math.max(
-          0,
-          Math.min(
-            maxScrollRef.current,
-            slipEl.offsetLeft - effectiveViewportW / 2 + slipEl.offsetWidth / 2,
-          ),
-        );
-        targetOffsetRef.current = target;
-        startPhysicsLoop();
+  // Close create modal on Escape
+  useEffect(() => {
+    if (!createOpen) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCreateOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [createOpen]);
+
+  // 16-second looping background collaborative mind-map playback engine
+  useEffect(() => {
+    const edgeKeys = [
+      'rootResearch',
+      'rootDesign',
+      'rootFeature',
+      'rootTech',
+      'researchInsight',
+      'researchDiamond',
+      'featureCollab',
+      'featureCanvas',
+      'designFlow',
+      'techSync',
+      'crossLink',
+    ];
+
+    // Measure SVG path lengths once
+    for (const key of edgeKeys) {
+      const path = edgeRefs.current[key];
+      if (!path) continue;
+      const len = path.getTotalLength();
+      path.dataset.len = String(len);
+      if (key === 'researchDiamond') {
+        path.style.strokeDasharray = '4 4';
+        path.style.opacity = '0';
+      } else if (key === 'crossLink') {
+        path.style.strokeDasharray = '5 5';
+        path.style.opacity = '0';
+      } else {
+        path.style.strokeDasharray = `${len}`;
+        path.style.strokeDashoffset = `${len}`;
+      }
+    }
+
+    const setEdgeProgress = (key: string, p: number) => {
+      const path = edgeRefs.current[key];
+      if (!path) return;
+      const clamped = Math.max(0, Math.min(1, p));
+      if (key === 'researchDiamond' || key === 'crossLink') {
+        path.style.opacity = `${clamped}`;
+      } else {
+        const len = parseFloat(path.dataset.len || '200');
+        path.style.strokeDashoffset = `${len * (1 - clamped)}`;
+      }
+    };
+
+    const setCursor = (key: string, x: number, y: number, visible: boolean) => {
+      const el = cursorRefs.current[key];
+      if (!el) return;
+      el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+      el.classList.toggle('visible', visible);
+    };
+
+    const setMiniOpacity = (key: string, val: string) => {
+      const el = miniMapRefs.current[key];
+      if (el) el.style.opacity = val;
+    };
+
+    const resetScene = () => {
+      Object.entries(nodeRefs.current).forEach(([k, el]) => {
+        if (!el) return;
+        if (k === 'crossDiamond') {
+          el.style.opacity = '0';
+        } else {
+          el.classList.remove('visible', 'selected');
+        }
       });
-    },
-    [measureGeometry, startPhysicsLoop],
-  );
+      Object.values(miniMapRefs.current).forEach((el) => {
+        if (el) el.style.opacity = '0';
+      });
+      edgeKeys.forEach((k) => setEdgeProgress(k, 0));
+      Object.values(cursorRefs.current).forEach((el) => el?.classList.remove('visible'));
+      if (insightTextRef.current) insightTextRef.current.textContent = '';
+      if (insightCaretRef.current) insightCaretRef.current.classList.add('hidden');
+      const canvasNode = nodeRefs.current.canvas;
+      if (canvasNode) {
+        canvasNode.style.left = '1126px';
+        canvasNode.style.top = '276px';
+      }
+      edgeRefs.current.featureCanvas?.setAttribute(
+        'd',
+        'M 1002 220 C 1044 220, 1054 276, 1094 276',
+      );
+      if (sceneContentRef.current) sceneContentRef.current.style.opacity = '1';
+    };
 
-  const emptySlipCount = groups.reduce((acc, g) => (g.isEmpty ? acc + 1 : acc), 0);
+    const updateScene = (t: number) => {
+      if (t < 120) resetScene();
+
+      // Stage 1: 0s..2.4s Root node + 4 primary curved branches
+      if (t >= 120) {
+        nodeRefs.current.root?.classList.add('visible');
+        setMiniOpacity('root', '1');
+      }
+      const pBranches = easeOutCubic((t - 500) / 1400);
+      setEdgeProgress('rootResearch', pBranches);
+      setEdgeProgress('rootDesign', pBranches);
+      setEdgeProgress('rootFeature', pBranches);
+      setEdgeProgress('rootTech', pBranches);
+      if (pBranches > 0.25) {
+        setMiniOpacity('e1', '0.8');
+        setMiniOpacity('e2', '0.8');
+        setMiniOpacity('e3', '0.8');
+        setMiniOpacity('e4', '0.8');
+      }
+      if (t >= 1200) {
+        nodeRefs.current.research?.classList.add('visible');
+        nodeRefs.current.design?.classList.add('visible');
+        nodeRefs.current.feature?.classList.add('visible');
+        nodeRefs.current.tech?.classList.add('visible');
+        setMiniOpacity('research', '1');
+        setMiniOpacity('design', '1');
+        setMiniOpacity('feature', '1');
+        setMiniOpacity('tech', '1');
+      }
+
+      // Stage 2: 2.2s..6.2s Collaborator 1 (林小明) working on left sage branch
+      if (t >= 2200 && t < 14600) {
+        const move1 = easeInOutQuad((t - 2200) / 1100);
+        let mx = lerp(420, 336, move1);
+        let my = lerp(310, 236, move1);
+        if (t > 3600 && t <= 4800) {
+          const p = easeInOutQuad((t - 3600) / 1200);
+          mx = lerp(336, 178, p);
+          my = lerp(236, 184, p);
+        } else if (t > 4800) {
+          const p = easeInOutQuad((t - 4800) / 900);
+          mx = lerp(178, 172, p) + Math.sin(t * 0.0018) * 6;
+          my = lerp(184, 290, p) + Math.cos(t * 0.0015) * 4;
+        }
+        setCursor('ming', mx, my, true);
+      }
+      nodeRefs.current.research?.classList.toggle('selected', t >= 3300 && t <= 4300);
+      setEdgeProgress('researchInsight', easeOutCubic((t - 3500) / 700));
+      if (t >= 3700) {
+        nodeRefs.current.insight?.classList.add('visible');
+        setMiniOpacity('insight', '1');
+        const fullStr = '訪談洞察';
+        const charProgress = Math.floor(
+          Math.max(0, Math.min(1, (t - 3800) / 900)) * fullStr.length,
+        );
+        if (insightTextRef.current) insightTextRef.current.textContent = fullStr.slice(0, charProgress);
+        insightCaretRef.current?.classList.toggle('hidden', t >= 5100);
+      }
+      setEdgeProgress('researchDiamond', easeOutCubic((t - 4900) / 700));
+      if (t >= 5200) {
+        nodeRefs.current.priority?.classList.add('visible');
+      }
+
+      // Stage 3: 5.8s..10.2s Collaborator 2 (陳冠宇) working on right clay branch + live node drag
+      if (t >= 5800 && t < 14600) {
+        const move2 = easeInOutQuad((t - 5800) / 950);
+        let cx = lerp(860, 962, move2);
+        let cy = lerp(310, 228, move2);
+        if (t > 6900 && t <= 8200) {
+          const p = easeInOutQuad((t - 6900) / 1300);
+          cx = lerp(962, 1132, p);
+          cy = lerp(228, 282, p);
+        } else if (t > 8200 && t <= 9200) {
+          const dragP = easeInOutQuad((t - 8200) / 1000);
+          const dx = lerp(0, 14, dragP);
+          const dy = lerp(0, -8, dragP);
+          cx = 1132 + dx;
+          cy = 282 + dy;
+          const canvasNode = nodeRefs.current.canvas;
+          if (canvasNode) {
+            canvasNode.style.left = `${1126 + dx}px`;
+            canvasNode.style.top = `${276 + dy}px`;
+          }
+          edgeRefs.current.featureCanvas?.setAttribute(
+            'd',
+            `M 1002 220 C 1044 220, ${(1054 + dx * 0.6).toFixed(1)} ${(276 + dy).toFixed(1)}, ${(1094 + dx).toFixed(1)} ${(276 + dy).toFixed(1)}`,
+          );
+        } else if (t > 9200) {
+          cx = 1146 + Math.cos(t * 0.0014) * 5;
+          cy = 274 + Math.sin(t * 0.0017) * 5;
+        }
+        setCursor('chen', cx, cy, true);
+      }
+      nodeRefs.current.feature?.classList.toggle('selected', t >= 6600 && t <= 7400);
+      setEdgeProgress('featureCollab', easeOutCubic((t - 6700) / 600));
+      setEdgeProgress('featureCanvas', easeOutCubic((t - 7100) / 600));
+      if (t >= 6900) {
+        nodeRefs.current.collab?.classList.add('visible');
+        setMiniOpacity('collab', '1');
+      }
+      if (t >= 7300) {
+        nodeRefs.current.canvas?.classList.add('visible');
+        setMiniOpacity('canvas', '1');
+      }
+      if (t >= 9000) nodeRefs.current.badgeProgress?.classList.add('visible');
+      if (t >= 9500) nodeRefs.current.noteConfirm?.classList.add('visible');
+
+      // Stage 4: 9.8s..13.5s Collaborator 3 (Sarah) lower branches + cross-link
+      if (t >= 9800 && t < 14600) {
+        let sx = 640;
+        let sy = 520;
+        if (t <= 10800) {
+          const p = easeInOutQuad((t - 9800) / 1000);
+          sx = lerp(640, 326, p);
+          sy = lerp(520, 552, p);
+        } else if (t <= 12200) {
+          const p = easeInOutQuad((t - 10800) / 1400);
+          sx = lerp(326, 954, p);
+          sy = lerp(552, 554, p);
+        } else {
+          sx = 954 + Math.sin(t * 0.0016) * 8;
+          sy = 554 + Math.cos(t * 0.0013) * 5;
+        }
+        setCursor('sarah', sx, sy, true);
+      }
+      setEdgeProgress('designFlow', easeOutCubic((t - 10300) / 600));
+      if (t >= 10500) {
+        nodeRefs.current.flow?.classList.add('visible');
+        setMiniOpacity('flow', '1');
+      }
+      setEdgeProgress('techSync', easeOutCubic((t - 11300) / 600));
+      if (t >= 11500) {
+        nodeRefs.current.sync?.classList.add('visible');
+        setMiniOpacity('sync', '1');
+      }
+      const crossP = easeOutCubic((t - 11200) / 1100);
+      setEdgeProgress('crossLink', crossP);
+      if (nodeRefs.current.crossDiamond) {
+        nodeRefs.current.crossDiamond.style.opacity = crossP > 0.55 ? '1' : '0';
+      }
+
+      // Stage 5: 14.5s..16.0s Soft fade before looping cleanly
+      if (sceneContentRef.current) {
+        if (t >= 14500) {
+          const fade = 1 - easeInOutQuad((t - 14500) / 1200);
+          sceneContentRef.current.style.opacity = `${fade}`;
+        } else {
+          sceneContentRef.current.style.opacity = '1';
+        }
+      }
+    };
+
+    resetScene();
+    if (reduceMotion) {
+      updateScene(12600);
+      return undefined;
+    }
+
+    let animElapsed = 120;
+    let lastTs: number | null = null;
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      if (lastTs === null) lastTs = now;
+      const dt = Math.min(80, now - lastTs);
+      lastTs = now;
+      if (isPlayingRef.current) {
+        animElapsed = (animElapsed + dt) % CYCLE_DURATION;
+        updateScene(animElapsed);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [reduceMotion]);
+
+  const hasRoomCodeInput = roomCode.trim().length > 0;
 
   return (
-    <main
-      className="relative w-full h-[100dvh] min-h-[100dvh] overflow-hidden select-none"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && selectedSlipId) {
-          setSelectedSlipId(null);
-        }
-      }}
-    >
-      {/* Scene-1-Only Pre-Painted Jiangnan Shuimo Ink Painting Revealed by Irregular Brush Drops (~15s fade) */}
-      <InkWashCursorLayer darkMode={darkMode} paused={isPortalActive} />
+    <div className="relative w-full h-full overflow-hidden bg-paper dark:bg-night-ink text-ink dark:text-ink-paper-light select-none">
+      {/* Layer 0: Warm Paper / Warm Charcoal Dot Grid */}
+      <div className="fixed inset-0 bg-paper dark:bg-night-ink pointer-events-none" />
+      <div className="fixed inset-0 nodes-dot-grid pointer-events-none" />
 
-      {/* Top-Right Corner: Hand-Painted Shuimo Ink-Wash Drifting Cloud (Zero visible text) */}
+      {/* Layer 1: 16-Second Looping Live Collaborative Mind-Map Stage */}
       <div
-        className={`fixed z-30 transition-opacity duration-200 ${
-          isPortalActive || activatingSlipId !== null
-            ? 'opacity-0 pointer-events-none'
-            : 'opacity-100'
-        }`}
-        style={{
-          top: 'max(1.25rem, env(safe-area-inset-top, 1.25rem))',
-          right: 'max(1.25rem, env(safe-area-inset-right, 1.25rem))',
-        }}
+        aria-hidden="true"
+        style={{ transform: `scale(${bgZoom / 100})` }}
+        className="fixed inset-0 overflow-hidden pointer-events-none z-0 origin-center transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
       >
-        <CloudSyncWidget
-          cloud={cloud}
-          onToggleCloud={onToggleCloud}
-          onTriggerCloudSync={onTriggerCloudSync}
-          onToggleDemoCollab={onToggleDemoCollab}
-          onExportBackup={onExportBackup}
-          onAuthRegister={onAuthRegister}
-          onAuthLogin={onAuthLogin}
-          onAuthGoogleLogin={onAuthGoogleLogin}
-          onAuthLogout={onAuthLogout}
-          onSaveCloudConfig={onSaveCloudConfig}
-          onTestSupabase={onTestSupabase}
-          onBindLocalFolder={onBindLocalFolder}
-          onReconnectSavedLocalFolder={onReconnectSavedLocalFolder}
-          onBindGoogleDriveOAuth={onBindGoogleDriveOAuth}
-          onBindGoogleDriveToken={onBindGoogleDriveToken}
-          onUnbindDrive={onUnbindDrive}
-          onSaveNowToDrive={onSaveNowToDrive}
-          onReloadFromDrive={onReloadFromDrive}
-        />
-      </div>
-
-      {/* Bottom-Right Corner: Hand-Painted Shuimo Inkstone & Brush (Zero visible text) */}
-      <div
-        className={`fixed z-30 transition-opacity duration-200 ${
-          isPortalActive || activatingSlipId !== null
-            ? 'opacity-0 pointer-events-none'
-            : 'opacity-100'
-        }`}
-        style={{
-          bottom: 'max(1.15rem, env(safe-area-inset-bottom, 1.15rem))',
-          right: 'max(1.25rem, env(safe-area-inset-right, 1.25rem))',
-        }}
-      >
-        <InkstoneOrnament darkMode={darkMode} onToggleDarkMode={onToggleDarkMode} />
-      </div>
-
-      {/* Main Xuan Paper Stage — Unified Persistent Bamboo Scroll (Centered -> Dynamic Roll Left & Unrolls Right) */}
-      <section
-        aria-label={isUnrolled ? '已展開的竹簡書卷' : '竹簡書卷'}
-        className="relative z-10 w-full h-full flex items-center justify-start pl-[5%] sm:pl-[8.5%] pr-[4%] sm:pr-[6%]"
-        onClick={(event) => {
-          if (event.target === event.currentTarget && selectedSlipId) {
-            setSelectedSlipId(null);
-          }
-        }}
-      >
-        <div ref={rowRef} className="relative flex items-center w-full">
-          {/* Single Persistent Rolled Bamboo Cylinder:
-              - Collapsed: Centered dead-middle on the Xuan desk, full thickness (scaleX=1.0), ZERO visible text
-              - On Click: Smoothly rolls leftward proportionally to group count while tapering thinner & peeling slips rightward
-              - On Left Click again: Winds slips smoothly back inside, thickens to 1.0, and rolls back to center */}
-          <div
-            ref={rollerTranslateRef}
-            data-roller-control="true"
-            className="relative z-20 shrink-0 -mr-[6px] will-change-transform"
-          >
-            <BambooRollerCylinder
-              bodyScaleRef={leftBodyScaleRef}
-              stavesRef={leftStavesRef}
-              spiralRef={leftSpiralRef}
-              waistTieRef={waistTieRef}
-              isUnrolled={isUnrolled}
-              onClick={handleToggleRoll}
-              ariaLabel={isUnrolled ? '收攏竹簡書卷' : '展開竹簡書卷'}
-              title={isUnrolled ? '收攏竹簡' : '展開竹簡'}
-            />
+        <div ref={sceneContentRef} className="nodes-lobby-scene">
+          {/* Subtle decorative top canvas toolbar */}
+          <div className="absolute left-1/2 -translate-x-1/2 top-[76px] flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-surface/75 dark:bg-night-slate/75 border border-line/80 dark:border-night-line/80 shadow-sm opacity-65">
+            <div className="w-7 h-7 rounded-lg bg-paper dark:bg-night-elevated border border-line dark:border-night-border flex items-center justify-center text-ink dark:text-ink-paper-light">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M4 4l7.07 17 2.51-7.39L21 11.07z" />
+              </svg>
+            </div>
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center text-muted dark:text-ink-mist text-[13px] font-semibold">
+              T
+            </div>
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center text-muted dark:text-ink-mist">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                <rect x="4" y="5" width="16" height="14" rx="3" />
+              </svg>
+            </div>
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center text-muted dark:text-ink-mist">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+                <path d="M5 17C9 17 9 7 19 7" />
+                <circle cx="5" cy="17" r="2" />
+                <circle cx="19" cy="7" r="2" />
+              </svg>
+            </div>
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center text-muted dark:text-ink-mist">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                <path d="M5 5h14v9l-5 5H5z" />
+                <path d="M14 14h5" />
+              </svg>
+            </div>
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center text-muted dark:text-ink-mist">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                <path d="M12 3l9 9-9 9-9-9z" />
+              </svg>
+            </div>
           </div>
 
-          {/* Scrollbar-Free Press-and-Drag Bamboo Slip Viewport (Open Right Edge, NO Right Cylinder) */}
-          <div
-            ref={viewportRef}
-            aria-hidden={!isUnrolled}
-            data-dragging={isDraggingTrack ? 'true' : 'false'}
-            onPointerDown={handleTrackPointerDown}
-            onPointerMove={handleTrackPointerMove}
-            onPointerUp={handleTrackPointerUp}
-            onPointerCancel={handleTrackPointerUp}
-            onWheel={handleTrackWheel}
-            style={{
-              touchAction: 'none',
-              visibility: 'hidden',
-              opacity: 0,
-              pointerEvents: 'none',
-              clipPath: 'inset(-90px 100% -90px 0px)',
-            }}
-            className={[
-              'relative z-10 min-w-0 flex-1 bamboo-track-hidden-scroll py-14 sm:py-16 -my-12',
-              isDraggingTrack ? 'cursor-grabbing' : 'cursor-grab',
-            ].join(' ')}
-          >
-            {/* Subtle left rolled-under crease shadow tracking the cylinder's right tangent edge */}
-            <span
-              ref={creaseShadowRef}
-              aria-hidden="true"
-              className="pointer-events-none absolute left-0 top-14 bottom-14 sm:top-16 sm:bottom-16 w-3 z-20 will-change-transform bg-gradient-to-r from-bamboo-bark/35 to-transparent dark:from-night-ink/60"
-            />
+          {/* SVG Curved Branches & Cross-Link */}
+          <svg className="absolute inset-0 w-full h-full overflow-visible" viewBox="0 0 1280 760">
+            <path ref={(el) => { edgeRefs.current.rootResearch = el; }} className="nodes-mm-edge" stroke="#5E8E78" d="M 556 380 C 482 380, 456 226, 376 226" />
+            <path ref={(el) => { edgeRefs.current.rootDesign = el; }} className="nodes-mm-edge" stroke="#5C81A8" d="M 556 380 C 478 380, 452 542, 376 542" />
+            <path ref={(el) => { edgeRefs.current.rootFeature = el; }} className="nodes-mm-edge" stroke="#C67B5D" d="M 724 380 C 798 380, 824 220, 904 220" />
+            <path ref={(el) => { edgeRefs.current.rootTech = el; }} className="nodes-mm-edge" stroke="#7C72A8" d="M 724 380 C 802 380, 828 544, 904 544" />
 
-            <div
-              ref={trackContentRef}
-              className="relative inline-flex items-center will-change-transform pl-1.5 pr-3"
+            <path ref={(el) => { edgeRefs.current.researchInsight = el; }} className="nodes-mm-edge" stroke="#5E8E78" d="M 278 226 C 232 226, 220 176, 176 176" />
+            <path ref={(el) => { edgeRefs.current.researchDiamond = el; }} className="nodes-mm-edge" stroke="#5E8E78" d="M 278 226 C 236 226, 226 286, 180 286" />
+
+            <path ref={(el) => { edgeRefs.current.featureCollab = el; }} className="nodes-mm-edge" stroke="#C67B5D" d="M 1002 220 C 1044 220, 1054 168, 1094 168" />
+            <path ref={(el) => { edgeRefs.current.featureCanvas = el; }} className="nodes-mm-edge" stroke="#C67B5D" d="M 1002 220 C 1044 220, 1054 276, 1094 276" />
+
+            <path ref={(el) => { edgeRefs.current.designFlow = el; }} className="nodes-mm-edge" stroke="#5C81A8" d="M 278 542 C 232 542, 218 594, 176 594" />
+            <path ref={(el) => { edgeRefs.current.techSync = el; }} className="nodes-mm-edge" stroke="#7C72A8" d="M 1002 544 C 1046 544, 1058 594, 1096 594" />
+
+            <path ref={(el) => { edgeRefs.current.crossLink = el; }} className="nodes-mm-edge" stroke="#7C72A8" d="M 376 566 C 535 660, 745 660, 904 566" />
+            <g
+              ref={(el) => { nodeRefs.current.crossDiamond = el; }}
+              opacity={0}
+              style={{ transition: 'opacity 0.35s ease' }}
+              transform="translate(640, 636) rotate(45)"
             >
-              {/* Continuous Upper Braided Hemp Cord threading seamlessly behind all closely-joined slips */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute left-0 right-3 top-[11%] h-[5px] flex flex-col justify-between opacity-90 z-0"
-              >
-                <span className="block w-full h-[2px] bamboo-hemp-cord" />
-                <span className="block w-full h-[1.5px] bamboo-hemp-cord opacity-85" />
-              </div>
+              <rect
+                x="-7"
+                y="-7"
+                width="14"
+                height="14"
+                rx="2.5"
+                className="fill-lavFill dark:fill-night-elevated stroke-lavStroke"
+                strokeWidth="1.5"
+              />
+            </g>
+          </svg>
 
-              {/* Continuous Lower Braided Hemp Cord threading seamlessly behind all closely-joined slips */}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute left-0 right-3 bottom-[11%] h-[5px] flex flex-col justify-between opacity-90 z-0"
-              >
-                <span className="block w-full h-[2px] bamboo-hemp-cord" />
-                <span className="block w-full h-[1.5px] bamboo-hemp-cord opacity-85" />
-              </div>
+          {/* Core Root Node */}
+          <div
+            ref={(el) => { nodeRefs.current.root = el; }}
+            className="nodes-mm-node bg-rootFill dark:bg-rootStroke/25 border-rootStroke text-gold-deep dark:text-rootFill font-semibold px-5 py-2.5 text-[14px]"
+            style={{ left: '640px', top: '380px' }}
+          >
+            <span className="inline-block w-2 h-2 rounded-full bg-rootStroke mr-2 align-middle" />
+            年度產品策略
+          </div>
 
-              {/* Closely-Joined Slender Honey-Brown Bamboo Slips (2px seam rhythm) */}
-              <div className="relative flex items-center gap-[2px]">
-                {groups.map((group, index) => (
-                  <div key={group.id} data-slip-id={group.id}>
-                    <BambooSlipItem
-                      group={group}
-                      index={index}
-                      totalCount={groups.length}
-                      isSelected={selectedSlipId === group.id}
-                      isActivating={activatingSlipId === group.id}
-                      canDelete={Boolean(onDeleteGroup) && (!group.isEmpty || emptySlipCount > 1)}
-                      onSlipClick={handleSlipClick}
-                      onDeleteRequest={handleRequestDeleteSlip}
-                    />
-                  </div>
-                ))}
+          {/* Top-Left: Sage Branch */}
+          <div
+            ref={(el) => { nodeRefs.current.research = el; }}
+            className="nodes-mm-node bg-sageFill dark:bg-sageStroke/20 border-sageStroke text-sageStroke dark:text-highlight-celadon"
+            style={{ left: '326px', top: '226px' }}
+          >
+            <span className="inline-block w-2 h-2 rounded-full bg-sageStroke mr-1.5 align-middle" />
+            用戶研究
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.insight = el; }}
+            className="nodes-mm-node bg-surface dark:bg-night-slate border-sageStroke text-sageStroke dark:text-highlight-celadon"
+            style={{ left: '146px', top: '176px' }}
+          >
+            <span ref={insightTextRef} />
+            <span ref={insightCaretRef} className="nodes-typing-caret hidden" />
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.priority = el; }}
+            className="nodes-mm-diamond-wrap"
+            style={{ left: '144px', top: '286px' }}
+          >
+            <div className="nodes-mm-diamond bg-sageFill dark:bg-sageStroke/25 border-sageStroke flex items-center justify-center" />
+            <span className="absolute inset-0 flex items-center justify-center text-[11px] font-semibold text-sageStroke dark:text-highlight-celadon leading-tight text-center">
+              高優
+              <br />
+              先級
+            </span>
+          </div>
 
-                {/* Slender Trailing '+' Add-New-Empty-Slip Bamboo Key ending the open scroll cleanly */}
-                <div className="relative shrink-0 z-10 hover:z-20">
-                  <button
-                    type="button"
-                    draggable={false}
-                    tabIndex={isUnrolled ? 0 : -1}
-                    onClick={handleAddEmptySlip}
-                    aria-label="新增空白竹簡"
-                    title="新增空白竹簡"
-                    className="group relative flex flex-col items-center justify-center w-[38px] sm:w-[44px] h-[364px] sm:h-[424px] max-h-[68dvh] rounded-[3px] bamboo-add-slat border border-dashed border-bamboo-bark/65 dark:border-bamboo-mid/50 hover:border-gold-radiant/80 transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] tactile-press focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant cursor-pointer"
-                  >
-                    {/* Matching Upper & Lower Braided Hemp Cord Pass-Throughs */}
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute top-[10.8%] -inset-x-[1px] h-[5px] bamboo-hemp-cord opacity-80"
-                    />
-                    <span
-                      aria-hidden="true"
-                      className="pointer-events-none absolute bottom-[10.8%] -inset-x-[1px] h-[5px] bamboo-hemp-cord opacity-80"
-                    />
+          {/* Bottom-Left: Blue Branch */}
+          <div
+            ref={(el) => { nodeRefs.current.design = el; }}
+            className="nodes-mm-node bg-blueFill dark:bg-blueStroke/20 border-blueStroke text-blueStroke dark:text-highlight-sky"
+            style={{ left: '326px', top: '542px' }}
+          >
+            <span className="inline-block w-2 h-2 rounded-full bg-blueStroke mr-1.5 align-middle" />
+            設計與原型
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.flow = el; }}
+            className="nodes-mm-node bg-surface dark:bg-night-slate border-blueStroke text-blueStroke dark:text-highlight-sky"
+            style={{ left: '142px', top: '594px' }}
+          >
+            互動流程
+          </div>
 
-                    {/* Refined Compact Engraved '+' Glyph */}
-                    <span className="inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-full border border-bamboo-bark/45 dark:border-bamboo-mid/50 bg-xuan-elevated/80 dark:bg-night-elevated/80 text-bamboo-bark dark:text-bamboo-light group-hover:border-gold-radiant group-hover:text-gold-deep dark:group-hover:text-gold-glow transition-opacity duration-150 shadow-xuan-whisper">
-                      <Plus className="w-4 h-4 stroke-[1.75]" />
-                    </span>
-                  </button>
-                </div>
-              </div>
+          {/* Top-Right: Clay Branch */}
+          <div
+            ref={(el) => { nodeRefs.current.feature = el; }}
+            className="nodes-mm-node bg-clayFill dark:bg-clayStroke/20 border-clayStroke text-clayStroke dark:text-highlight-peach"
+            style={{ left: '954px', top: '220px' }}
+          >
+            <span className="inline-block w-2 h-2 rounded-full bg-clayStroke mr-1.5 align-middle" />
+            功能規劃
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.collab = el; }}
+            className="nodes-mm-node bg-surface dark:bg-night-slate border-clayStroke text-clayStroke dark:text-highlight-peach"
+            style={{ left: '1126px', top: '168px' }}
+          >
+            即時共編
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.canvas = el; }}
+            className="nodes-mm-node bg-surface dark:bg-night-slate border-clayStroke text-clayStroke dark:text-highlight-peach"
+            style={{ left: '1126px', top: '276px' }}
+          >
+            無限畫布
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.badgeProgress = el; }}
+            className="nodes-mm-badge px-2 py-0.5 rounded-md bg-clayStroke text-surface text-[10px] font-medium tracking-wide shadow-sm"
+            style={{ left: '954px', top: '186px' }}
+          >
+            進行中
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.noteConfirm = el; }}
+            className="nodes-mm-note px-2.5 py-1.5 rounded-lg bg-surface dark:bg-night-slate border border-dashed border-clayStroke text-[11px] text-clayStroke dark:text-highlight-peach shadow-sm whitespace-nowrap"
+            style={{ left: '1138px', top: '328px' }}
+          >
+            這裡需要確認
+          </div>
+
+          {/* Bottom-Right: Lavender Branch */}
+          <div
+            ref={(el) => { nodeRefs.current.tech = el; }}
+            className="nodes-mm-node bg-lavFill dark:bg-lavStroke/25 border-lavStroke text-lavStroke dark:text-ink-paper-light"
+            style={{ left: '954px', top: '544px' }}
+          >
+            <span className="inline-block w-2 h-2 rounded-full bg-lavStroke mr-1.5 align-middle" />
+            技術架構
+          </div>
+          <div
+            ref={(el) => { nodeRefs.current.sync = el; }}
+            className="nodes-mm-node bg-surface dark:bg-night-slate border-lavStroke text-lavStroke dark:text-ink-paper-light"
+            style={{ left: '1128px', top: '594px' }}
+          >
+            即時同步
+          </div>
+
+          {/* 3 Live Animated Collaborator Cursors */}
+          <div
+            ref={(el) => { cursorRefs.current.ming = el; }}
+            className="nodes-collab-cursor"
+            style={{ transform: 'translate3d(360px, 310px, 0)' }}
+          >
+            <svg width="16" height="18" viewBox="0 0 16 18" fill="none">
+              <path d="M1 1.5L14 9.5L7.5 11L4.5 16.5L1 1.5Z" fill="#5E8E78" stroke="#FFFDF9" strokeWidth="1.3" strokeLinejoin="round" />
+            </svg>
+            <div className="ml-3 -mt-1 px-2 py-0.5 rounded-full bg-sageStroke text-surface text-[10.5px] font-medium shadow-sm whitespace-nowrap">
+              林小明
+            </div>
+          </div>
+
+          <div
+            ref={(el) => { cursorRefs.current.chen = el; }}
+            className="nodes-collab-cursor"
+            style={{ transform: 'translate3d(920px, 300px, 0)' }}
+          >
+            <svg width="16" height="18" viewBox="0 0 16 18" fill="none">
+              <path d="M1 1.5L14 9.5L7.5 11L4.5 16.5L1 1.5Z" fill="#C67B5D" stroke="#FFFDF9" strokeWidth="1.3" strokeLinejoin="round" />
+            </svg>
+            <div className="ml-3 -mt-1 px-2 py-0.5 rounded-full bg-clayStroke text-surface text-[10.5px] font-medium shadow-sm whitespace-nowrap">
+              陳冠宇
+            </div>
+          </div>
+
+          <div
+            ref={(el) => { cursorRefs.current.sarah = el; }}
+            className="nodes-collab-cursor"
+            style={{ transform: 'translate3d(640px, 500px, 0)' }}
+          >
+            <svg width="16" height="18" viewBox="0 0 16 18" fill="none">
+              <path d="M1 1.5L14 9.5L7.5 11L4.5 16.5L1 1.5Z" fill="#7C72A8" stroke="#FFFDF9" strokeWidth="1.3" strokeLinejoin="round" />
+            </svg>
+            <div className="ml-3 -mt-1 px-2 py-0.5 rounded-full bg-lavStroke text-surface text-[10.5px] font-medium shadow-sm whitespace-nowrap">
+              Sarah
             </div>
           </div>
         </div>
-      </section>
+      </div>
 
-      {/* Empty Slip Modal: Create New Study Group or Join by Code */}
-      <GroupActionModal
-        isOpen={modalSlipId !== null}
-        targetSlipId={modalSlipId}
-        onClose={() => setModalSlipId(null)}
-        onCreateGroup={onCreateGroupOnSlip}
-        onJoinGroup={onJoinGroupByCode}
-        onEnterCreatedGroup={triggerGroupEntry}
-        onGroupJoined={handleGroupJoined}
-      />
+      {/* Layer 2: Soft Center Paper Vignette to keep input crisp */}
+      <div className="fixed inset-0 nodes-center-vignette pointer-events-none z-10" />
 
-      {/* Xuan-Paper Delete Bamboo Group Confirmation Modal */}
+      {/* Layer 3: Top Minimal Header */}
+      <header
+        className="fixed top-0 left-0 right-0 h-16 px-5 sm:px-8 flex items-center justify-between z-30 pointer-events-none"
+        style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+      >
+        <div className="pointer-events-auto flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-surface/90 dark:bg-night-slate/90 border border-line dark:border-night-line flex items-center justify-center shadow-sm text-ink dark:text-ink-paper-light">
+            <NodesLogoMark />
+          </div>
+          <span className="font-semibold tracking-tight text-[16px] text-ink dark:text-ink-paper-light">
+            Nodes
+          </span>
+        </div>
+
+        <div className="pointer-events-auto">
+          <CloudSyncWidget
+            cloud={cloud}
+            darkMode={darkMode}
+            onToggleDarkMode={onToggleDarkMode}
+            onToggleCloud={onToggleCloud}
+            onTriggerCloudSync={onTriggerCloudSync}
+            onToggleDemoCollab={onToggleDemoCollab}
+            onExportBackup={onExportBackup}
+            onAuthRegister={onAuthRegister}
+            onAuthLogin={onAuthLogin}
+            onAuthGoogleLogin={onAuthGoogleLogin}
+            onAuthLogout={onAuthLogout}
+            onSaveCloudConfig={onSaveCloudConfig}
+            onTestSupabase={onTestSupabase}
+            onBindLocalFolder={onBindLocalFolder}
+            onReconnectSavedLocalFolder={onReconnectSavedLocalFolder}
+            onBindGoogleDriveOAuth={onBindGoogleDriveOAuth}
+            onBindGoogleDriveToken={onBindGoogleDriveToken}
+            onUnbindDrive={onUnbindDrive}
+            onSaveNowToDrive={onSaveNowToDrive}
+            onReloadFromDrive={onReloadFromDrive}
+          />
+        </div>
+      </header>
+
+      {/* Layer 4: Center Focal Control Bar — Room Code Input + Dropdown History + New Group Button */}
+      <main className="fixed inset-0 flex items-center justify-center px-4 sm:px-6 z-20 pointer-events-none">
+        <div className="pointer-events-auto w-full max-w-[600px]">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3">
+            {/* Room Code Input + Recent History Dropdown */}
+            <div ref={roomInputAreaRef} className="relative flex-1">
+              <div className="nodes-input-wrap flex items-center h-[52px] bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-borderStrong dark:border-night-border rounded-xl pl-3.5 pr-1.5 transition-all shadow-nodes-pill">
+                <span className="text-muted dark:text-ink-mist font-mono text-[16px] font-medium mr-2.5 select-none">
+                  #
+                </span>
+                <input
+                  ref={roomInputRef}
+                  data-lobby-room-input="true"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={roomCode}
+                  onFocus={() => setDropdownOpen(true)}
+                  onClick={() => setDropdownOpen(true)}
+                  onChange={(e) => {
+                    setRoomCode(e.target.value);
+                    setActiveIndex(-1);
+                    setDropdownOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setDropdownOpen(true);
+                      if (filteredRooms.length > 0) {
+                        setActiveIndex((prev) => (prev + 1) % filteredRooms.length);
+                      }
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      if (filteredRooms.length > 0) {
+                        setActiveIndex(
+                          (prev) => (prev - 1 + filteredRooms.length) % filteredRooms.length,
+                        );
+                      }
+                    } else if (e.key === 'Escape') {
+                      setDropdownOpen(false);
+                      setActiveIndex(-1);
+                      roomInputRef.current?.blur();
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (dropdownOpen && activeIndex >= 0 && filteredRooms[activeIndex]) {
+                        enterExistingGroup(filteredRooms[activeIndex].group);
+                      } else if (roomCode.trim()) {
+                        void handleEnterRoomByCode(roomCode);
+                      }
+                    }
+                  }}
+                  placeholder="輸入房間碼（例如：LAW-2026）"
+                  className="w-full h-full bg-transparent outline-none text-[14.5px] sm:text-[15px] text-ink dark:text-ink-paper-light placeholder:text-muted-soft dark:placeholder:text-ink-mist font-medium tracking-wide"
+                />
+                <button
+                  type="button"
+                  data-lobby-enter-btn="true"
+                  disabled={!hasRoomCodeInput || joiningRoom}
+                  onClick={() => void handleEnterRoomByCode(roomCode)}
+                  className={`shrink-0 h-9 px-3.5 rounded-lg inline-flex items-center gap-1.5 text-[13px] font-medium transition-all ${
+                    hasRoomCodeInput && !joiningRoom
+                      ? 'bg-ink dark:bg-ink-paper-light text-surface dark:text-night-ink border border-ink dark:border-ink-paper-light hover:opacity-90 cursor-pointer tactile-press'
+                      : 'bg-paper dark:bg-night-elevated text-muted-soft dark:text-ink-mist border border-line dark:border-night-line cursor-not-allowed'
+                  }`}
+                >
+                  <span>{joiningRoom ? '連線中' : '進入'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Recent Rooms Dropdown */}
+              <AnimatePresence>
+                {dropdownOpen && (
+                  <motion.div
+                    role="listbox"
+                    data-lobby-history-dropdown="true"
+                    initial={{ opacity: 0, y: -6, scale: 0.99 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -4, scale: 0.99 }}
+                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                    className="absolute left-0 right-0 mt-2 bg-surface dark:bg-night-slate border border-line dark:border-night-line rounded-xl shadow-nodes-card overflow-hidden z-40"
+                  >
+                    <div className="max-h-[272px] overflow-y-auto nodes-custom-scroll py-1.5">
+                      {filteredRooms.length === 0 ? (
+                        <div className="px-4 py-6 text-center text-[13px] text-muted dark:text-ink-mist">
+                          {visibleRecentRooms.length === 0
+                            ? '尚無近期房間紀錄，可直接輸入房間碼或新增群組'
+                            : '找不到相符的紀錄，按下「進入」即可加入該房間碼'}
+                        </div>
+                      ) : (
+                        filteredRooms.map((item, idx) => {
+                          const isActive = idx === activeIndex;
+                          const memberCount = item.group.members.length;
+                          return (
+                            <div
+                              key={item.group.id}
+                              role="option"
+                              aria-selected={isActive}
+                              data-lobby-room-row={item.group.code}
+                              onClick={() => enterExistingGroup(item.group)}
+                              className={`group flex items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer transition-colors ${
+                                isActive
+                                  ? 'bg-paper dark:bg-night-elevated'
+                                  : 'hover:bg-paper/80 dark:hover:bg-night-elevated/80'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: item.color }}
+                                />
+                                <span className="font-mono text-[13px] font-semibold text-ink dark:text-ink-paper-light shrink-0">
+                                  {item.group.code}
+                                </span>
+                                <span className="text-[13px] text-muted dark:text-ink-mist truncate">
+                                  {item.group.name}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                {memberCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-sageStroke dark:text-highlight-celadon">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-sageStroke" />
+                                    {memberCount}
+                                  </span>
+                                )}
+                                <span className="text-[11.5px] text-muted-soft dark:text-ink-mist">
+                                  {formatRelativeTime(item.lastTime)}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-hide-recent-code={item.group.code}
+                                  onClick={(e) => handleHideRecentRow(item.group.id, e)}
+                                  title="從近期紀錄移除"
+                                  aria-label={`從近期紀錄移除 ${item.group.name}`}
+                                  className="w-5 h-5 rounded-md flex items-center justify-center text-muted-soft hover:text-danger hover:bg-danger-fill dark:hover:bg-danger/20 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between px-3.5 py-2 border-t border-line/80 dark:border-night-line bg-paper/70 dark:bg-night-elevated/70 text-[12px] text-muted dark:text-ink-mist">
+                      <span className="tabular-nums">
+                        近期紀錄 · 共 {visibleRecentRooms.length} 筆
+                      </span>
+                      {visibleRecentRooms.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleClearRecentHistory}
+                          className="text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors underline-offset-2 hover:underline"
+                        >
+                          清除紀錄
+                        </button>
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
+            {/* Equal-Height Solid Charcoal New Group Button */}
+            <button
+              type="button"
+              data-lobby-new-group="true"
+              onClick={handleOpenCreateModal}
+              className="nodes-primary-pill shrink-0 h-[52px] px-5 rounded-xl text-[14.5px] font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Plus className="w-4 h-4 stroke-[2.2]" />
+              <span>新增群組</span>
+            </button>
+          </div>
+        </div>
+      </main>
+
+      {/* Layer 5: Bottom-Right Collaborator Avatars + Demo Zoom/Pause + Synced Mini-Map */}
+      <aside className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-20 flex flex-col items-end gap-2.5">
+        <div className="hidden sm:flex items-center pointer-events-none opacity-85">
+          <div className="flex -space-x-2">
+            <div className="w-7 h-7 rounded-full bg-sageStroke border-2 border-paper dark:border-night-ink text-surface text-[10.5px] font-semibold flex items-center justify-center">
+              林
+            </div>
+            <div className="w-7 h-7 rounded-full bg-clayStroke border-2 border-paper dark:border-night-ink text-surface text-[10.5px] font-semibold flex items-center justify-center">
+              陳
+            </div>
+            <div className="w-7 h-7 rounded-full bg-lavStroke border-2 border-paper dark:border-night-ink text-surface text-[10.5px] font-semibold flex items-center justify-center">
+              S
+            </div>
+            <div className="w-7 h-7 rounded-full bg-paper dark:bg-night-elevated border border-borderStrong dark:border-night-border text-muted dark:text-ink-mist text-[10px] font-mono font-semibold flex items-center justify-center">
+              +3
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 px-2 py-1 rounded-full bg-surface/90 dark:bg-night-slate/90 border border-line dark:border-night-line shadow-sm text-[12px] text-muted dark:text-ink-mist">
+          <button
+            type="button"
+            title="縮小背景"
+            aria-label="縮小背景"
+            onClick={() => setBgZoom((z) => Math.max(70, z - 10))}
+            className="w-6 h-6 rounded-full hover:bg-paper dark:hover:bg-night-elevated hover:text-ink dark:hover:text-ink-paper-light flex items-center justify-center transition-colors"
+          >
+            −
+          </button>
+          <span className="font-mono tabular-nums w-11 text-center text-[11.5px] text-ink dark:text-ink-paper-light select-none">
+            {bgZoom}%
+          </span>
+          <button
+            type="button"
+            title="放大背景"
+            aria-label="放大背景"
+            onClick={() => setBgZoom((z) => Math.min(130, z + 10))}
+            className="w-6 h-6 rounded-full hover:bg-paper dark:hover:bg-night-elevated hover:text-ink dark:hover:text-ink-paper-light flex items-center justify-center transition-colors"
+          >
+            +
+          </button>
+          <span className="w-px h-3.5 bg-line dark:bg-night-line mx-0.5" />
+          <button
+            type="button"
+            title={isPlaying ? '暫停背景動畫' : '播放背景動畫'}
+            aria-label={isPlaying ? '暫停背景動畫' : '播放背景動畫'}
+            onClick={() => setIsPlaying((p) => !p)}
+            className="w-6 h-6 rounded-full hover:bg-paper dark:hover:bg-night-elevated hover:text-ink dark:hover:text-ink-paper-light flex items-center justify-center transition-colors"
+          >
+            {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+          </button>
+        </div>
+
+        {/* Synced Mini-Map */}
+        <div className="hidden sm:block w-[124px] h-[72px] rounded-xl bg-surface/85 dark:bg-night-slate/85 border border-line dark:border-night-line p-1.5 shadow-sm pointer-events-none opacity-90">
+          <svg className="w-full h-full" viewBox="0 0 1280 760">
+            <path ref={(el) => { miniMapRefs.current.e1 = el; }} d="M 556 380 C 482 380, 456 226, 376 226" stroke="#5E8E78" strokeWidth="10" fill="none" opacity="0" />
+            <path ref={(el) => { miniMapRefs.current.e2 = el; }} d="M 556 380 C 478 380, 452 542, 376 542" stroke="#5C81A8" strokeWidth="10" fill="none" opacity="0" />
+            <path ref={(el) => { miniMapRefs.current.e3 = el; }} d="M 724 380 C 798 380, 824 220, 904 220" stroke="#C67B5D" strokeWidth="10" fill="none" opacity="0" />
+            <path ref={(el) => { miniMapRefs.current.e4 = el; }} d="M 724 380 C 802 380, 828 544, 904 544" stroke="#7C72A8" strokeWidth="10" fill="none" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.root = el; }} x="552" y="348" width="176" height="64" rx="18" fill="#FCF0CE" stroke="#D6A848" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.research = el; }} x="266" y="196" width="120" height="58" rx="14" fill="#E6F2EC" stroke="#5E8E78" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.design = el; }} x="266" y="512" width="120" height="58" rx="14" fill="#E7EEF6" stroke="#5C81A8" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.feature = el; }} x="894" y="190" width="120" height="58" rx="14" fill="#F9EBE5" stroke="#C67B5D" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.tech = el; }} x="894" y="514" width="120" height="58" rx="14" fill="#ECE9F6" stroke="#7C72A8" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.insight = el; }} x="86" y="150" width="110" height="50" rx="12" fill="#FFFDF9" stroke="#5E8E78" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.collab = el; }} x="1074" y="144" width="110" height="48" rx="12" fill="#FFFDF9" stroke="#C67B5D" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.canvas = el; }} x="1074" y="252" width="110" height="48" rx="12" fill="#FFFDF9" stroke="#C67B5D" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.flow = el; }} x="86" y="570" width="110" height="48" rx="12" fill="#FFFDF9" stroke="#5C81A8" strokeWidth="10" opacity="0" />
+            <rect ref={(el) => { miniMapRefs.current.sync = el; }} x="1074" y="570" width="110" height="48" rx="12" fill="#FFFDF9" stroke="#7C72A8" strokeWidth="10" opacity="0" />
+          </svg>
+        </div>
+      </aside>
+
+      {/* Modal: Create New Study Group */}
       <AnimatePresence>
-        {pendingDeleteGroup && (
+        {createOpen && (
           <motion.div
-            key="delete-group-backdrop"
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-night-ink/35 dark:bg-night-ink/65 backdrop-blur-[4px]"
+            key="create-group-backdrop"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-            onClick={(event) => {
-              if (event.target === event.currentTarget) {
-                setPendingDeleteGroup(null);
-              }
+            transition={{ duration: 0.18 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setCreateOpen(false);
             }}
+            className="fixed inset-0 bg-ink/25 dark:bg-night-ink/70 backdrop-blur-[2px] flex items-center justify-center p-4 z-50"
           >
             <motion.div
-              role="alertdialog"
+              role="dialog"
               aria-modal="true"
-              aria-labelledby="delete-group-title"
-              aria-describedby="delete-group-desc"
-              className="w-full max-w-[380px] rounded-2xl bg-xuan-elevated dark:bg-night-slate border border-ink-deep/10 dark:border-ink-paper-light/15 shadow-xuan-float p-5 sm:p-6 space-y-4"
-              initial={{
-                opacity: 0,
-                scale: reduceMotion ? 1 : 0.95,
-                y: reduceMotion ? 0 : 8,
-              }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{
-                opacity: 0,
-                scale: reduceMotion ? 1 : 0.96,
-                y: reduceMotion ? 0 : 6,
-              }}
-              transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+              aria-labelledby="create-group-modal-title"
+              initial={{ opacity: 0, y: 10, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.97 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full max-w-[400px] bg-surface dark:bg-night-slate border border-line dark:border-night-line rounded-2xl p-6 shadow-nodes-modal"
             >
-              <div className="flex items-start gap-3">
-                <span className="shrink-0 inline-flex items-center justify-center w-10 h-10 rounded-xl bg-cinnabar/10 dark:bg-cinnabar-soft/15 border border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft">
-                  <Trash2 className="w-4 h-4" />
-                </span>
-                <div className="min-w-0 flex-1 space-y-1">
-                  <h2
-                    id="delete-group-title"
-                    className="font-kaiti text-lg font-medium text-ink-deep dark:text-ink-paper-light"
-                  >
-                    刪除竹簡群組
-                  </h2>
-                  <p
-                    id="delete-group-desc"
-                    className="text-xs sm:text-sm text-ink-wash dark:text-ink-mist leading-relaxed"
-                  >
-                    確定要刪除「
-                    <span className="font-kaiti font-semibold text-ink-deep dark:text-ink-paper-light">
-                      {pendingDeleteGroup.name}
-                    </span>
-                    」嗎？此群組內的{' '}
-                    <span className="font-mono tabular-nums font-medium text-ink-deep dark:text-ink-paper-light">
-                      {pendingDeleteGroup.subjects.length}
-                    </span>{' '}
-                    個科目心智圖將一併移除，且無法復原。
-                  </p>
-                </div>
+              <div className="flex items-center justify-between mb-5">
+                <h3
+                  id="create-group-modal-title"
+                  className="text-[17px] font-semibold text-ink dark:text-ink-paper-light"
+                >
+                  建立新群組
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(false)}
+                  aria-label="關閉建立新群組"
+                  className="w-8 h-8 rounded-lg hover:bg-paper dark:hover:bg-night-elevated flex items-center justify-center text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setPendingDeleteGroup(null)}
-                  className="min-h-[40px] px-4 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 bg-xuan-paper/85 dark:bg-night-elevated text-sm font-medium text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-ink transition-colors duration-150 tactile-press cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmDeleteGroup}
-                  className="min-h-[40px] px-4 py-2 rounded-xl bg-cinnabar dark:bg-cinnabar-soft text-xuan-elevated text-sm font-medium hover:opacity-90 transition-opacity duration-150 tactile-press cursor-pointer"
-                >
-                  確認刪除
-                </button>
-              </div>
+              <form onSubmit={handleCreateSubmit} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="nodes-new-group-name"
+                    className="block text-[13px] font-medium text-ink dark:text-ink-paper-light mb-1.5"
+                  >
+                    群組名稱
+                  </label>
+                  <input
+                    ref={createNameInputRef}
+                    id="nodes-new-group-name"
+                    type="text"
+                    required
+                    maxLength={24}
+                    value={newGroupName}
+                    onChange={(e) => setNewGroupName(e.target.value)}
+                    placeholder="例如：Q4 品牌重塑討論"
+                    className="w-full h-11 px-3.5 rounded-xl bg-paper/60 dark:bg-night-ink border border-borderStrong dark:border-night-border text-[14px] text-ink dark:text-ink-paper-light outline-none focus:border-ink dark:focus:border-rootStroke focus:bg-surface dark:focus:bg-night-elevated transition-colors"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-[13px] font-medium text-ink dark:text-ink-paper-light mb-2">
+                    幾何主題色
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {GROUP_THEME_COLORS.slice(0, 4).map((swatch) => {
+                      const active = selectedColor === swatch.hex;
+                      return (
+                        <button
+                          key={swatch.hex}
+                          type="button"
+                          title={swatch.name}
+                          aria-label={swatch.name}
+                          onClick={() => setSelectedColor(swatch.hex)}
+                          style={{ backgroundColor: swatch.hex }}
+                          className={`w-8 h-8 rounded-full transition-all ${
+                            active
+                              ? 'ring-2 ring-offset-2 ring-ink dark:ring-ink-paper-light ring-offset-surface dark:ring-offset-night-slate scale-105'
+                              : 'ring-2 ring-offset-2 ring-transparent ring-offset-surface dark:ring-offset-night-slate hover:scale-105'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="nodes-generated-room-code"
+                    className="block text-[13px] font-medium text-ink dark:text-ink-paper-light mb-1.5"
+                  >
+                    房間碼
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="nodes-generated-room-code"
+                      type="text"
+                      readOnly
+                      value={generatedCode}
+                      className="flex-1 h-11 px-3.5 rounded-xl bg-paper dark:bg-night-ink border border-line dark:border-night-line font-mono text-[14.5px] font-medium text-ink dark:text-ink-paper-light outline-none"
+                    />
+                    <button
+                      type="button"
+                      title="重新產生房間碼"
+                      aria-label="重新產生房間碼"
+                      onClick={() => setGeneratedCode(generateNodesRoomCode())}
+                      className="w-11 h-11 rounded-xl bg-surface dark:bg-night-elevated border border-borderStrong dark:border-night-border hover:border-ink dark:hover:border-ink-paper-light text-ink dark:text-ink-paper-light flex items-center justify-center transition-colors tactile-press"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="pt-2 flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setCreateOpen(false)}
+                    className="flex-1 h-11 rounded-xl bg-paper dark:bg-night-elevated border border-borderStrong dark:border-night-border text-[14px] font-medium text-ink dark:text-ink-paper-light hover:opacity-90 transition-opacity"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="nodes-primary-pill flex-1 h-11 rounded-xl text-[14px] font-medium"
+                  >
+                    建立並加入
+                  </button>
+                </div>
+              </form>
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
-    </main>
+
+      {/* Lightweight Toast */}
+      <AnimatePresence>
+        {toastMsg && (
+          <motion.div
+            key="lobby-toast"
+            role="status"
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.18 }}
+            className="fixed top-20 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full bg-ink dark:bg-ink-paper-light text-surface dark:text-night-ink text-[13px] font-medium shadow-lg z-50 whitespace-nowrap"
+          >
+            {toastMsg}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
   );
 };
 

@@ -13,18 +13,20 @@ import {
   Link2,
   LogIn,
   LogOut,
+  Moon,
   RefreshCw,
   Save,
   Settings2,
   Sparkles,
+  Sun,
   UserPlus,
   Users,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
-import { SHUIMO_CLOUD_URL } from '../assets/v2';
 import { APP_COPY } from '../data/mockData';
+import { NodesLogoMark } from './NodesIcons';
 import {
   getBuildGoogleClientIdStatus,
   isValidGoogleClientId,
@@ -47,6 +49,8 @@ import type {
 
 export interface CloudSyncWidgetProps {
   readonly cloud: CloudSyncState;
+  readonly darkMode?: boolean;
+  readonly onToggleDarkMode?: () => void;
   readonly onToggleCloud: () => void;
   readonly onTriggerCloudSync: () => void;
   readonly onToggleDemoCollab: () => void;
@@ -134,6 +138,8 @@ const GoogleBrandMark: React.FC = () => (
 
 export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   cloud,
+  darkMode = false,
+  onToggleDarkMode,
   onTriggerCloudSync,
   onAuthRegister,
   onAuthLogin,
@@ -541,48 +547,75 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     }, 2000);
   };
 
-  const avatarInitial = (drive.userName || drive.userEmail || '書').charAt(0).toUpperCase();
+  const activeProfileName =
+    cloud.user?.displayName || drive.userName || (drive.userEmail ? drive.userEmail.split('@')[0] : '');
+  const activeProfileAvatar = cloud.user?.avatarUrl || drive.userAvatar || '';
+  const isSignedInAny = Boolean(cloud.user || drive.connected || hasRememberedGoogleUser);
+  const avatarInitial = (activeProfileName || drive.userEmail || 'U').charAt(0).toUpperCase();
 
   return (
     <>
-      {/* Zero-text hand-painted Shuimo ink-wash drifting cloud trigger (blends natively into Xuan paper & night study) */}
+      {/* Nodes Top-Right Capsule Trigger: Login pill when signed out, avatar + name pill when signed in */}
       <button
         type="button"
+        data-cloud-trigger="true"
         onClick={() => setIsOpen(true)}
         aria-label={statusAriaLabel}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
-        className={`group relative inline-flex items-center justify-center min-w-[74px] min-h-[48px] p-1 rounded-2xl inkstone-trigger focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-radiant/70 cursor-pointer ${className}`}
+        className={`nodes-soft-pill inline-flex items-center justify-center gap-2 h-10 rounded-full border border-borderStrong/80 dark:border-night-border text-[13.5px] font-medium text-ink dark:text-ink-paper-light focus:outline-none focus-visible:ring-2 focus-visible:ring-rootStroke/70 cursor-pointer ${
+          isSignedInAny ? 'pl-1.5 pr-3.5' : 'px-4'
+        } ${className}`}
       >
-        <span className="relative inline-flex items-center justify-center">
-          <img
-            src={SHUIMO_CLOUD_URL}
-            alt=""
-            aria-hidden="true"
-            draggable={false}
-            loading="eager"
-            className="relative z-10 w-[86px] sm:w-[100px] lg:w-[112px] h-auto object-contain opacity-90 group-hover:opacity-100 mix-blend-multiply dark:mix-blend-normal dark:invert dark:brightness-90 dark:contrast-95 transition-opacity duration-200 select-none pointer-events-none"
-          />
-
-          {(isPersonalDriveActive || isCollabLoggedIn || isGoogleExpired) && (
+        {isSignedInAny ? (
+          <>
+            {activeProfileAvatar ? (
+              <img
+                src={activeProfileAvatar}
+                alt=""
+                aria-hidden="true"
+                referrerPolicy="no-referrer"
+                className="w-6 h-6 rounded-full object-cover border border-line dark:border-night-border shrink-0 bg-surface"
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="w-6 h-6 rounded-full bg-sageStroke text-surface text-[11px] font-semibold flex items-center justify-center shrink-0"
+              >
+                {avatarInitial}
+              </span>
+            )}
+            <span className="max-w-[96px] truncate">
+              {activeProfileName || '帳號'}
+            </span>
             <span
               aria-hidden="true"
-              className={`absolute bottom-1 right-2.5 z-20 w-2 h-2 rounded-full ring-2 ring-xuan-paper/80 dark:ring-night-ink/80 transition-opacity duration-200 ${triggerDotClass}`}
+              className={`w-2 h-2 rounded-full shrink-0 ${triggerDotClass}`}
             />
-          )}
-        </span>
+          </>
+        ) : (
+          <>
+            <span>登入</span>
+            {(Boolean(cloud.supabaseUrl.trim()) || aiReady) && (
+              <span
+                aria-hidden="true"
+                className={`w-2 h-2 rounded-full shrink-0 ${triggerDotClass}`}
+              />
+            )}
+          </>
+        )}
       </button>
 
-      {/* Streamlined 3-Tab Settings Modal: Google Cloud Sync | Supabase Collab | Universal AI API */}
+      {/* Nodes Unified 3-Tab Settings Modal: Google Cloud Backup | Supabase Collab | Universal AI API */}
       <AnimatePresence>
         {isOpen && (
           <motion.div
             key="cloud-sync-backdrop"
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-night-ink/35 dark:bg-night-ink/65 backdrop-blur-[4px]"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-ink/25 dark:bg-night-ink/70 backdrop-blur-[3px]"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             onClick={(event) => {
               if (event.target === event.currentTarget && !authLoading && !driveBusy) {
                 setIsOpen(false);
@@ -593,25 +626,25 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
               role="dialog"
               aria-modal="true"
               aria-labelledby="cloud-sync-modal-title"
-              className="relative w-full max-w-[500px] max-h-[88dvh] flex flex-col rounded-2xl bg-xuan-elevated dark:bg-night-slate border border-ink-deep/10 dark:border-ink-paper-light/15 shadow-xuan-float overflow-hidden"
+              className="relative w-full max-w-[500px] max-h-[88dvh] flex flex-col rounded-2xl bg-surface dark:bg-night-slate border border-line dark:border-night-line shadow-nodes-modal overflow-hidden"
               initial={{
                 opacity: 0,
-                scale: reduceMotion ? 1 : 0.95,
+                scale: reduceMotion ? 1 : 0.96,
                 y: reduceMotion ? 0 : 10,
               }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{
                 opacity: 0,
-                scale: reduceMotion ? 1 : 0.96,
+                scale: reduceMotion ? 1 : 0.97,
                 y: reduceMotion ? 0 : 6,
               }}
-              transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             >
               {/* Subtle syncing shimmer bar */}
-              <div className="h-1 w-full bg-xuan-warm/80 dark:bg-night-elevated overflow-hidden shrink-0">
+              <div className="h-1 w-full bg-paper dark:bg-night-elevated overflow-hidden shrink-0">
                 {(isSyncing || authLoading) && (
                   <motion.div
-                    className="h-full w-1/2 bg-gradient-to-r from-transparent via-gold-radiant to-mineral-cyan"
+                    className="h-full w-1/2 bg-gradient-to-r from-transparent via-rootStroke to-sageStroke"
                     initial={{ transform: 'translate3d(-100%, 0, 0)' }}
                     animate={
                       reduceMotion
@@ -632,47 +665,65 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                 )}
               </div>
 
-              <div className="p-5 space-y-4 overflow-y-auto overscroll-contain">
-                {/* Clean Header */}
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+              <div className="p-5 space-y-4 overflow-y-auto overscroll-contain nodes-custom-scroll">
+                {/* Clean Nodes Header + Integrated Dark Mode Toggle */}
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span className="w-7 h-7 rounded-lg bg-paper dark:bg-night-elevated border border-line dark:border-night-border flex items-center justify-center text-ink dark:text-ink-paper-light shrink-0">
+                      <NodesLogoMark className="w-4 h-4" />
+                    </span>
                     <h2
                       id="cloud-sync-modal-title"
-                      className="font-kaiti text-lg sm:text-xl font-semibold tracking-wide text-ink-deep dark:text-ink-paper-light"
+                      className="text-base sm:text-[17px] font-semibold tracking-tight text-ink dark:text-ink-paper-light"
                     >
-                      青雲書庫
+                      Nodes 帳號與雲端
                     </h2>
                     <span
                       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${
                         isPersonalDriveActive || isCollabLoggedIn
-                          ? 'bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border-pine-jade/30'
+                          ? 'bg-sageFill dark:bg-sageStroke/20 text-sageStroke dark:text-highlight-celadon border-sageStroke/30'
                           : isGoogleExpired
-                            ? 'bg-gold-radiant/15 text-gold-deep dark:text-gold-glow border-gold-radiant/40'
-                            : 'bg-xuan-warm dark:bg-night-elevated text-ink-wash dark:text-ink-mist border-ink-deep/10 dark:border-ink-paper-light/10'
+                            ? 'bg-rootFill dark:bg-rootStroke/20 text-gold-deep dark:text-rootFill border-rootStroke/40'
+                            : 'bg-paper dark:bg-night-elevated text-muted dark:text-ink-mist border-line dark:border-night-line'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
                           isPersonalDriveActive || isCollabLoggedIn
-                            ? 'bg-pine-jade'
+                            ? 'bg-sageStroke'
                             : isGoogleExpired
-                              ? 'bg-gold-radiant'
-                              : 'bg-ink-mist'
+                              ? 'bg-rootStroke'
+                              : 'bg-muted-soft'
                         }`}
                       />
                       {statusBadgeText}
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setIsOpen(false)}
-                    disabled={authLoading || driveBusy}
-                    aria-label="關閉視窗"
-                    className="shrink-0 inline-flex items-center justify-center w-9 h-9 -mr-1 rounded-xl text-ink-wash dark:text-ink-paper-light/70 hover:bg-xuan-warm dark:hover:bg-night-elevated hover:text-ink-deep dark:hover:text-ink-paper-light transition-colors duration-150 tactile-press"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onToggleDarkMode && (
+                      <button
+                        type="button"
+                        data-theme-toggle="true"
+                        onClick={onToggleDarkMode}
+                        title={darkMode ? '切換暖紙淺色模式' : '切換深炭夜讀模式'}
+                        aria-label={darkMode ? '切換暖紙淺色模式' : '切換深炭夜讀模式'}
+                        className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-paper dark:bg-night-elevated border border-line dark:border-night-border text-muted dark:text-ink-paper-light hover:text-ink dark:hover:text-surface transition-colors duration-150 tactile-press"
+                      >
+                        {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setIsOpen(false)}
+                      disabled={authLoading || driveBusy}
+                      aria-label="關閉視窗"
+                      className="inline-flex items-center justify-center w-9 h-9 -mr-1 rounded-xl text-muted dark:text-ink-paper-light/70 hover:bg-paper dark:hover:bg-night-elevated hover:text-ink dark:hover:text-ink-paper-light transition-colors duration-150 tactile-press"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* 3 Direct Equal Tabs */}

@@ -39,9 +39,15 @@ export interface RelationEdgeLayerProps {
 }
 
 const DEFAULT_INK_HEX = INK_TEXT_COLORS[0].hex;
+const LEGACY_INK_HEX = '#1E1D1B';
 const SVG_HALF_EXTENT = 3000;
 const SVG_EXTENT = SVG_HALF_EXTENT * 2;
 const DRAG_THRESHOLD_PX = 4;
+
+function isDefaultInkColor(color: string): boolean {
+  const upper = color.toUpperCase();
+  return upper === DEFAULT_INK_HEX.toUpperCase() || upper === LEGACY_INK_HEX;
+}
 
 interface ActiveRelationDrag {
   readonly kind: 'curve' | 'label';
@@ -317,33 +323,29 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
         }}
         className="absolute overflow-visible pointer-events-none z-[12]"
       >
-        {/* Parent-to-child tapered-feeling ink Bezier curves */}
+        {/* Parent-to-child smooth Nodes connector curves */}
         {branchEdges.map((edge) => (
           <g key={edge.id}>
-            {/* Soft ink-wash aura under-stroke for calligraphic depth */}
+            {edge.isHighlighted && (
+              <path
+                d={edge.path}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={5.5}
+                strokeLinecap="round"
+                className="text-rootStroke/25 dark:text-rootStroke/20"
+              />
+            )}
             <path
               d={edge.path}
               fill="none"
               stroke="currentColor"
-              strokeWidth={edge.isHighlighted ? 6 : 4.5}
+              strokeWidth={edge.isHighlighted ? 2.4 : 1.9}
               strokeLinecap="round"
               className={
                 edge.isHighlighted
-                  ? 'text-gold-radiant/25 dark:text-gold-radiant/20'
-                  : 'text-bamboo-deep/15 dark:text-bamboo-mid/15'
-              }
-            />
-            {/* Crisp bamboo-ink main branch stroke */}
-            <path
-              d={edge.path}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={edge.isHighlighted ? 2.6 : 2.1}
-              strokeLinecap="round"
-              className={
-                edge.isHighlighted
-                  ? 'text-gold-deep dark:text-gold-radiant'
-                  : 'text-bamboo-deep/65 dark:text-bamboo-mid/60'
+                  ? 'text-rootStroke dark:text-gold-radiant'
+                  : 'text-borderStrong dark:text-night-border'
               }
             />
           </g>
@@ -356,14 +358,14 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
               selectedRelationId === relation.id || editingRelationId === relation.id;
             const isHovered = hoveredRelationId === relation.id;
             const isDraggingCurve = draggingKey === `curve:${relation.id}`;
-            const useThemeInk = relation.color === DEFAULT_INK_HEX;
+            const useThemeInk = isDefaultInkColor(relation.color);
             const strokeColor = useThemeInk ? 'currentColor' : relation.color;
             const showBendHandle = interactive && (isSelected || isHovered || isDraggingCurve);
 
             return (
               <g
                 key={relation.id}
-                className={useThemeInk ? 'text-ink-deep dark:text-ink-paper-light' : undefined}
+                className={useThemeInk ? 'text-ink dark:text-ink-paper-light' : undefined}
                 onPointerEnter={() => setHoveredRelationId(relation.id)}
                 onPointerLeave={() => {
                   if (!isDraggingCurve) {
@@ -419,25 +421,25 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   />
                 )}
 
-                {/* Calligraphic dashed relation arc */}
+                {/* Clean dashed relation arc */}
                 <path
                   d={geom.path}
                   fill="none"
                   stroke={strokeColor}
-                  strokeWidth={isSelected || isDraggingCurve ? 2.6 : 2}
+                  strokeWidth={isSelected || isDraggingCurve ? 2.5 : 2}
                   strokeDasharray="7 5"
                   strokeLinecap="round"
                   opacity={isSelected || isDraggingCurve ? 0.98 : 0.85}
                 />
 
-                {/* Crisp border anchor beads where a relation connects to a mounted painting frame */}
+                {/* Crisp border anchor beads where a relation connects to an image card */}
                 {sourceIsImage && (
                   <circle
                     cx={geom.startX}
                     cy={geom.startY}
                     r={4}
                     fill={strokeColor}
-                    stroke="var(--xuan-elevated)"
+                    stroke="var(--nodes-surface)"
                     strokeWidth={1.6}
                     opacity={0.95}
                   />
@@ -448,7 +450,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                     cy={geom.endY}
                     r={4}
                     fill={strokeColor}
-                    stroke="var(--xuan-elevated)"
+                    stroke="var(--nodes-surface)"
                     strokeWidth={1.6}
                     opacity={0.95}
                   />
@@ -489,7 +491,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   <circle r={13} fill="transparent" />
                   <circle
                     r={isDraggingCurve ? 7.5 : 6.2}
-                    fill="var(--xuan-elevated)"
+                    fill="var(--nodes-surface)"
                     stroke={strokeColor}
                     strokeWidth={2.2}
                   />
@@ -501,7 +503,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
         })}
       </svg>
 
-      {/* Interactive Independently Draggable Regular Script Relation Labels */}
+      {/* Interactive Independently Draggable Relation Labels */}
       <div className="absolute left-0 top-0 pointer-events-none z-[26]">
         {relationGeometries.map(({ relation, geom }) => {
           const isEditing = editingRelationId === relation.id;
@@ -509,7 +511,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
           const isDraggingLabel = draggingKey === `label:${relation.id}`;
           const isPlaceholder =
             !relation.label || relation.label === APP_COPY.defaultRelationLabel;
-          const useThemeInk = relation.color === DEFAULT_INK_HEX;
+          const useThemeInk = isDefaultInkColor(relation.color);
 
           return (
             <div
@@ -554,8 +556,8 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
               <div
                 className={`group relative flex items-center gap-1 rounded-full px-2.5 py-1 border backdrop-blur-sm transition-[border-color,box-shadow,background-color] duration-150 ${
                   isSelected || isEditing || isDraggingLabel
-                    ? 'bg-xuan-elevated dark:bg-night-elevated border-cinnabar/70 dark:border-cinnabar-soft/75 shadow-xuan-float ring-2 ring-cinnabar/20'
-                    : 'bg-xuan-elevated/95 dark:bg-night-slate/95 border-bamboo-deep/30 dark:border-bamboo-mid/35 shadow-xuan-whisper hover:border-cinnabar/55 dark:hover:border-cinnabar-soft/60'
+                    ? 'bg-surface dark:bg-night-elevated border-rootStroke shadow-nodes-pill ring-2 ring-rootStroke/25'
+                    : 'bg-surface/95 dark:bg-night-slate/95 border-line dark:border-night-border shadow-xuan-whisper hover:border-borderStrong dark:hover:border-ink-mist/60'
                 } ${
                   isEditing
                     ? ''
@@ -567,7 +569,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                 {!isEditing && interactive && (
                   <GripVertical
                     aria-hidden="true"
-                    className="w-3 h-3 shrink-0 text-ink-mist/65 group-hover:text-ink-wash dark:group-hover:text-ink-paper-light/80 transition-colors duration-150"
+                    className="w-3 h-3 shrink-0 text-muted-soft/75 group-hover:text-muted dark:group-hover:text-ink-paper-light/80 transition-colors duration-150"
                   />
                 )}
 
@@ -588,7 +590,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                         onFinishEditRelation();
                       }
                     }}
-                    className="font-kaiti text-base bg-transparent outline-none text-center min-w-[112px] max-w-[220px] text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist"
+                    className="text-sm bg-transparent outline-none text-center min-w-[112px] max-w-[220px] text-ink dark:text-ink-paper-light placeholder:text-muted-soft"
                     aria-label="編輯關聯說明"
                   />
                 ) : (
@@ -602,11 +604,11 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                         ? { color: relation.color }
                         : undefined
                     }
-                    className={`font-kaiti text-sm leading-snug whitespace-nowrap max-w-[230px] truncate pr-0.5 select-none ${
+                    className={`text-xs font-medium leading-snug whitespace-nowrap max-w-[230px] truncate pr-0.5 select-none ${
                       isPlaceholder
-                        ? 'text-ink-mist dark:text-ink-mist'
+                        ? 'text-muted-soft dark:text-ink-mist'
                         : useThemeInk
-                          ? 'text-ink-deep dark:text-ink-paper-light'
+                          ? 'text-ink dark:text-ink-paper-light'
                           : ''
                     }`}
                     title="點擊編輯文字，按住拖曳可自由移動說明位置"
@@ -626,7 +628,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                     }}
                     aria-label="刪除此關聯線"
                     title="刪除此關聯線"
-                    className={`absolute -top-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center bg-xuan-elevated dark:bg-night-elevated border border-bamboo-deep/30 text-ink-mist hover:text-xuan-elevated hover:bg-cinnabar dark:hover:bg-cinnabar-soft shadow-sm transition-[opacity,background-color,color] duration-150 tactile-press ${
+                    className={`absolute -top-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center bg-surface dark:bg-night-elevated border border-line dark:border-night-border text-muted hover:text-surface hover:bg-danger dark:hover:bg-danger-soft shadow-sm transition-[opacity,background-color,color] duration-150 tactile-press ${
                       isSelected
                         ? 'opacity-100 pointer-events-auto'
                         : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto'

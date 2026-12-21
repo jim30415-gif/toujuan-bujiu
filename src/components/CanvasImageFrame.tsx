@@ -344,62 +344,44 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
         onPointerMove={handleFramePointerMove}
         onPointerUp={handleFramePointerUp}
         onPointerCancel={handleFramePointerUp}
-        className={`relative z-10 m-0 mounted-canvas-frame rounded-lg p-3 pb-2.5 transition-[box-shadow,border-color] duration-150 ${
+        className={`relative z-10 m-0 bg-surface dark:bg-night-slate border border-line dark:border-night-border rounded-2xl p-3 pb-2.5 shadow-canvas-frame transition-[box-shadow,border-color] duration-150 ${
           isConnectSource
-            ? 'ring-4 ring-mineral-cyan/45 border-mineral-cyan dark:border-mineral-cyan-soft shadow-xuan-float'
+            ? 'ring-4 ring-blueStroke/40 border-blueStroke dark:border-mineral-cyan-soft shadow-nodes-card'
             : isConnectMode
-              ? 'hover:ring-2 hover:ring-mineral-cyan/50'
+              ? 'hover:ring-2 hover:ring-blueStroke/45'
               : isSelected || isResizing
-                ? 'ring-2 ring-gold-radiant/80 dark:ring-gold-radiant/75'
-                : 'hover:ring-1 hover:ring-bamboo-deep/45 dark:hover:ring-bamboo-mid/45'
+                ? 'ring-2 ring-rootStroke/80 border-rootStroke shadow-nodes-card'
+                : 'hover:border-borderStrong dark:hover:border-night-border'
         } ${frameCursorClass}`}
       >
         {/* Connect Source Indicator Badge */}
         {isConnectSource && (
-          <span className="pointer-events-none absolute -top-3.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full bg-mineral-cyan text-xuan-elevated text-[11px] font-sans tracking-wide whitespace-nowrap shadow-sm">
+          <span className="pointer-events-none absolute -top-3.5 left-1/2 -translate-x-1/2 z-30 px-2.5 py-0.5 rounded-full bg-blueStroke text-surface text-[11px] font-medium tracking-wide whitespace-nowrap shadow-sm">
             關聯起點
           </span>
         )}
 
-        {/* Traditional silk-brocade corner mounting accents */}
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute top-1.5 left-1.5 w-2.5 h-2.5 border-t-2 border-l-2 border-bamboo-deep/55 dark:border-bamboo-mid/55"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute top-1.5 right-1.5 w-2.5 h-2.5 border-t-2 border-r-2 border-bamboo-deep/55 dark:border-bamboo-mid/55"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-1.5 left-1.5 w-2.5 h-2.5 border-b-2 border-l-2 border-bamboo-deep/55 dark:border-bamboo-mid/55"
-        />
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute bottom-1.5 right-1.5 w-2.5 h-2.5 border-b-2 border-r-2 border-bamboo-deep/55 dark:border-bamboo-mid/55"
-        />
-
-        {/* Inner matted painting viewport */}
+        {/* Inner rounded image viewport */}
         <div
           style={{ width: item.width, height: item.height }}
-          className="relative overflow-hidden rounded-[3px] bg-xuan-paper dark:bg-night-ink border border-bamboo-deep/35 dark:border-bamboo-mid/30 shadow-inner"
+          className="relative overflow-hidden rounded-xl bg-paper dark:bg-night-ink border border-line/70 dark:border-night-line"
         >
           <img
             src={item.src}
-            alt={item.caption || '裱裝畫作'}
+            alt={item.caption || '畫布圖片'}
             draggable={false}
             className="w-full h-full object-cover block pointer-events-none"
           />
 
           {/* Live dimension indicator while actively resizing */}
           {isResizing && (
-            <span className="pointer-events-none absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-full bg-ink-deep/85 text-xuan-elevated font-mono text-[11px] tabular-nums shadow-sm">
+            <span className="pointer-events-none absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-ink/85 text-surface font-mono text-[11px] tabular-nums shadow-sm">
               {item.width} × {item.height}
             </span>
           )}
         </div>
 
-        {/* Editable Regular Script calligraphy caption underneath the painting */}
+        {/* Editable caption underneath the image */}
         <figcaption
           className="mt-2 px-1 text-center"
           onPointerDown={(e) => {
@@ -411,7 +393,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
               ref={captionInputRef}
               type="text"
               value={captionDraft}
-              placeholder="輸入畫框題跋⋯"
+              placeholder="輸入圖片標題⋯"
               onChange={(e) => setCaptionDraft(e.target.value)}
               onBlur={commitCaption}
               onKeyDown={(e) => {
@@ -425,8 +407,8 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
                   setIsEditingCaption(false);
                 }
               }}
-              className="font-kaiti text-base w-full bg-xuan-paper/80 dark:bg-night-ink/70 rounded px-1.5 py-0.5 text-center text-ink-deep dark:text-ink-paper-light outline-none border border-bamboo-deep/35 dark:border-bamboo-mid/35"
-              aria-label="編輯畫框題跋"
+              className="text-sm w-full bg-paper dark:bg-night-ink/80 rounded-lg px-2 py-0.5 text-center text-ink dark:text-ink-paper-light outline-none border border-borderStrong dark:border-night-border"
+              aria-label="編輯圖片標題"
             />
           ) : (
             <button
@@ -438,14 +420,14 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
                 onSelect(item.id);
                 setIsEditingCaption(true);
               }}
-              className={`font-kaiti text-sm leading-snug tracking-wide w-full truncate px-1 py-0.5 rounded transition-colors duration-150 ${
+              className={`text-xs font-medium leading-snug w-full truncate px-1 py-0.5 rounded-lg transition-colors duration-150 ${
                 item.caption
-                  ? 'text-ink-wash dark:text-bamboo-light hover:text-ink-deep dark:hover:text-ink-paper-light'
-                  : 'text-ink-mist/80 hover:text-ink-wash dark:hover:text-bamboo-light'
+                  ? 'text-muted dark:text-ink-paper-light/85 hover:text-ink dark:hover:text-ink-paper-light'
+                  : 'text-muted-soft hover:text-muted dark:hover:text-ink-paper-light'
               }`}
-              title={isConnectMode ? '點擊畫框建立關聯線' : '點擊編輯題跋'}
+              title={isConnectMode ? '點擊圖片建立關聯線' : '點擊編輯圖片標題'}
             >
-              {item.caption || (isSelected ? '點擊撰寫題跋⋯' : '無題墨畫')}
+              {item.caption || (isSelected ? '點擊新增標題⋯' : '未命名圖片')}
             </button>
           )}
         </figcaption>
@@ -454,7 +436,7 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
         {interactive && !isConnectMode && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className={`absolute -top-3.5 right-1 z-30 flex items-center gap-0.5 rounded-full px-1 py-0.5 bg-xuan-elevated/95 dark:bg-night-elevated/95 border border-bamboo-deep/40 dark:border-bamboo-mid/45 shadow-xuan-float backdrop-blur-sm transition-opacity duration-150 ${
+            className={`absolute -top-3.5 right-1 z-30 flex items-center gap-0.5 rounded-full px-1 py-0.5 bg-surface/95 dark:bg-night-elevated/95 border border-line dark:border-night-border shadow-nodes-pill backdrop-blur-sm transition-opacity duration-150 ${
               controlsVisible
                 ? 'opacity-100 pointer-events-auto'
                 : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto'
@@ -467,9 +449,9 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
                 e.stopPropagation();
                 handleQuickScale(QUICK_SCALE_DOWN);
               }}
-              aria-label="縮小畫框 15%"
+              aria-label="縮小圖片 15%"
               title="縮小 15%"
-              className="w-6 h-6 rounded-full flex items-center justify-center text-bamboo-bark dark:text-bamboo-light hover:bg-xuan-warm dark:hover:bg-night-slate disabled:opacity-35 disabled:pointer-events-none transition-colors duration-150 tactile-press"
+              className="w-6 h-6 rounded-full flex items-center justify-center text-muted dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-slate disabled:opacity-35 disabled:pointer-events-none transition-colors duration-150 tactile-press"
             >
               <Minus className="w-3.5 h-3.5 stroke-[2.2]" />
             </button>
@@ -480,15 +462,15 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
                 e.stopPropagation();
                 handleQuickScale(QUICK_SCALE_UP);
               }}
-              aria-label="放大畫框 15%"
+              aria-label="放大圖片 15%"
               title="放大 15%"
-              className="w-6 h-6 rounded-full flex items-center justify-center text-bamboo-bark dark:text-bamboo-light hover:bg-xuan-warm dark:hover:bg-night-slate disabled:opacity-35 disabled:pointer-events-none transition-colors duration-150 tactile-press"
+              className="w-6 h-6 rounded-full flex items-center justify-center text-muted dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-slate disabled:opacity-35 disabled:pointer-events-none transition-colors duration-150 tactile-press"
             >
               <Plus className="w-3.5 h-3.5 stroke-[2.2]" />
             </button>
             <span
               aria-hidden="true"
-              className="w-px h-3.5 bg-bamboo-deep/25 dark:bg-bamboo-mid/30 mx-0.5"
+              className="w-px h-3.5 bg-line dark:bg-night-border mx-0.5"
             />
             <button
               type="button"
@@ -496,9 +478,9 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
                 e.stopPropagation();
                 onDelete(item.id);
               }}
-              aria-label="移除此裱裝畫框"
-              title="移除畫框"
-              className="w-6 h-6 rounded-full flex items-center justify-center text-cinnabar dark:text-cinnabar-soft hover:bg-cinnabar hover:text-xuan-elevated transition-colors duration-150 tactile-press"
+              aria-label="移除此圖片"
+              title="移除圖片"
+              className="w-6 h-6 rounded-full flex items-center justify-center text-danger dark:text-danger-soft hover:bg-danger hover:text-surface transition-colors duration-150 tactile-press"
             >
               <X className="w-3.5 h-3.5 stroke-[2.2]" />
             </button>
@@ -514,8 +496,8 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
             onPointerMove={handleResizePointerMove}
             onPointerUp={handleResizePointerUp}
             onPointerCancel={handleResizePointerUp}
-            aria-label="拖曳調整畫框大小"
-            title="拖曳等比例縮放畫框（按住 Shift 自由比例）"
+            aria-label="拖曳調整圖片大小"
+            title="拖曳等比例縮放圖片（按住 Shift 自由比例）"
             className={`absolute -bottom-3 -right-3 z-30 w-8 h-8 flex items-center justify-center cursor-nwse-resize transition-opacity duration-150 ${
               controlsVisible
                 ? 'opacity-100 pointer-events-auto'
@@ -523,10 +505,10 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
             }`}
           >
             <span
-              className={`w-[26px] h-[26px] rounded-full border shadow-xuan-float flex items-center justify-center transition-colors duration-150 ${
+              className={`w-[26px] h-[26px] rounded-full border shadow-nodes-pill flex items-center justify-center transition-colors duration-150 ${
                 isResizing
-                  ? 'bg-gold-radiant border-gold-deep text-xuan-elevated dark:text-night-ink'
-                  : 'bg-xuan-elevated/95 dark:bg-night-elevated/95 border-bamboo-deep/60 dark:border-bamboo-mid/65 text-bamboo-bark dark:text-bamboo-light hover:bg-gold-radiant hover:text-xuan-elevated hover:border-gold-deep dark:hover:bg-gold-radiant dark:hover:text-night-ink'
+                  ? 'bg-ink dark:bg-rootStroke border-ink dark:border-rootStroke text-surface dark:text-night-ink'
+                  : 'bg-surface/95 dark:bg-night-elevated/95 border-borderStrong dark:border-night-border text-ink dark:text-ink-paper-light hover:bg-ink hover:text-surface hover:border-ink dark:hover:bg-rootStroke dark:hover:text-night-ink dark:hover:border-rootStroke'
               }`}
             >
               <svg

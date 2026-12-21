@@ -79,15 +79,39 @@ export interface SubjectMindMap {
   readonly strokes: readonly FreehandStroke[];
 }
 
+export type SubjectBlobColorKey =
+  | 'sage'
+  | 'blue'
+  | 'terracotta'
+  | 'caramel'
+  | 'lavender'
+  | 'rose'
+  | 'apricot'
+  | 'butter'
+  | 'matcha'
+  | 'mint'
+  | 'mistCyan'
+  | 'periwinkle'
+  | 'mauve'
+  | 'coral'
+  | 'sand'
+  | 'slate';
+
+export type SubjectBlobSizeKey = 'small' | 'medium' | 'large';
+
+export type RoomIconKey = 'nodes' | 'book' | 'layers' | 'diamond' | 'orbit' | 'grid';
+
 export interface SubjectIsland {
   readonly id: string;
   readonly name: string;
-  readonly variantIndex: number; // 0..14 (15 unique ink-wash island silhouettes)
+  readonly variantIndex: number; // 0..15 mapped cleanly to 16 Morandi blob colors
+  readonly blobColor?: SubjectBlobColorKey;
+  readonly blobSize?: SubjectBlobSizeKey;
   readonly position: {
     readonly x: number; // percentage 6..94
     readonly y: number; // percentage 12..88
   };
-  readonly scale?: number; // per-island custom display scale (0.65..1.85, default 1)
+  readonly scale?: number; // legacy custom scale fallback
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly mindMap: SubjectMindMap;
@@ -99,6 +123,8 @@ export interface StudyGroup {
   readonly name: string;
   readonly isEmpty: boolean;
   readonly sealText: string;
+  readonly themeColor?: string;
+  readonly iconKey?: RoomIconKey;
   readonly createdAt: number;
   readonly members: readonly CollaboratorPresence[];
   readonly subjects: readonly SubjectIsland[];

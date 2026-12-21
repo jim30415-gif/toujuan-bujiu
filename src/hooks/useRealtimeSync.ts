@@ -7,6 +7,7 @@ import {
   ISLAND_SLOTS,
   JOINABLE_DIRECTORY_GROUPS,
   MAX_SUBJECT_ISLANDS,
+  SUBJECT_BLOB_COLOR_ORDER,
 } from '../data/mockData';
 import {
   archiveAssetToActiveDrive,
@@ -43,6 +44,7 @@ import {
   supabaseAddSubject,
   supabaseCreateGroup,
   supabaseDeleteGroup,
+  supabaseDeleteSubject,
   supabaseGetMe,
   supabaseJoinGroup,
   supabaseLogin,
@@ -50,6 +52,8 @@ import {
   supabaseRegister,
   supabaseSaveMindMap,
   supabaseSaveSubjectPosition,
+  supabaseUpdateGroup,
+  supabaseUpdateSubjectMeta,
   testSupabaseConnection,
   type CollabRealtimeEvent,
   type RealtimeConnectionHandle,
@@ -65,7 +69,10 @@ import type {
   DriveAssetArchiveResult,
   PersonalDriveState,
   RemoteCursor,
+  RoomIconKey,
   StudyGroup,
+  SubjectBlobColorKey,
+  SubjectBlobSizeKey,
   SubjectIsland,
   SubjectMindMap,
   SupabaseTestResult,
@@ -1769,11 +1776,151 @@ export function useRealtimeSync() {
     [commitState, patchWorkspace],
   );
 
+  const createGroupDirect = useCallback(
+    (
+      groupName: string,
+      options?: {
+        readonly code?: string;
+        readonly themeColor?: string;
+        readonly iconKey?: RoomIconKey;
+      },
+    ): StudyGroup => {
+      const trimmedName = groupName.trim() || '未命名共編群組';
+      const resolvedSeal = Array.from(trimmedName)[0] || 'N';
+      const rawCode = options?.code?.trim().toUpperCase();
+      const code = rawCode && rawCode.length >= 4 ? rawCode : generateGroupCode();
+      const newGroupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const cloud = workspaceRef.current.cloud;
+      const selfMember: CollaboratorPresence = cloud.user
+        ? {
+            id: cloud.user.id,
+            name: cloud.user.displayName,
+            sealChar: cloud.user.sealChar,
+            accentToken: cloud.user.accentToken,
+            lastSeen: Date.now(),
+          }
+        : DEFAULT_COLLABORATORS[0];
+
+      const createdGroup: StudyGroup = {
+        id: newGroupId,
+        code,
+        name: trimmedName,
+        isEmpty: false,
+        sealText: resolvedSeal,
+        themeColor: options?.themeColor || '#5E8E78',
+        iconKey: options?.iconKey || 'nodes',
+        createdAt: Date.now(),
+        members: [selfMember],
+        subjects: [],
+      };
+
+      commitState((prev) => ({
+        ...prev,
+        groups: [createdGroup, ...prev.groups.filter((g) => !g.isEmpty && g.id !== newGroupId)],
+        cloud: {
+          ...prev.cloud,
+          syncStatus: isRemoteCollabActive(prev.cloud) ? 'syncing' : prev.cloud.syncStatus,
+        },
+      }));
+
+      if (isRemoteCollabActive(cloud) && cloud.user) {
+        const persistPromise =
+          cloud.mode === 'supabase'
+            ? supabaseCreateGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, {
+                id: newGroupId,
+                code,
+                name: trimmedName,
+                sealText: resolvedSeal,
+              })
+            : backendCreateGroup(cloud.serverUrl, cloud.user.token, {
+                id: newGroupId,
+                code,
+                name: trimmedName,
+                sealText: resolvedSeal,
+              });
+
+        void persistPromise
+          .then((serverGroup) => {
+            commitState(
+              (prev) => ({
+                ...prev,
+                groups: prev.groups.map((g) =>
+                  g.id === newGroupId
+                    ? {
+                        ...serverGroup,
+                        themeColor: createdGroup.themeColor,
+                        iconKey: createdGroup.iconKey,
+                      }
+                    : g,
+                ),
+                cloud: {
+                  ...prev.cloud,
+                  syncStatus: 'synced',
+                  lastSyncedAt: Date.now(),
+                },
+              }),
+              false,
+              true,
+            );
+          })
+          .catch(() => {
+            patchWorkspace((prev) => ({
+              ...prev,
+              cloud: { ...prev.cloud, syncStatus: 'error' },
+            }));
+          });
+      }
+
+      return createdGroup;
+    },
+    [commitState, patchWorkspace],
+  );
+
+  const updateGroupMeta = useCallback(
+    (
+      groupId: string,
+      patch: {
+        readonly name?: string;
+        readonly iconKey?: RoomIconKey;
+        readonly themeColor?: string;
+      },
+    ): void => {
+      const target = workspaceRef.current.groups.find((g) => g.id === groupId);
+      if (!target) return;
+      const nextName = patch.name !== undefined ? patch.name.trim() || target.name : target.name;
+      const nextSeal = Array.from(nextName)[0] || target.sealText || 'N';
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) =>
+          g.id === groupId
+            ? {
+                ...g,
+                name: nextName,
+                sealText: nextSeal,
+                iconKey: patch.iconKey ?? g.iconKey,
+                themeColor: patch.themeColor ?? g.themeColor,
+              }
+            : g,
+        ),
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode === 'supabase' && cloud.user && patch.name !== undefined) {
+        void supabaseUpdateGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, groupId, {
+          name: nextName,
+          sealText: nextSeal,
+        });
+      }
+    },
+    [commitState],
+  );
+
   const joinGroupByCode = useCallback(
     (slipId: string, rawCode: string): JoinGroupResult => {
-      const normalized = rawCode.trim().toUpperCase();
+      const normalized = rawCode.trim().replace(/^#/, '').toUpperCase();
       if (!normalized) {
-        return { ok: false, error: '請輸入群組代碼' };
+        return { ok: false, error: '請輸入房間碼' };
       }
 
       const existing = workspaceRef.current.groups.find(
@@ -1784,6 +1931,7 @@ export function useRealtimeSync() {
       }
 
       const cloud = workspaceRef.current.cloud;
+      const fallbackGroupId = slipId && !slipId.startsWith('grp-empty-') ? slipId : `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
       if (isRemoteCollabActive(cloud) && cloud.user) {
         const authUser = cloud.user;
@@ -1801,13 +1949,13 @@ export function useRealtimeSync() {
 
             commitState(
               (prev) => {
-                const withoutDuplicate = prev.groups.filter((g) => g.id !== joinedGroup.id);
+                const withoutDuplicate = prev.groups.filter((g) => !g.isEmpty && g.id !== joinedGroup.id);
                 const replaced = withoutDuplicate.map((g) => (g.id === slipId ? joinedGroup : g));
                 const hasJoined = replaced.some((g) => g.id === joinedGroup.id);
-                const nextGroups = hasJoined ? replaced : [...replaced, joinedGroup];
+                const nextGroups = hasJoined ? replaced : [joinedGroup, ...replaced];
                 return {
                   ...prev,
-                  groups: ensureTrailingEmptySlip(nextGroups),
+                  groups: nextGroups,
                   cloud: {
                     ...prev.cloud,
                     syncStatus: 'synced',
@@ -1824,44 +1972,46 @@ export function useRealtimeSync() {
             const message =
               err instanceof Error
                 ? err.message
-                : `找不到代碼「${normalized}」的共讀群組，請確認代碼是否正確。`;
+                : `找不到代碼「${normalized}」的共編房間，請確認代碼是否正確。`;
             return { ok: false, error: message };
           }
         })();
 
-        return { ok: true, groupId: slipId, pending };
+        return { ok: true, groupId: fallbackGroupId, pending };
       }
 
       const directoryTemplate = JOINABLE_DIRECTORY_GROUPS[normalized];
       if (directoryTemplate) {
         const joined: StudyGroup = {
           ...directoryTemplate,
-          id: slipId,
+          id: fallbackGroupId,
           createdAt: Date.now(),
         };
         commitState((prev) => ({
           ...prev,
-          groups: ensureTrailingEmptySlip(
-            prev.groups.map((g) => (g.id === slipId ? joined : g)),
-          ),
+          groups: [joined, ...prev.groups.filter((g) => !g.isEmpty && g.id !== slipId)],
         }));
         return { ok: true, groupId: joined.id };
       }
 
-      if (/^[A-Z0-9]{6}$/.test(normalized)) {
+      if (/^[A-Z0-9-]{4,14}$/.test(normalized)) {
         const customJoined: StudyGroup = {
-          id: slipId,
+          id: fallbackGroupId,
           code: normalized,
-          name: `預覽共讀群 · ${normalized}`,
+          name: `未命名共編空間 · ${normalized}`,
           isEmpty: false,
-          sealText: '共',
+          sealText: 'N',
+          themeColor: '#5E8E78',
+          iconKey: 'nodes',
           createdAt: Date.now(),
           members: DEFAULT_COLLABORATORS.slice(0, 1),
           subjects: [
             {
               id: `subj-welcome-${Date.now()}`,
-              name: '共讀導讀大綱',
+              name: '共編導讀白板',
               variantIndex: 0,
+              blobColor: 'sage',
+              blobSize: 'medium',
               position: ISLAND_SLOTS[0],
               createdAt: Date.now(),
               updatedAt: Date.now(),
@@ -1871,37 +2021,51 @@ export function useRealtimeSync() {
         };
         commitState((prev) => ({
           ...prev,
-          groups: ensureTrailingEmptySlip(
-            prev.groups.map((g) => (g.id === slipId ? customJoined : g)),
-          ),
+          groups: [customJoined, ...prev.groups.filter((g) => !g.isEmpty && g.id !== slipId)],
         }));
         return { ok: true, groupId: customJoined.id };
       }
 
       return {
         ok: false,
-        error:
-          '登入 Supabase A 方案後可輸入任何書友的真實 6 碼邀請碼加入多人共編；單機／個人硬碟模式可試用 JUAN88、INK2026、SHUYUAN。',
+        error: '房間碼格式不正確，請輸入例如 NDS-8421 或 6 碼邀請碼。',
       };
     },
     [commitState],
   );
 
   const addSubjectIsland = useCallback(
-    (groupId: string, subjectName: string, preferredVariant?: number): SubjectIsland | null => {
+    (
+      groupId: string,
+      subjectName: string,
+      preferredVariant?: number,
+      options?: {
+        readonly blobColor?: SubjectBlobColorKey;
+        readonly blobSize?: SubjectBlobSizeKey;
+        readonly position?: { readonly x: number; readonly y: number };
+      },
+    ): SubjectIsland | null => {
       const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
       if (!targetGroup || targetGroup.subjects.length >= MAX_SUBJECT_ISLANDS) {
         return null;
       }
 
-      const usedVariants = new Set(targetGroup.subjects.map((s) => s.variantIndex));
-      let variantIndex =
-        typeof preferredVariant === 'number' && preferredVariant >= 0 && preferredVariant < 15
-          ? preferredVariant
-          : 0;
+      const paletteCount = SUBJECT_BLOB_COLOR_ORDER.length;
+      const colorFromOption =
+        options?.blobColor && SUBJECT_BLOB_COLOR_ORDER.includes(options.blobColor)
+          ? options.blobColor
+          : undefined;
 
-      if (typeof preferredVariant !== 'number') {
-        for (let i = 0; i < MAX_SUBJECT_ISLANDS; i += 1) {
+      let variantIndex =
+        typeof preferredVariant === 'number' && preferredVariant >= 0
+          ? preferredVariant % paletteCount
+          : targetGroup.subjects.length % paletteCount;
+
+      if (colorFromOption) {
+        variantIndex = SUBJECT_BLOB_COLOR_ORDER.indexOf(colorFromOption);
+      } else if (typeof preferredVariant !== 'number') {
+        const usedVariants = new Set(targetGroup.subjects.map((s) => s.variantIndex % paletteCount));
+        for (let i = 0; i < paletteCount; i += 1) {
           if (!usedVariants.has(i)) {
             variantIndex = i;
             break;
@@ -1909,16 +2073,28 @@ export function useRealtimeSync() {
         }
       }
 
+      const resolvedColor = colorFromOption ?? SUBJECT_BLOB_COLOR_ORDER[variantIndex % paletteCount];
+      const resolvedSize: SubjectBlobSizeKey = options?.blobSize ?? 'medium';
       const slotIndex = targetGroup.subjects.length % ISLAND_SLOTS.length;
+      const position = options?.position
+        ? {
+            x: Math.max(6, Math.min(94, Number(options.position.x.toFixed(2)))),
+            y: Math.max(12, Math.min(88, Number(options.position.y.toFixed(2)))),
+          }
+        : ISLAND_SLOTS[slotIndex];
+
       const now = Date.now();
+      const trimmedName = subjectName.trim() || `新科目 ${targetGroup.subjects.length + 1}`;
       const newIsland: SubjectIsland = {
         id: `subj-${now}-${Math.random().toString(36).slice(2, 6)}`,
-        name: subjectName.trim() || `新科目 ${targetGroup.subjects.length + 1}`,
+        name: trimmedName,
         variantIndex,
-        position: ISLAND_SLOTS[slotIndex],
+        blobColor: resolvedColor,
+        blobSize: resolvedSize,
+        position,
         createdAt: now,
         updatedAt: now,
-        mindMap: createBlankSubjectMindMap(),
+        mindMap: createBlankSubjectMindMap(trimmedName),
       };
 
       commitState((prev) => ({
@@ -1961,7 +2137,13 @@ export function useRealtimeSync() {
                     ? {
                         ...g,
                         subjects: g.subjects.map((s) =>
-                          s.id === newIsland.id ? serverSubject : s,
+                          s.id === newIsland.id
+                            ? {
+                                ...serverSubject,
+                                blobColor: newIsland.blobColor,
+                                blobSize: newIsland.blobSize,
+                              }
+                            : s,
                         ),
                       }
                     : g,
@@ -1987,6 +2169,111 @@ export function useRealtimeSync() {
       return newIsland;
     },
     [commitState, patchWorkspace],
+  );
+
+  const updateSubjectMeta = useCallback(
+    (
+      groupId: string,
+      subjectId: string,
+      patch: {
+        readonly name?: string;
+        readonly blobColor?: SubjectBlobColorKey;
+        readonly blobSize?: SubjectBlobSizeKey;
+      },
+    ): void => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+      const targetSubject = targetGroup?.subjects.find((s) => s.id === subjectId);
+      if (!targetSubject) return;
+
+      const nextName =
+        patch.name !== undefined ? patch.name.trim() || targetSubject.name : targetSubject.name;
+      const nextColor = patch.blobColor ?? targetSubject.blobColor;
+      const nextVariantIndex =
+        nextColor && SUBJECT_BLOB_COLOR_ORDER.includes(nextColor)
+          ? SUBJECT_BLOB_COLOR_ORDER.indexOf(nextColor)
+          : targetSubject.variantIndex;
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) => {
+          if (g.id !== groupId) return g;
+          return {
+            ...g,
+            subjects: g.subjects.map((subj) =>
+              subj.id === subjectId
+                ? {
+                    ...subj,
+                    name: nextName,
+                    variantIndex: nextVariantIndex,
+                    blobColor: nextColor,
+                    blobSize: patch.blobSize ?? subj.blobSize,
+                    updatedAt: Date.now(),
+                  }
+                : subj,
+            ),
+          };
+        }),
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode === 'supabase' && cloud.user) {
+        void supabaseUpdateSubjectMeta(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, subjectId, {
+          name: nextName,
+          variantIndex: nextVariantIndex,
+        });
+      }
+    },
+    [commitState],
+  );
+
+  const deleteSubjectIsland = useCallback(
+    (groupId: string, subjectId: string): SubjectIsland | null => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+      const removed = targetGroup?.subjects.find((s) => s.id === subjectId) ?? null;
+      if (!removed) return null;
+
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) =>
+          g.id === groupId
+            ? { ...g, subjects: g.subjects.filter((s) => s.id !== subjectId) }
+            : g,
+        ),
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode === 'supabase' && cloud.user) {
+        void supabaseDeleteSubject(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, subjectId);
+      }
+
+      return removed;
+    },
+    [commitState],
+  );
+
+  const restoreSubjectIsland = useCallback(
+    (groupId: string, subject: SubjectIsland): void => {
+      commitState((prev) => ({
+        ...prev,
+        groups: prev.groups.map((g) => {
+          if (g.id !== groupId) return g;
+          if (g.subjects.some((s) => s.id === subject.id)) return g;
+          return { ...g, subjects: [...g.subjects, subject] };
+        }),
+      }));
+
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode === 'supabase' && cloud.user) {
+        void supabaseAddSubject(
+          cloud.supabaseUrl,
+          cloud.supabaseAnonKey,
+          cloud.user.token,
+          groupId,
+          subject,
+        ).catch(() => undefined);
+      }
+    },
+    [commitState],
   );
 
   const updateSubjectIslandLayout = useCallback(
@@ -2331,7 +2618,7 @@ export function useRealtimeSync() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `偷卷不揪_書院備份_${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = `Nodes_備份_${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
     URL.revokeObjectURL(url);
   }, []);
@@ -2340,9 +2627,14 @@ export function useRealtimeSync() {
     workspace,
     addEmptyBambooSlip,
     createGroupOnSlip,
+    createGroupDirect,
+    updateGroupMeta,
     deleteGroup,
     joinGroupByCode,
     addSubjectIsland,
+    updateSubjectMeta,
+    deleteSubjectIsland,
+    restoreSubjectIsland,
     updateSubjectIslandLayout,
     resetGroupIslandsLayout,
     updateSubjectMindMap,

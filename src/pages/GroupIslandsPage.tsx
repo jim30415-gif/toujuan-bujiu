@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
@@ -6,34 +6,69 @@ import {
   Copy,
   LocateFixed,
   Minus,
-  Move,
+  Pencil,
   Plus,
-  RotateCcw,
-  SlidersHorizontal,
-  ZoomIn,
-  ZoomOut,
+  Trash2,
+  X,
 } from 'lucide-react';
-import { CreateSubjectModal } from '../components/CreateSubjectModal';
-import { FlyingSkiffsLayer } from '../components/FlyingSkiffsLayer';
-import { InkBrushFab } from '../components/InkBrushFab';
-import { InkIslandArtwork } from '../components/InkIslandArtwork';
-import { APP_COPY, ISLAND_VARIANTS, MAX_SUBJECT_ISLANDS } from '../data/mockData';
+import CloudSyncWidget, { type CloudSyncWidgetProps } from '../components/CloudSyncWidget';
+import { RoomIconGlyph } from '../components/NodesIcons';
+import {
+  APP_COPY,
+  MAX_SUBJECT_ISLANDS,
+  resolveSubjectBlobColorKey,
+  resolveSubjectBlobSizeKey,
+  ROOM_ICON_KEYS,
+  SUBJECT_BLOB_COLOR_ORDER,
+  SUBJECT_BLOB_PALETTE,
+  SUBJECT_BLOB_SIZES,
+} from '../data/mockData';
 import type {
+  AuthActionResult,
+  CloudConfigPatch,
   CloudSyncState,
-  CollaboratorPresence,
+  RoomIconKey,
   StudyGroup,
+  SubjectBlobColorKey,
+  SubjectBlobSizeKey,
   SubjectIsland,
 } from '../types';
 
 export interface GroupIslandsPageProps {
   readonly group: StudyGroup;
   readonly cloud: CloudSyncState;
+  readonly darkMode: boolean;
   readonly onBackToLanding: () => void;
   readonly onAddSubject: (
     groupId: string,
     name: string,
     preferredVariant?: number,
+    options?: {
+      readonly blobColor?: SubjectBlobColorKey;
+      readonly blobSize?: SubjectBlobSizeKey;
+      readonly position?: { readonly x: number; readonly y: number };
+    },
   ) => SubjectIsland | null;
+  readonly onUpdateSubjectMeta: (
+    groupId: string,
+    subjectId: string,
+    patch: {
+      readonly name?: string;
+      readonly blobColor?: SubjectBlobColorKey;
+      readonly blobSize?: SubjectBlobSizeKey;
+    },
+  ) => void;
+  readonly onDeleteSubject: (groupId: string, subjectId: string) => SubjectIsland | null;
+  readonly onRestoreSubject: (groupId: string, subject: SubjectIsland) => void;
+  readonly onUpdateGroupMeta: (
+    groupId: string,
+    patch: {
+      readonly name?: string;
+      readonly iconKey?: RoomIconKey;
+      readonly themeColor?: string;
+    },
+  ) => void;
+  readonly onDeleteGroup: (groupId: string) => void;
   readonly onUpdateIslandLayout?: (
     groupId: string,
     subjectId: string,
@@ -48,1186 +83,1550 @@ export interface GroupIslandsPageProps {
     clientX: number,
     clientY: number,
   ) => void;
+  readonly onToggleCloud: () => void;
+  readonly onTriggerCloudSync: () => void;
+  readonly onToggleDemoCollab: () => void;
+  readonly onExportBackup: () => void;
+  readonly onToggleDarkMode: () => void;
+  readonly onAuthRegister?: (
+    email: string,
+    password: string,
+    displayName: string,
+    sealChar: string,
+  ) => Promise<AuthActionResult>;
+  readonly onAuthLogin?: (email: string, password: string) => Promise<AuthActionResult>;
+  readonly onAuthGoogleLogin?: CloudSyncWidgetProps['onAuthGoogleLogin'];
+  readonly onAuthLogout?: () => Promise<void>;
+  readonly onSaveCloudConfig?: (patch: CloudConfigPatch) => void;
+  readonly onTestSupabase?: CloudSyncWidgetProps['onTestSupabase'];
+  readonly onBindLocalFolder?: CloudSyncWidgetProps['onBindLocalFolder'];
+  readonly onReconnectSavedLocalFolder?: CloudSyncWidgetProps['onReconnectSavedLocalFolder'];
+  readonly onBindGoogleDriveOAuth?: CloudSyncWidgetProps['onBindGoogleDriveOAuth'];
+  readonly onBindGoogleDriveToken?: CloudSyncWidgetProps['onBindGoogleDriveToken'];
+  readonly onUnbindDrive?: CloudSyncWidgetProps['onUnbindDrive'];
+  readonly onSaveNowToDrive?: CloudSyncWidgetProps['onSaveNowToDrive'];
+  readonly onReloadFromDrive?: CloudSyncWidgetProps['onReloadFromDrive'];
 }
 
-interface SkyCamera {
+interface BlobPhysics {
+  ox: number;
+  oy: number;
+  vx: number;
+  vy: number;
+  tx: number;
+  ty: number;
+  maxR: number;
+  retargetTimer: number;
+  morphTime: number;
+  phases: number[];
+  freqs: number[];
+  hoverDamp: number;
+  scale: number;
+  scaleVel: number;
+  hovered: boolean;
+  dragging: boolean;
+  dragX: number;
+  dragY: number;
+  dragVx: number;
+  dragVy: number;
+  prevDragX: number;
+  prevDragY: number;
+}
+
+interface BoardCamera {
   readonly zoom: number;
   readonly panX: number;
   readonly panY: number;
 }
 
-const INITIAL_SKY_CAMERA: SkyCamera = { zoom: 1, panX: 0, panY: 0 };
-const SKY_MIN_ZOOM = 0.55;
-const SKY_MAX_ZOOM = 2.2;
-const ISLAND_MIN_SCALE = 0.65;
-const ISLAND_MAX_SCALE = 1.85;
+const NUM_POINTS = 10;
+const VIEWBOX_SIZE = 260;
+const VB_CENTER = 130;
+const VB_BASE_R = 96;
+const MIN_ZOOM = 0.55;
+const MAX_ZOOM = 2.0;
 
-function clampSkyZoom(val: number): number {
-  return Math.max(SKY_MIN_ZOOM, Math.min(SKY_MAX_ZOOM, Number(val.toFixed(3))));
+function clampZoom(z: number): number {
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(2))));
 }
 
-function clampIslandScale(val: number): number {
-  return Math.max(ISLAND_MIN_SCALE, Math.min(ISLAND_MAX_SCALE, Number(val.toFixed(2))));
+function pickGentleTarget(maxR: number): { x: number; y: number } {
+  const angle = Math.random() * Math.PI * 2;
+  const dist = maxR * (0.4 + Math.random() * 0.6);
+  return { x: Math.cos(angle) * dist, y: Math.sin(angle) * dist };
 }
 
-const ACCENT_SEAL_CLASSES: Record<CollaboratorPresence['accentToken'], string> = {
-  cinnabar: 'bg-cinnabar/15 text-cinnabar border-cinnabar/45 dark:bg-cinnabar/25 dark:text-cinnabar-soft',
-  'mineral-cyan':
-    'bg-mineral-cyan/15 text-mineral-cyan border-mineral-cyan/45 dark:bg-mineral-cyan/25 dark:text-mineral-cyan-soft',
-  'pine-jade':
-    'bg-pine-jade/15 text-pine-jade border-pine-jade/45 dark:bg-pine-jade/25 dark:text-highlight-celadon',
-  'gold-radiant':
-    'bg-ochre-warm/15 text-ochre-warm border-ochre-warm/45 dark:bg-ochre-warm/25 dark:text-bamboo-light',
-};
+function buildClosedCatmullRomPath(pts: readonly { x: number; y: number }[]): string {
+  const n = pts.length;
+  let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < n; i += 1) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const p3 = pts[(i + 2) % n];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+  }
+  return `${d} Z`;
+}
 
-function getBaseIslandWidthPx(totalCount: number, viewportWidth: number): number {
-  if (viewportWidth < 640) {
-    if (totalCount <= 5) return 138;
-    if (totalCount <= 10) return 120;
-    return 106;
+function computeBlobPath(phys: BlobPhysics): string {
+  const vx = phys.dragging ? phys.dragVx : phys.vx;
+  const vy = phys.dragging ? phys.dragVy : phys.vy;
+  const speed = Math.hypot(vx, vy);
+  const moveAngle = speed > 0.4 ? Math.atan2(vy, vx) : 0;
+  const stretch = Math.min(0.06, speed * (phys.dragging ? 0.00022 : 0.0018));
+
+  const pts: { x: number; y: number }[] = [];
+  for (let i = 0; i < NUM_POINTS; i += 1) {
+    const theta = (i / NUM_POINTS) * Math.PI * 2;
+    const freq = phys.freqs[i];
+    const phase = phys.phases[i];
+    const wave1 = Math.sin(theta * 2 + phys.morphTime * freq + phase) * 0.048;
+    const wave2 = Math.cos(theta * 3 - phys.morphTime * (freq * 0.72) + phase * 1.3) * 0.032;
+    const dirElongation = Math.cos((theta - moveAngle) * 2) * stretch;
+    const mod = (wave1 + wave2) * phys.hoverDamp + dirElongation;
+    const r = VB_BASE_R * (1 + Math.max(-0.09, Math.min(0.09, mod)));
+    pts.push({
+      x: VB_CENTER + Math.cos(theta) * r,
+      y: VB_CENTER + Math.sin(theta) * r,
+    });
   }
-  if (viewportWidth < 1024) {
-    if (totalCount <= 5) return 206;
-    if (totalCount <= 10) return 178;
-    return 154;
-  }
-  if (totalCount <= 5) return 236;
-  if (totalCount <= 10) return 202;
-  return 174;
+  return buildClosedCatmullRomPath(pts);
+}
+
+function getBlobDiameter(subject: SubjectIsland): number {
+  const sizeKey = resolveSubjectBlobSizeKey(subject);
+  return SUBJECT_BLOB_SIZES[sizeKey].diameter;
+}
+
+function getBlobBoxSize(diameter: number): number {
+  return Math.round(diameter * (VIEWBOX_SIZE / (VB_BASE_R * 2)));
 }
 
 export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
   group,
   cloud,
+  darkMode,
   onBackToLanding,
   onAddSubject,
+  onUpdateSubjectMeta,
+  onDeleteSubject,
+  onRestoreSubject,
+  onUpdateGroupMeta,
+  onDeleteGroup,
   onUpdateIslandLayout,
-  onResetIslandsLayout,
   onEnterSubject,
+  onToggleCloud,
+  onTriggerCloudSync,
+  onToggleDemoCollab,
+  onExportBackup,
+  onToggleDarkMode,
+  onAuthRegister,
+  onAuthLogin,
+  onAuthGoogleLogin,
+  onAuthLogout,
+  onSaveCloudConfig,
+  onTestSupabase,
+  onBindLocalFolder,
+  onReconnectSavedLocalFolder,
+  onBindGoogleDriveOAuth,
+  onBindGoogleDriveToken,
+  onUnbindDrive,
+  onSaveNowToDrive,
+  onReloadFromDrive,
 }) => {
-  const uid = useId().replace(/:/g, '');
   const reduceMotion = useReducedMotion();
-  const [modalOpen, setModalOpen] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [armedSubjectId, setArmedSubjectId] = useState<string | null>(null);
-  const [enteringSubjectId, setEnteringSubjectId] = useState<string | null>(null);
-  const [newlyCreatedId, setNewlyCreatedId] = useState<string | null>(null);
-  const [limitNoticeVisible, setLimitNoticeVisible] = useState(false);
 
-  // Sky viewport camera (zoom in/out + pan to inspect islands up close or overview)
-  const [camera, setCamera] = useState<SkyCamera>(INITIAL_SKY_CAMERA);
-  const [isPanningSky, setIsPanningSky] = useState(false);
-  // Layout arrangement mode (drag island positions + scale individual islands)
-  const [isLayoutEditMode, setIsLayoutEditMode] = useState(false);
-  const [editingIslandId, setEditingIslandId] = useState<string | null>(null);
-  const [activeDragIslandId, setActiveDragIslandId] = useState<string | null>(null);
-  const [activeResizeIslandId, setActiveResizeIslandId] = useState<string | null>(null);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1280,
-  );
-
-  const skyViewportRef = useRef<HTMLDivElement | null>(null);
-  const skyStageRef = useRef<HTMLDivElement | null>(null);
-  const cameraRef = useRef<SkyCamera>(camera);
+  // Camera zoom & pan state (lightweight bottom-left pill + wheel/pinch/drag pan)
+  const [camera, setCamera] = useState<BoardCamera>({ zoom: 1, panX: 0, panY: 0 });
+  const cameraRef = useRef(camera);
   cameraRef.current = camera;
+  const [isPanning, setIsPanning] = useState(false);
 
-  const lastPointerTypeRef = useRef<string>('mouse');
+  // Subject Add/Edit Modal
+  const [subjectModalOpen, setSubjectModalOpen] = useState(false);
+  const [editingSubjectId, setEditingSubjectId] = useState<string | null>(null);
+  const [subjectNameDraft, setSubjectNameDraft] = useState('');
+  const [selectedColor, setSelectedColor] = useState<SubjectBlobColorKey>('sage');
+  const [selectedSize, setSelectedSize] = useState<SubjectBlobSizeKey>('medium');
+  const subjectNameInputRef = useRef<HTMLInputElement>(null);
+
+  // Room Settings Modal (with Delete Group danger button)
+  const [roomModalOpen, setRoomModalOpen] = useState(false);
+  const [roomNameDraft, setRoomNameDraft] = useState(group.name);
+  const [roomIconDraft, setRoomIconDraft] = useState<RoomIconKey>(group.iconKey ?? 'nodes');
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
+  const roomNameInputRef = useRef<HTMLInputElement>(null);
+
+  // Fading out blob ID during delete animation
+  const [fadingOutId, setFadingOutId] = useState<string | null>(null);
+  const [touchFocusedId, setTouchFocusedId] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // Bottom-left Toast with 5-second Undo Delete support
+  const [toastState, setToastState] = useState<{
+    readonly text: string;
+    readonly undoSubject?: SubjectIsland | null;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const limitTimerRef = useRef<number | null>(null);
-  const createdTimerRef = useRef<number | null>(null);
-  const enterResetTimerRef = useRef<number | null>(null);
 
-  const skyPanRef = useRef<{
+  // Stage & physics refs
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const blobElRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const blobPathRefs = useRef<Map<string, SVGPathElement>>(new Map());
+  const physicsMapRef = useRef<Map<string, BlobPhysics>>(new Map());
+  const subjectsRef = useRef(group.subjects);
+  subjectsRef.current = group.subjects;
+
+  // Board pan & pinch tracking
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const panDragRef = useRef<{
     pointerId: number;
-    startClientX: number;
-    startClientY: number;
+    startX: number;
+    startY: number;
+    originPanX: number;
+    originPanY: number;
+  } | null>(null);
+  const pinchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    startMidX: number;
+    startMidY: number;
     originPanX: number;
     originPanY: number;
   } | null>(null);
 
-  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const pinchStateRef = useRef<{
-    startDist: number;
-    startZoom: number;
-    startPanX: number;
-    startPanY: number;
-    startMidX: number;
-    startMidY: number;
-  } | null>(null);
-
-  const islandDragRef = useRef<{
+  // Per-blob drag tracking
+  const blobDragRef = useRef<{
     subjectId: string;
     pointerId: number;
-    startClientX: number;
-    startClientY: number;
-    originX: number;
-    originY: number;
-    stageWidth: number;
-    stageHeight: number;
+    startPtrX: number;
+    startPtrY: number;
+    startCenterX: number;
+    startCenterY: number;
     moved: boolean;
   } | null>(null);
 
-  const islandResizeRef = useRef<{
-    subjectId: string;
-    pointerId: number;
-    startClientX: number;
-    startClientY: number;
-    originScale: number;
-    baseWidthPx: number;
-  } | null>(null);
-
-  useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+  const showToast = useCallback((text: string, undoSubject: SubjectIsland | null = null) => {
+    setToastState({ text, undoSubject });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastState(null);
+      toastTimerRef.current = null;
+    }, undoSubject ? 5000 : 2400);
   }, []);
 
   useEffect(() => {
     return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      if (limitTimerRef.current !== null) window.clearTimeout(limitTimerRef.current);
-      if (createdTimerRef.current !== null) window.clearTimeout(createdTimerRef.current);
-      if (enterResetTimerRef.current !== null) window.clearTimeout(enterResetTimerRef.current);
     };
   }, []);
 
-  // Reset transient states when switching study groups
-  useEffect(() => {
-    setArmedSubjectId(null);
-    setEnteringSubjectId(null);
-    setNewlyCreatedId(null);
-    setCamera(INITIAL_SKY_CAMERA);
-    setIsLayoutEditMode(false);
-    setEditingIslandId(null);
-  }, [group.id]);
+  const getStageSize = useCallback((): { w: number; h: number } => {
+    const rect = viewportRef.current?.getBoundingClientRect();
+    const w = rect && rect.width > 120 ? rect.width : window.innerWidth || 1024;
+    const h = rect && rect.height > 120 ? rect.height : window.innerHeight || 720;
+    return { w, h };
+  }, []);
 
-  // Smooth zoom around viewport center or cursor point
-  const zoomSkyAtPoint = useCallback((nextZoomRaw: number, clientX?: number, clientY?: number) => {
-    const rect = skyViewportRef.current?.getBoundingClientRect();
-    setCamera((prev) => {
-      const nextZoom = clampSkyZoom(nextZoomRaw);
-      if (nextZoom === prev.zoom) return prev;
-      if (!rect || clientX === undefined || clientY === undefined) {
+  const clampAnchorPx = useCallback(
+    (pxX: number, pxY: number, diameter: number): { x: number; y: number } => {
+      const { w, h } = getStageSize();
+      const r = diameter * 0.5;
+      const marginX = Math.min(w * 0.42, Math.max(r + 28, 72));
+      const marginTop = Math.min(h * 0.42, Math.max(r + 74, 96));
+      const marginBottom = Math.min(h * 0.42, Math.max(r + 84, 108));
+      const cx = Math.min(Math.max(pxX, marginX), w - marginX);
+      const cy = Math.min(Math.max(pxY, marginTop), h - marginBottom);
+      return {
+        x: Math.max(6, Math.min(94, (cx / w) * 100)),
+        y: Math.max(12, Math.min(88, (cy / h) * 100)),
+      };
+    },
+    [getStageSize],
+  );
+
+  const ensurePhysics = useCallback((subId: string, isNew = false): BlobPhysics => {
+    const map = physicsMapRef.current;
+    let phys = map.get(subId);
+    if (!phys) {
+      const maxR = 22 + Math.random() * 14;
+      const target = pickGentleTarget(maxR);
+      phys = {
+        ox: 0,
+        oy: 0,
+        vx: 0,
+        vy: 0,
+        tx: target.x,
+        ty: target.y,
+        maxR,
+        retargetTimer: 3.5 + Math.random() * 3.0,
+        morphTime: Math.random() * 30,
+        phases: Array.from({ length: NUM_POINTS }, () => Math.random() * Math.PI * 2),
+        freqs: Array.from({ length: NUM_POINTS }, () => 0.45 + Math.random() * 0.5),
+        hoverDamp: 1,
+        scale: isNew ? 0.55 : 1,
+        scaleVel: 0,
+        hovered: false,
+        dragging: false,
+        dragX: 0,
+        dragY: 0,
+        dragVx: 0,
+        dragVy: 0,
+        prevDragX: 0,
+        prevDragY: 0,
+      };
+      map.set(subId, phys);
+    }
+    return phys;
+  }, []);
+
+  // Prune physics state for deleted subjects
+  useEffect(() => {
+    const activeIds = new Set(group.subjects.map((s) => s.id));
+    for (const id of Array.from(physicsMapRef.current.keys())) {
+      if (!activeIds.has(id)) {
+        physicsMapRef.current.delete(id);
+      }
+    }
+  }, [group.subjects]);
+
+  // 60fps Organic Physics Loop (gentle wandering + repulsion + harmonic Catmull-Rom morphing)
+  useEffect(() => {
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      const { w, h } = getStageSize();
+      const list = subjectsRef.current;
+
+      // Pairwise gentle repulsion so blobs never pile up
+      for (let i = 0; i < list.length; i += 1) {
+        for (let j = i + 1; j < list.length; j += 1) {
+          const a = list[i];
+          const b = list[j];
+          const pa = ensurePhysics(a.id);
+          const pb = ensurePhysics(b.id);
+
+          const ax = pa.dragging ? pa.dragX : (a.position.x / 100) * w + pa.ox;
+          const ay = pa.dragging ? pa.dragY : (a.position.y / 100) * h + pa.oy;
+          const bx = pb.dragging ? pb.dragX : (b.position.x / 100) * w + pb.ox;
+          const by = pb.dragging ? pb.dragY : (b.position.y / 100) * h + pb.oy;
+
+          let dx = bx - ax;
+          let dy = by - ay;
+          let dist = Math.hypot(dx, dy);
+          const minDist = (getBlobDiameter(a) + getBlobDiameter(b)) * 0.5 + 22;
+
+          if (dist < minDist) {
+            if (dist < 0.01) {
+              dx = 1;
+              dy = 0.3;
+              dist = Math.hypot(dx, dy);
+            }
+            const overlap = minDist - dist;
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const push = overlap * 1.4 * dt;
+
+            if (!pa.dragging && !pa.hovered) {
+              pa.vx -= nx * push * 18;
+              pa.vy -= ny * push * 18;
+            }
+            if (!pb.dragging && !pb.hovered) {
+              pb.vx += nx * push * 18;
+              pb.vy += ny * push * 18;
+            }
+          }
+        }
+      }
+
+      for (const sub of list) {
+        const el = blobElRefs.current.get(sub.id);
+        const pathEl = blobPathRefs.current.get(sub.id);
+        if (!el || !pathEl) continue;
+
+        const phys = ensurePhysics(sub.id);
+        const boxSize = getBlobBoxSize(getBlobDiameter(sub));
+        const targetHoverDamp = phys.hovered && !phys.dragging ? 0.42 : 1.0;
+        phys.hoverDamp += (targetHoverDamp - phys.hoverDamp) * Math.min(1, dt * 4.5);
+
+        let cx: number;
+        let cy: number;
+
+        if (phys.dragging) {
+          const instVx = (phys.dragX - phys.prevDragX) / dt;
+          const instVy = (phys.dragY - phys.prevDragY) / dt;
+          phys.dragVx += (instVx - phys.dragVx) * Math.min(1, dt * 12);
+          phys.dragVy += (instVy - phys.dragVy) * Math.min(1, dt * 12);
+          phys.prevDragX = phys.dragX;
+          phys.prevDragY = phys.dragY;
+          if (!reduceMotion) {
+            phys.morphTime += dt * 0.85 + Math.hypot(phys.dragVx, phys.dragVy) * dt * 0.0022;
+          }
+          cx = phys.dragX;
+          cy = phys.dragY;
+        } else if (reduceMotion) {
+          cx = (sub.position.x / 100) * w;
+          cy = (sub.position.y / 100) * h;
+        } else if (phys.hovered) {
+          // Gently brake positional drift to a smooth halt while hovered so Edit/Delete buttons stay steady
+          const brake = Math.exp(-dt * 14);
+          phys.vx *= brake;
+          phys.vy *= brake;
+          if (Math.abs(phys.vx) < 0.25) phys.vx = 0;
+          if (Math.abs(phys.vy) < 0.25) phys.vy = 0;
+          phys.ox += phys.vx * dt;
+          phys.oy += phys.vy * dt;
+          phys.morphTime += dt * 0.28;
+
+          cx = (sub.position.x / 100) * w + phys.ox;
+          cy = (sub.position.y / 100) * h + phys.oy;
+        } else {
+          phys.retargetTimer -= dt;
+          if (phys.retargetTimer <= 0) {
+            const t = pickGentleTarget(phys.maxR);
+            phys.tx = t.x;
+            phys.ty = t.y;
+            phys.retargetTimer = 3.5 + Math.random() * 3.0;
+          }
+
+          const stiffness = 1.75;
+          const damping = 2.3;
+          const axForce = (phys.tx - phys.ox) * stiffness - phys.vx * damping;
+          const ayForce = (phys.ty - phys.oy) * stiffness - phys.vy * damping;
+
+          phys.vx += axForce * dt;
+          phys.vy += ayForce * dt;
+          phys.ox += phys.vx * dt;
+          phys.oy += phys.vy * dt;
+
+          const distFromAnchor = Math.hypot(phys.ox, phys.oy);
+          if (distFromAnchor > phys.maxR * 1.18) {
+            const s = (phys.maxR * 1.18) / distFromAnchor;
+            phys.ox *= s;
+            phys.oy *= s;
+          }
+
+          phys.morphTime += dt * 0.85 + Math.hypot(phys.vx, phys.vy) * dt * 0.022;
+
+          cx = (sub.position.x / 100) * w + phys.ox;
+          cy = (sub.position.y / 100) * h + phys.oy;
+        }
+
+        const targetScale = phys.dragging ? 1.05 : phys.hovered ? 1.04 : 1.0;
+        if (Math.abs(targetScale - phys.scale) < 0.0008 && Math.abs(phys.scaleVel) < 0.005) {
+          phys.scale = targetScale;
+          phys.scaleVel = 0;
+        } else {
+          const scaleAcc = (targetScale - phys.scale) * 120 - phys.scaleVel * 15;
+          phys.scaleVel += scaleAcc * dt;
+          phys.scale += phys.scaleVel * dt;
+        }
+
+        pathEl.setAttribute('d', computeBlobPath(phys));
+        const tx = cx - boxSize * 0.5;
+        const ty = cy - boxSize * 0.5;
+        const nextTransform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${phys.scale.toFixed(3)})`;
+        if (el.dataset.lastTransform !== nextTransform) {
+          el.dataset.lastTransform = nextTransform;
+          el.style.transform = nextTransform;
+        }
+      }
+
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [ensurePhysics, getStageSize, reduceMotion]);
+
+  // Wheel zoom on the board
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return undefined;
+    const handleWheel = (e: WheelEvent) => {
+      if (subjectModalOpen || roomModalOpen) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cursorX = e.clientX - (rect.left + rect.width * 0.5);
+      const cursorY = e.clientY - (rect.top + rect.height * 0.5);
+      const factor = e.deltaY < 0 ? 1.09 : 0.92;
+      setCamera((prev) => {
+        const nextZoom = clampZoom(prev.zoom * factor);
+        if (nextZoom === prev.zoom) return prev;
         const ratio = nextZoom / prev.zoom;
         return {
           zoom: nextZoom,
-          panX: prev.panX * ratio,
-          panY: prev.panY * ratio,
+          panX: cursorX - (cursorX - prev.panX) * ratio,
+          panY: cursorY - (cursorY - prev.panY) * ratio,
         };
-      }
-      const cx = clientX - rect.left - rect.width / 2;
-      const cy = clientY - rect.top - rect.height / 2;
-      const wx = (cx - prev.panX) / prev.zoom;
-      const wy = (cy - prev.panY) / prev.zoom;
-      return {
-        zoom: nextZoom,
-        panX: cx - wx * nextZoom,
-        panY: cy - wy * nextZoom,
-      };
-    });
-  }, []);
-
-  // Non-passive wheel listener on the open sky stage for effortless zoom in/out
-  useEffect(() => {
-    const el = skyViewportRef.current;
-    if (!el) return;
-    const handleWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const factor = Math.exp(-e.deltaY * 0.002);
-      zoomSkyAtPoint(cameraRef.current.zoom * factor, e.clientX, e.clientY);
+      });
     };
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
-  }, [zoomSkyAtPoint, group.subjects.length]);
+  }, [subjectModalOpen, roomModalOpen]);
 
-  // Escape exits layout edit mode cleanly
+  // Escape closes modals
   useEffect(() => {
-    if (!isLayoutEditMode) return undefined;
-    const handleKey = (e: KeyboardEvent) => {
+    const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setIsLayoutEditMode(false);
-        setEditingIslandId(null);
+        setSubjectModalOpen(false);
+        setRoomModalOpen(false);
       }
     };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [isLayoutEditMode]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
-  const handleCopyCode = useCallback(async () => {
-    if (!group.code) return;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(group.code);
-      } else {
-        const helper = document.createElement('textarea');
-        helper.value = group.code;
-        helper.setAttribute('readonly', '');
-        helper.style.position = 'fixed';
-        helper.style.opacity = '0';
-        document.body.appendChild(helper);
-        helper.select();
-        document.execCommand('copy');
-        document.body.removeChild(helper);
-      }
-      setCopiedCode(true);
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => setCopiedCode(false), 2000);
-    } catch {
-      setCopiedCode(true);
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = window.setTimeout(() => setCopiedCode(false), 2000);
-    }
-  }, [group.code]);
+  // Empty board pan & 2-finger pinch zoom
+  const handleBoardPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-subject-blob="true"], [data-board-control="true"]')) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
 
-  const handleOpenCreate = useCallback(() => {
-    if (group.subjects.length >= MAX_SUBJECT_ISLANDS) {
-      setLimitNoticeVisible(true);
-      if (limitTimerRef.current !== null) window.clearTimeout(limitTimerRef.current);
-      limitTimerRef.current = window.setTimeout(() => setLimitNoticeVisible(false), 3200);
-      return;
-    }
-    setArmedSubjectId(null);
-    setModalOpen(true);
-  }, [group.subjects.length]);
-
-  const handleCreateSubject = useCallback(
-    (name: string, preferredVariant?: number) => {
-      const created = onAddSubject(group.id, name, preferredVariant);
-      if (created) {
-        setNewlyCreatedId(created.id);
-        if (createdTimerRef.current !== null) window.clearTimeout(createdTimerRef.current);
-        createdTimerRef.current = window.setTimeout(() => {
-          setNewlyCreatedId((prev) => (prev === created.id ? null : prev));
-        }, 1800);
-      }
-    },
-    [group.id, onAddSubject],
-  );
-
-  const handleIslandClick = useCallback(
-    (subject: SubjectIsland, event: React.MouseEvent<HTMLButtonElement>) => {
-      event.stopPropagation();
-      if (isLayoutEditMode) {
-        setEditingIslandId(subject.id);
-        return;
-      }
-
-      const pointerType = lastPointerTypeRef.current;
-
-      // Touch devices: first tap elevates/zooms; second tap soars through mountain clouds
-      if (pointerType === 'touch' && armedSubjectId !== subject.id) {
-        setArmedSubjectId(subject.id);
-        return;
-      }
-
-      // Lock cloud-piercing flight straight into the misty mountain heart of the clicked island
-      const rect = event.currentTarget.getBoundingClientRect();
-      const originX = rect.left + rect.width / 2;
-      const originY = rect.top + rect.height * 0.44;
-
-      setArmedSubjectId(subject.id);
-      setEnteringSubjectId(subject.id);
-      onEnterSubject(subject, originX, originY);
-
-      if (enterResetTimerRef.current !== null) window.clearTimeout(enterResetTimerRef.current);
-      enterResetTimerRef.current = window.setTimeout(() => {
-        setEnteringSubjectId(null);
-      }, 1580);
-    },
-    [armedSubjectId, isLayoutEditMode, onEnterSubject],
-  );
-
-  // Sky viewport pointer handlers (Pan + 2-finger touch pinch-to-zoom)
-  const handleSkyPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    setTouchFocusedId(null);
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointersRef.current.size === 2) {
+      panDragRef.current = null;
+      setIsPanning(false);
       const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      const midX = (pts[0].x + pts[1].x) / 2;
-      const midY = (pts[0].y + pts[1].y) / 2;
-      skyPanRef.current = null;
-      setIsPanningSky(false);
-      pinchStateRef.current = {
-        startDist: dist,
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchRef.current = {
+        startDist: Math.max(20, dist),
         startZoom: cameraRef.current.zoom,
-        startPanX: cameraRef.current.panX,
-        startPanY: cameraRef.current.panY,
-        startMidX: midX,
-        startMidY: midY,
+        startMidX: (pts[0].x + pts[1].x) * 0.5,
+        startMidY: (pts[0].y + pts[1].y) * 0.5,
+        originPanX: cameraRef.current.panX,
+        originPanY: cameraRef.current.panY,
       };
       return;
     }
 
-    if (e.button !== 0 && e.button !== 1 && e.pointerType === 'mouse') return;
-    const targetEl = e.target as HTMLElement | null;
-    if (targetEl?.closest('[data-island-card="true"], [data-sky-control="true"]')) return;
-
-    setArmedSubjectId(null);
-    setEditingIslandId(null);
     e.currentTarget.setPointerCapture(e.pointerId);
-    setIsPanningSky(true);
-    skyPanRef.current = {
+    panDragRef.current = {
       pointerId: e.pointerId,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
       originPanX: cameraRef.current.panX,
       originPanY: cameraRef.current.panY,
     };
+    setIsPanning(true);
   }, []);
 
-  const handleSkyPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+  const handleBoardPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointersRef.current.has(e.pointerId)) {
       activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     }
 
-    if (pinchStateRef.current && activePointersRef.current.size === 2) {
+    if (pinchRef.current && activePointersRef.current.size >= 2) {
       const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      const midX = (pts[0].x + pts[1].x) / 2;
-      const midY = (pts[0].y + pts[1].y) / 2;
-      const pinch = pinchStateRef.current;
-      const nextZoom = clampSkyZoom(pinch.startZoom * (dist / pinch.startDist));
-      const rect = skyViewportRef.current?.getBoundingClientRect();
-      if (rect) {
-        const startRelX = pinch.startMidX - rect.left - rect.width / 2;
-        const startRelY = pinch.startMidY - rect.top - rect.height / 2;
-        const currRelX = midX - rect.left - rect.width / 2;
-        const currRelY = midY - rect.top - rect.height / 2;
-        const worldMidX = (startRelX - pinch.startPanX) / pinch.startZoom;
-        const worldMidY = (startRelY - pinch.startPanY) / pinch.startZoom;
-        setCamera({
-          zoom: nextZoom,
-          panX: currRelX - worldMidX * nextZoom,
-          panY: currRelY - worldMidY * nextZoom,
-        });
-      }
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const nextZoom = clampZoom(pinchRef.current.startZoom * (dist / pinchRef.current.startDist));
+      setCamera({
+        zoom: nextZoom,
+        panX: pinchRef.current.originPanX + (midX - pinchRef.current.startMidX),
+        panY: pinchRef.current.originPanY + (midY - pinchRef.current.startMidY),
+      });
       return;
     }
 
-    const pan = skyPanRef.current;
-    if (pan && pan.pointerId === e.pointerId) {
-      setCamera((prev) => ({
-        ...prev,
-        panX: pan.originPanX + (e.clientX - pan.startClientX),
-        panY: pan.originPanY + (e.clientY - pan.startClientY),
-      }));
-    }
+    const pan = panDragRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    setCamera((prev) => ({
+      ...prev,
+      panX: pan.originPanX + (e.clientX - pan.startX),
+      panY: pan.originPanY + (e.clientY - pan.startY),
+    }));
   }, []);
 
-  const handleSkyPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+  const handleBoardPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     activePointersRef.current.delete(e.pointerId);
-    if (activePointersRef.current.size < 2) {
-      pinchStateRef.current = null;
+    if (activePointersRef.current.size < 2) pinchRef.current = null;
+    if (panDragRef.current?.pointerId === e.pointerId) {
+      panDragRef.current = null;
+      setIsPanning(false);
     }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (skyPanRef.current?.pointerId === e.pointerId) {
-      skyPanRef.current = null;
-      setIsPanningSky(false);
-    }
   }, []);
 
-  // Layout Edit Mode: Drag island freely across the archipelago
-  const handleIslandDragPointerDown = useCallback(
+  // Individual Subject Blob direct drag & direct click-to-enter
+  const handleBlobPointerDown = useCallback(
     (subject: SubjectIsland, e: React.PointerEvent<HTMLDivElement>) => {
-      lastPointerTypeRef.current = e.pointerType || 'mouse';
-      if (!isLayoutEditMode || !onUpdateIslandLayout) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-blob-action="true"]')) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
-      const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.closest('[data-island-resize="true"]')) return;
 
       e.stopPropagation();
-      setEditingIslandId(subject.id);
-      const stageRect = skyStageRef.current?.getBoundingClientRect();
-      const safeZoom = Math.max(0.3, cameraRef.current.zoom);
-      const unscaledW = stageRect ? stageRect.width / safeZoom : window.innerWidth;
-      const unscaledH = stageRect ? stageRect.height / safeZoom : window.innerHeight;
-
+      e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
-      islandDragRef.current = {
+
+      const { w, h } = getStageSize();
+      const phys = ensurePhysics(subject.id);
+      const startCenterX = (subject.position.x / 100) * w + phys.ox;
+      const startCenterY = (subject.position.y / 100) * h + phys.oy;
+
+      phys.dragging = true;
+      phys.dragX = startCenterX;
+      phys.dragY = startCenterY;
+      phys.prevDragX = startCenterX;
+      phys.prevDragY = startCenterY;
+      phys.dragVx = 0;
+      phys.dragVy = 0;
+
+      blobDragRef.current = {
         subjectId: subject.id,
         pointerId: e.pointerId,
-        startClientX: e.clientX,
-        startClientY: e.clientY,
-        originX: subject.position.x,
-        originY: subject.position.y,
-        stageWidth: Math.max(240, unscaledW),
-        stageHeight: Math.max(240, unscaledH),
+        startPtrX: e.clientX,
+        startPtrY: e.clientY,
+        startCenterX,
+        startCenterY,
         moved: false,
       };
     },
-    [isLayoutEditMode, onUpdateIslandLayout],
+    [ensurePhysics, getStageSize],
   );
 
-  const handleIslandDragPointerMove = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      const drag = islandDragRef.current;
-      if (!drag || drag.pointerId !== e.pointerId || !onUpdateIslandLayout) return;
+  const handleBlobPointerMove = useCallback(
+    (subject: SubjectIsland, e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = blobDragRef.current;
+      if (!drag || drag.subjectId !== subject.id || drag.pointerId !== e.pointerId) return;
       e.stopPropagation();
 
-      const dxScreen = e.clientX - drag.startClientX;
-      const dyScreen = e.clientY - drag.startClientY;
-      if (!drag.moved && Math.hypot(dxScreen, dyScreen) > 3) {
+      const dxScreen = e.clientX - drag.startPtrX;
+      const dyScreen = e.clientY - drag.startPtrY;
+      if (Math.hypot(dxScreen, dyScreen) >= 6) {
         drag.moved = true;
-        setActiveDragIslandId(drag.subjectId);
       }
+
+      const safeZoom = Math.max(0.3, cameraRef.current.zoom);
+      const { w, h } = getStageSize();
+      const clampedPct = clampAnchorPx(
+        drag.startCenterX + dxScreen / safeZoom,
+        drag.startCenterY + dyScreen / safeZoom,
+        getBlobDiameter(subject),
+      );
+      const phys = ensurePhysics(subject.id);
+      phys.dragX = (clampedPct.x / 100) * w;
+      phys.dragY = (clampedPct.y / 100) * h;
+    },
+    [clampAnchorPx, ensurePhysics, getStageSize],
+  );
+
+  const handleBlobPointerUp = useCallback(
+    (subject: SubjectIsland, e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = blobDragRef.current;
+      if (!drag || drag.subjectId !== subject.id || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      blobDragRef.current = null;
+
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+
+      const phys = ensurePhysics(subject.id);
+      phys.dragging = false;
 
       if (drag.moved) {
-        const safeZoom = Math.max(0.3, cameraRef.current.zoom);
-        const dxPct = (dxScreen / safeZoom / drag.stageWidth) * 100;
-        const dyPct = (dyScreen / safeZoom / drag.stageHeight) * 100;
-        const nextX = Math.max(6, Math.min(94, drag.originX + dxPct));
-        const nextY = Math.max(12, Math.min(88, drag.originY + dyPct));
-        onUpdateIslandLayout(group.id, drag.subjectId, {
-          position: { x: nextX, y: nextY },
-        });
+        const clampedPct = clampAnchorPx(phys.dragX, phys.dragY, getBlobDiameter(subject));
+        phys.ox = 0;
+        phys.oy = 0;
+        phys.vx = Math.max(-24, Math.min(24, phys.dragVx * 0.08));
+        phys.vy = Math.max(-24, Math.min(24, phys.dragVy * 0.08));
+        onUpdateIslandLayout?.(group.id, subject.id, { position: clampedPct });
+      } else {
+        // Direct click enters Mind-Map Whiteboard immediately (no extra confirm modal)
+        onEnterSubject(subject, e.clientX, e.clientY);
       }
     },
-    [group.id, onUpdateIslandLayout],
+    [clampAnchorPx, ensurePhysics, group.id, onEnterSubject, onUpdateIslandLayout],
   );
 
-  const handleIslandDragPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = islandDragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    e.stopPropagation();
-    islandDragRef.current = null;
-    setActiveDragIslandId(null);
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+  // Copy room code
+  const handleCopyCode = useCallback(async () => {
+    if (!group.code) return;
+    try {
+      await navigator.clipboard.writeText(group.code);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = group.code;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
     }
-  }, []);
+    setCopiedCode(true);
+    showToast(`已複製房間碼：#${group.code}`);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedCode(false);
+      copyTimerRef.current = null;
+    }, 1800);
+  }, [group.code, showToast]);
 
-  // Layout Edit Mode: Corner drag resize grip for individual island scale
-  const handleIslandResizePointerDown = useCallback(
-    (subject: SubjectIsland, baseWidthPx: number, e: React.PointerEvent<HTMLButtonElement>) => {
-      if (!isLayoutEditMode || !onUpdateIslandLayout) return;
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
-      e.stopPropagation();
-      e.preventDefault();
-      setEditingIslandId(subject.id);
-      setActiveResizeIslandId(subject.id);
-      e.currentTarget.setPointerCapture(e.pointerId);
-      islandResizeRef.current = {
-        subjectId: subject.id,
-        pointerId: e.pointerId,
-        startClientX: e.clientX,
-        startClientY: e.clientY,
-        originScale: subject.scale ?? 1,
-        baseWidthPx,
-      };
-    },
-    [isLayoutEditMode, onUpdateIslandLayout],
-  );
-
-  const handleIslandResizePointerMove = useCallback(
-    (e: React.PointerEvent<HTMLButtonElement>) => {
-      const res = islandResizeRef.current;
-      if (!res || res.pointerId !== e.pointerId || !onUpdateIslandLayout) return;
-      e.stopPropagation();
-      const safeZoom = Math.max(0.3, cameraRef.current.zoom);
-      const dx = (e.clientX - res.startClientX) / safeZoom;
-      const dy = (e.clientY - res.startClientY) / safeZoom;
-      const diagDelta = (dx + dy) * 0.72;
-      const nextScale = clampIslandScale(res.originScale + diagDelta / Math.max(120, res.baseWidthPx));
-      onUpdateIslandLayout(group.id, res.subjectId, { scale: nextScale });
-    },
-    [group.id, onUpdateIslandLayout],
-  );
-
-  const handleIslandResizePointerUp = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    const res = islandResizeRef.current;
-    if (!res || res.pointerId !== e.pointerId) return;
-    e.stopPropagation();
-    islandResizeRef.current = null;
-    setActiveResizeIslandId(null);
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  }, []);
-
-  const handleStepIslandScale = useCallback(
-    (subject: SubjectIsland, delta: number) => {
-      if (!onUpdateIslandLayout) return;
-      const nextScale = clampIslandScale((subject.scale ?? 1) + delta);
-      setEditingIslandId(subject.id);
-      onUpdateIslandLayout(group.id, subject.id, { scale: nextScale });
-    },
-    [group.id, onUpdateIslandLayout],
-  );
-
-  const subjectCount = group.subjects.length;
-  const baseIslandWidth = getBaseIslandWidthPx(subjectCount, viewportWidth);
-  const isCustomCamera =
-    Math.abs(camera.zoom - 1) > 0.01 || Math.abs(camera.panX) > 2 || Math.abs(camera.panY) > 2;
-
-  const renderIslandNode = (subject: SubjectIsland, index: number) => {
-    const isArmed = armedSubjectId === subject.id;
-    const isEntering = enteringSubjectId === subject.id;
-    const isNewlyAdded = newlyCreatedId === subject.id;
-    const isBeingEdited = editingIslandId === subject.id;
-    const isBeingDragged = activeDragIslandId === subject.id;
-    const isBeingResized = activeResizeIslandId === subject.id;
-    const islandScale = clampIslandScale(subject.scale ?? 1);
-    const computedWidthPx = Math.round(baseIslandWidth * islandScale);
-    const nodeCount = subject.mindMap.nodes.length;
-    const variantMeta = ISLAND_VARIANTS[subject.variantIndex % ISLAND_VARIANTS.length];
-    const floatDelay = `${-((index * 1.13) % 5.6).toFixed(2)}s`;
-    const floatDuration = `${(5.2 + (index % 4) * 0.45).toFixed(2)}s`;
-
-    return (
-      /* Layer 1: Staggered entrance animation ONLY */
-      <motion.div
-        key={subject.id}
-        data-island-card="true"
-        data-island-id={subject.id}
-        style={{ width: `${computedWidthPx}px` }}
-        onPointerDown={(e) => handleIslandDragPointerDown(subject, e)}
-        onPointerMove={handleIslandDragPointerMove}
-        onPointerUp={handleIslandDragPointerUp}
-        onPointerCancel={handleIslandDragPointerUp}
-        initial={{
-          opacity: 0,
-          transform: reduceMotion ? 'translate3d(0, 0, 0) scale(1)' : 'translate3d(0, 34px, 0) scale(0.92)',
-        }}
-        animate={{
-          opacity: 1,
-          transform: 'translate3d(0, 0, 0) scale(1)',
-        }}
-        transition={
-          reduceMotion
-            ? { duration: 0.18, ease: 'easeOut' }
-            : {
-                type: 'spring',
-                stiffness: 125,
-                damping: 19,
-                delay: isNewlyAdded ? 0 : Math.min(index * 0.03, 0.24),
-              }
+  // Find non-overlapping open spot when creating a new subject blob
+  const findOpenPositionPct = useCallback(
+    (diameter: number): { x: number; y: number } => {
+      const { w, h } = getStageSize();
+      let best = { x: 50, y: 50 };
+      let bestScore = -Infinity;
+      for (let i = 0; i < 36; i += 1) {
+        const rx = 0.22 + Math.random() * 0.56;
+        const ry = 0.22 + Math.random() * 0.56;
+        const clamped = clampAnchorPx(rx * w, ry * h, diameter);
+        const px = (clamped.x / 100) * w;
+        const py = (clamped.y / 100) * h;
+        let minDist = Infinity;
+        for (const s of group.subjects) {
+          const d =
+            Math.hypot(px - (s.position.x / 100) * w, py - (s.position.y / 100) * h) -
+            (diameter + getBlobDiameter(s)) * 0.5;
+          if (d < minDist) minDist = d;
         }
-        className="relative"
-      >
-        {/* Layer 2: Continuous idle bobbing float (paused softly while dragging/resizing in layout mode) */}
-        <div
-          className={isBeingDragged || isBeingResized ? '' : 'animate-island-float'}
-          style={
-            isBeingDragged || isBeingResized
-              ? undefined
-              : {
-                  animationDelay: floatDelay,
-                  animationDuration: floatDuration,
-                }
-          }
-        >
-          {/* Floating Per-Island Size Controls in Layout Edit Mode */}
-          {isLayoutEditMode && onUpdateIslandLayout && (
-            <div
-              data-island-resize="true"
-              onPointerDown={(e) => e.stopPropagation()}
-              className="absolute -top-8 left-1/2 -translate-x-1/2 z-30 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-xuan-elevated/95 dark:bg-night-slate/95 border border-mineral-cyan/45 shadow-xuan-float backdrop-blur-sm"
-            >
-              <button
-                type="button"
-                disabled={islandScale <= ISLAND_MIN_SCALE + 0.01}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleStepIslandScale(subject, -0.15);
-                }}
-                aria-label={`縮小「${subject.name}」空島`}
-                title="縮小此島"
-                className="w-6 h-6 rounded-full inline-flex items-center justify-center text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated disabled:opacity-35 transition-colors duration-150"
-              >
-                <Minus className="w-3 h-3 stroke-[2.2]" />
-              </button>
-              <span className="px-1 text-[11px] font-mono tabular-nums text-mineral-cyan dark:text-mineral-cyan-soft min-w-[36px] text-center">
-                {Math.round(islandScale * 100)}%
-              </span>
-              <button
-                type="button"
-                disabled={islandScale >= ISLAND_MAX_SCALE - 0.01}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleStepIslandScale(subject, 0.15);
-                }}
-                aria-label={`放大「${subject.name}」空島`}
-                title="放大此島"
-                className="w-6 h-6 rounded-full inline-flex items-center justify-center text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated disabled:opacity-35 transition-colors duration-150"
-              >
-                <Plus className="w-3 h-3 stroke-[2.2]" />
-              </button>
-            </div>
-          )}
+        if (minDist > bestScore) {
+          bestScore = minDist;
+          best = clamped;
+        }
+      }
+      return best;
+    },
+    [clampAnchorPx, getStageSize, group.subjects],
+  );
 
-          {/* Layer 3: Interactive Island Button (Enter mind-map normally; Drag & Resize in Layout Edit Mode) */}
-          <button
-            type="button"
-            style={isLayoutEditMode ? { touchAction: 'none' } : undefined}
-            onPointerDown={(e) => {
-              lastPointerTypeRef.current = e.pointerType || 'mouse';
-            }}
-            onClick={(e) => handleIslandClick(subject, e)}
-            aria-label={
-              isLayoutEditMode
-                ? `調整空島「${subject.name}」位置與大小（目前 ${Math.round(islandScale * 100)}%）`
-                : `進入科目「${subject.name}」（${nodeCount} ${APP_COPY.islandScene.nodesUnit}）`
-            }
-            className={[
-              'group relative w-full flex flex-col items-center text-center select-none',
-              'rounded-island px-1.5 pt-1 pb-2',
-              'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-mineral-cyan/75 focus-visible:ring-offset-2 focus-visible:ring-offset-xuan-paper dark:focus-visible:ring-offset-night-ink',
-              isLayoutEditMode
-                ? isBeingDragged
-                  ? 'cursor-grabbing ring-2 ring-mineral-cyan bg-mineral-cyan/5 dark:bg-mineral-cyan/10'
-                  : isBeingEdited || isBeingResized
-                    ? 'cursor-grab ring-2 ring-dashed ring-mineral-cyan/80 bg-mineral-cyan/5 dark:bg-mineral-cyan/10'
-                    : 'cursor-grab border border-dashed border-mineral-cyan/50 hover:border-mineral-cyan hover:bg-mineral-cyan/5'
-                : 'cursor-pointer island-hover-zoom',
-              !isLayoutEditMode && (isArmed || isEntering)
-                ? 'motion-safe:scale-[1.08] motion-safe:-translate-y-1.5 drop-shadow-[0_20px_28px_rgba(30,29,27,0.18)]'
-                : '',
-            ].join(' ')}
-          >
-            {/* Hand-Painted Image-1 Style Shuimo Floating Island Artwork */}
-            <div className="relative w-full">
-              <InkIslandArtwork
-                variantIndex={subject.variantIndex}
-                highlighted={isArmed || isEntering || isNewlyAdded || isBeingEdited}
-              />
-            </div>
+  // Open Add / Edit Subject Modal
+  const handleOpenSubjectModal = useCallback(
+    (subjectToEdit: SubjectIsland | null = null) => {
+      if (subjectToEdit) {
+        setEditingSubjectId(subjectToEdit.id);
+        setSubjectNameDraft(subjectToEdit.name);
+        setSelectedColor(resolveSubjectBlobColorKey(subjectToEdit));
+        setSelectedSize(resolveSubjectBlobSizeKey(subjectToEdit));
+      } else {
+        if (group.subjects.length >= MAX_SUBJECT_ISLANDS) {
+          showToast(APP_COPY.islandScene.maxReachedNotice);
+          return;
+        }
+        setEditingSubjectId(null);
+        setSubjectNameDraft('');
+        const nextColorKey =
+          SUBJECT_BLOB_COLOR_ORDER[group.subjects.length % SUBJECT_BLOB_COLOR_ORDER.length];
+        setSelectedColor(nextColorKey);
+        setSelectedSize('medium');
+      }
+      setSubjectModalOpen(true);
+      window.setTimeout(() => subjectNameInputRef.current?.focus(), 80);
+    },
+    [group.subjects.length, showToast],
+  );
 
-            {/* Subject Regular Script Title + Carved Cinnabar Dot (pure Shuimo ink, ZERO gold) */}
-            <div className="-mt-2 relative z-10 flex flex-col items-center max-w-full">
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-xuan-paper/95 dark:bg-night-ink/90 border border-ink-wash/15 dark:border-ink-mist/25">
-                {isLayoutEditMode ? (
-                  <Move className="w-3 h-3 text-mineral-cyan dark:text-mineral-cyan-soft shrink-0" />
-                ) : (
-                  <span
-                    aria-hidden="true"
-                    className={[
-                      'w-1.5 h-1.5 rounded-full shrink-0 transition-colors duration-150',
-                      isEntering || isArmed
-                        ? 'bg-mineral-cyan dark:bg-mineral-cyan-soft'
-                        : 'bg-cinnabar/85 group-hover:bg-mineral-cyan dark:group-hover:bg-mineral-cyan-soft',
-                    ].join(' ')}
-                  />
-                )}
-                <span
-                  className={[
-                    'font-kaiti font-medium tracking-wider leading-snug truncate max-w-[144px] sm:max-w-[184px] text-sm sm:text-base md:text-[17px] transition-colors duration-150',
-                    isEntering || isArmed || isBeingEdited
-                      ? 'text-mineral-cyan dark:text-ink-paper-light'
-                      : 'text-ink-deep dark:text-ink-paper-light group-hover:text-mineral-cyan dark:group-hover:text-ink-paper-light',
-                  ].join(' ')}
-                >
-                  {subject.name}
-                </span>
-              </div>
+  const handleSubjectFormSubmit = useCallback(
+    (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      const trimmed = subjectNameDraft.trim();
+      if (!trimmed) return;
 
-              {/* Subtle node count & touch-armed enter cue (hidden during layout edit for clean preview) */}
-              {!isLayoutEditMode && (
-                <div
-                  className={[
-                    'mt-1 flex items-center gap-1.5 text-[11px] font-sans transition-opacity duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]',
-                    isArmed || isEntering
-                      ? 'opacity-100'
-                      : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100',
-                  ].join(' ')}
-                >
-                  <span className="px-2 py-0.5 rounded-full bg-xuan-elevated/90 dark:bg-night-slate/90 border border-ink-wash/15 dark:border-ink-mist/25 text-ink-wash dark:text-ink-paper-light/80 font-mono tabular-nums shadow-xuan-whisper">
-                    {nodeCount} {APP_COPY.islandScene.nodesUnit}
-                  </span>
-                  {isArmed && !isEntering && (
-                    <span className="px-2 py-0.5 rounded-full bg-mineral-cyan/15 border border-mineral-cyan/45 text-mineral-cyan dark:text-mineral-cyan-soft font-kaiti">
-                      穿雲入界
-                    </span>
-                  )}
-                </div>
-              )}
+      if (editingSubjectId) {
+        onUpdateSubjectMeta(group.id, editingSubjectId, {
+          name: trimmed,
+          blobColor: selectedColor,
+          blobSize: selectedSize,
+        });
+        showToast(`已更新「${trimmed}」`);
+      } else {
+        const diam = SUBJECT_BLOB_SIZES[selectedSize].diameter;
+        const pos = findOpenPositionPct(diam);
+        const colorIdx = SUBJECT_BLOB_COLOR_ORDER.indexOf(selectedColor);
+        const created = onAddSubject(group.id, trimmed, colorIdx, {
+          blobColor: selectedColor,
+          blobSize: selectedSize,
+          position: pos,
+        });
+        if (created) {
+          ensurePhysics(created.id, true);
+          showToast(`已添加「${trimmed}」`);
+        }
+      }
+      setSubjectModalOpen(false);
+    },
+    [
+      subjectNameDraft,
+      editingSubjectId,
+      group.id,
+      selectedColor,
+      selectedSize,
+      onUpdateSubjectMeta,
+      findOpenPositionPct,
+      onAddSubject,
+      ensurePhysics,
+      showToast,
+    ],
+  );
 
-              {variantMeta && (
-                <span className="sr-only">
-                  {variantMeta.poemName}（{variantMeta.motif}）
-                </span>
-              )}
-            </div>
-          </button>
+  const handleDeleteSubjectBlob = useCallback(
+    (subject: SubjectIsland, e: React.MouseEvent) => {
+      e.stopPropagation();
+      setFadingOutId(subject.id);
+      window.setTimeout(() => {
+        const removed = onDeleteSubject(group.id, subject.id);
+        setFadingOutId(null);
+        if (removed) {
+          showToast(`已刪除「${removed.name}」`, removed);
+        }
+      }, 210);
+    },
+    [group.id, onDeleteSubject, showToast],
+  );
 
-          {/* Bottom-Right Corner Drag Resize Handle in Layout Edit Mode */}
-          {isLayoutEditMode && onUpdateIslandLayout && (
-            <button
-              type="button"
-              data-island-resize="true"
-              style={{ touchAction: 'none' }}
-              onPointerDown={(e) => handleIslandResizePointerDown(subject, baseIslandWidth, e)}
-              onPointerMove={handleIslandResizePointerMove}
-              onPointerUp={handleIslandResizePointerUp}
-              onPointerCancel={handleIslandResizePointerUp}
-              aria-label={`拖曳縮放「${subject.name}」空島大小`}
-              title="拖曳調整空島大小"
-              className="absolute -bottom-2 -right-2 z-30 w-7 h-7 flex items-center justify-center cursor-nwse-resize"
-            >
-              <span
-                className={`w-6 h-6 rounded-full border shadow-xuan-float flex items-center justify-center transition-colors duration-150 ${
-                  isBeingResized
-                    ? 'bg-mineral-cyan border-mineral-cyan text-xuan-elevated'
-                    : 'bg-xuan-elevated/95 dark:bg-night-slate/95 border-mineral-cyan/60 text-mineral-cyan dark:text-mineral-cyan-soft hover:bg-mineral-cyan hover:text-xuan-elevated'
-                }`}
-              >
-                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="w-3 h-3">
-                  <path
-                    d="M3.5 7.5V3.5H7.5M12.5 8.5V12.5H8.5M3.8 3.8L12.2 12.2"
-                    stroke="currentColor"
-                    strokeWidth="1.75"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </span>
-            </button>
-          )}
-        </div>
-      </motion.div>
-    );
-  };
+  const handleUndoDeleteSubject = useCallback(() => {
+    const undoSub = toastState?.undoSubject;
+    if (!undoSub) return;
+    onRestoreSubject(group.id, undoSub);
+    ensurePhysics(undoSub.id, true);
+    showToast(`已復原「${undoSub.name}」`);
+  }, [toastState, onRestoreSubject, group.id, ensurePhysics, showToast]);
+
+  // Open Room Settings Modal
+  const handleOpenRoomModal = useCallback(() => {
+    setRoomNameDraft(group.name);
+    setRoomIconDraft(group.iconKey ?? 'nodes');
+    setConfirmDeleteRoom(false);
+    setRoomModalOpen(true);
+    window.setTimeout(() => roomNameInputRef.current?.focus(), 80);
+  }, [group.iconKey, group.name]);
+
+  const handleRoomFormSubmit = useCallback(
+    (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      const trimmed = roomNameDraft.trim();
+      if (!trimmed) return;
+      onUpdateGroupMeta(group.id, {
+        name: trimmed,
+        iconKey: roomIconDraft,
+      });
+      setRoomModalOpen(false);
+      showToast(`已更新房間為「${trimmed}」`);
+    },
+    [roomNameDraft, roomIconDraft, group.id, onUpdateGroupMeta, showToast],
+  );
+
+  const handleConfirmDeleteGroup = useCallback(() => {
+    setRoomModalOpen(false);
+    onDeleteGroup(group.id);
+  }, [group.id, onDeleteGroup]);
+
+  const stepCameraZoom = useCallback((delta: number) => {
+    setCamera((prev) => ({ ...prev, zoom: clampZoom(prev.zoom + delta) }));
+  }, []);
+
+  const resetCamera = useCallback(() => {
+    setCamera({ zoom: 1, panX: 0, panY: 0 });
+  }, []);
+
+  const selectedPaletteInfo = SUBJECT_BLOB_PALETTE[selectedColor];
 
   return (
-    <div
-      onClick={() => {
-        if (armedSubjectId !== null) setArmedSubjectId(null);
-      }}
-      className="relative w-full h-full min-h-[100dvh] flex flex-col overflow-hidden text-ink-deep dark:text-ink-paper-light"
-    >
-      {/* Distant Shuimo Ink-Wash Horizon Mountain Silhouettes & Ambient Cloud Mist */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-x-0 bottom-0 h-[38dvh] min-h-[210px] z-0 overflow-hidden"
+    <div className="relative w-full h-full overflow-hidden bg-paper dark:bg-night-ink text-ink dark:text-ink-paper-light select-none">
+      {/* Layer 0: Warm Paper / Warm Charcoal Dot-Grid Whiteboard */}
+      <div className="fixed inset-0 bg-paper dark:bg-night-ink pointer-events-none" />
+      <div className="fixed inset-0 nodes-dot-grid pointer-events-none" />
+
+      {/* Layer 1: Zoomable & Pannable Full-Screen Subject Blobs Whiteboard */}
+      <main
+        ref={viewportRef}
+        aria-label="科目白板"
+        onPointerDown={handleBoardPointerDown}
+        onPointerMove={handleBoardPointerMove}
+        onPointerUp={handleBoardPointerUp}
+        onPointerCancel={handleBoardPointerUp}
+        style={{ touchAction: 'none' }}
+        className={`fixed inset-0 z-10 overflow-hidden ${
+          isPanning ? 'cursor-grabbing' : 'cursor-default'
+        }`}
       >
-        <svg
-          viewBox="0 0 1440 340"
-          preserveAspectRatio="none"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
-          className="w-full h-full"
-        >
-          <defs>
-            <linearGradient id={`${uid}-far-mt`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style={{ stopColor: 'var(--ink-mist)' }} stopOpacity="0.16" />
-              <stop offset="72%" style={{ stopColor: 'var(--ink-mist)' }} stopOpacity="0.06" />
-              <stop offset="100%" style={{ stopColor: 'var(--xuan-paper)' }} stopOpacity="0" />
-            </linearGradient>
-            <linearGradient id={`${uid}-mid-mt`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style={{ stopColor: 'var(--mineral-cyan)' }} stopOpacity="0.13" />
-              <stop offset="68%" style={{ stopColor: 'var(--ink-wash)' }} stopOpacity="0.07" />
-              <stop offset="100%" style={{ stopColor: 'var(--xuan-paper)' }} stopOpacity="0" />
-            </linearGradient>
-            <linearGradient id={`${uid}-near-mt`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style={{ stopColor: 'var(--ink-wash)' }} stopOpacity="0.16" />
-              <stop offset="75%" style={{ stopColor: 'var(--ink-mist)' }} stopOpacity="0.06" />
-              <stop offset="100%" style={{ stopColor: 'var(--xuan-paper)' }} stopOpacity="0" />
-            </linearGradient>
-          </defs>
-
-          <path
-            d="M0 245 Q130 145 265 190 T545 140 T830 185 T1120 130 T1440 198 L1440 340 L0 340 Z"
-            fill={`url(#${uid}-far-mt)`}
-          />
-          <path
-            d="M0 278 Q180 188 355 232 T710 176 T1045 224 T1320 168 L1440 218 L1440 340 L0 340 Z"
-            fill={`url(#${uid}-mid-mt)`}
-          />
-          <path
-            d="M0 302 Q220 236 450 272 T920 244 T1290 276 L1440 256 L1440 340 L0 340 Z"
-            fill={`url(#${uid}-near-mt)`}
-          />
-        </svg>
-
-        <div
-          className="absolute inset-x-0 bottom-8 h-20 opacity-45"
-          style={{
-            background:
-              'radial-gradient(ellipse 46% 65% at 24% 60%, var(--xuan-elevated), transparent 72%), radial-gradient(ellipse 42% 60% at 78% 55%, var(--xuan-elevated), transparent 70%)',
-          }}
-        />
-      </div>
-
-      {/* Minimal, Refined Top Navigation Cluster & Study-Buddy Presence Bar */}
-      <header
-        className="relative z-20 shrink-0 px-4 sm:px-6 pb-2 flex flex-wrap items-center justify-between gap-2.5"
-        style={{
-          paddingTop: 'max(0.875rem, env(safe-area-inset-top, 0px))',
-        }}
-      >
-        {/* Top-Left Navigation Pill: Back, Seal, Group Name, One-Click Copy Code */}
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="inline-flex items-center gap-2 sm:gap-2.5 max-w-full px-2 py-1.5 rounded-2xl bg-xuan-elevated/90 dark:bg-night-slate/90 backdrop-blur-md border border-bamboo-deep/20 dark:border-bamboo-mid/20 shadow-xuan-whisper"
-        >
-          <button
-            type="button"
-            onClick={onBackToLanding}
-            aria-label={APP_COPY.islandScene.backToScroll}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[40px] rounded-xl text-sm font-sans text-ink-wash hover:text-ink-deep dark:text-ink-paper-light/80 dark:hover:text-ink-paper-light hover:bg-xuan-warm/80 dark:hover:bg-night-elevated transition-[background-color,color,transform] duration-150 tactile-press shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span className="sm:hidden">返案</span>
-            <span className="hidden sm:inline">{APP_COPY.islandScene.backToScroll}</span>
-          </button>
-
-          <span
-            aria-hidden="true"
-            className="w-px h-5 bg-bamboo-deep/20 dark:bg-bamboo-mid/20 shrink-0"
-          />
-
-          {group.sealText && (
-            <span
-              aria-hidden="true"
-              className="w-7 h-7 rounded-[4px] border border-cinnabar/70 bg-cinnabar/10 text-cinnabar dark:text-cinnabar-soft font-kaiti text-sm leading-none flex items-center justify-center shrink-0"
-            >
-              {group.sealText}
-            </span>
-          )}
-
-          <h1 className="font-kaiti text-base sm:text-lg font-medium tracking-wider text-ink-deep dark:text-ink-paper-light truncate max-w-[132px] sm:max-w-[240px]">
-            {group.name}
-          </h1>
-
-          {group.code && (
+        {group.subjects.length === 0 ? (
+          <div className="w-full h-full flex flex-col items-center justify-center px-6 text-center pointer-events-auto">
+            <div className="w-24 h-24 rounded-full bg-sageFill dark:bg-sageStroke/20 flex items-center justify-center mb-4 shadow-nodes-pill text-sageStroke dark:text-highlight-celadon">
+              <RoomIconGlyph iconKey={group.iconKey ?? 'nodes'} className="w-9 h-9" />
+            </div>
+            <p className="text-base font-semibold text-ink dark:text-ink-paper-light">
+              尚無科目白板
+            </p>
+            <p className="mt-1.5 text-sm text-muted dark:text-ink-mist max-w-sm">
+              {APP_COPY.islandScene.emptyIslandsPrompt}
+            </p>
             <button
               type="button"
-              onClick={handleCopyCode}
-              title={APP_COPY.islandScene.copyCode}
-              aria-label={`${APP_COPY.islandScene.copyCode} ${group.code}`}
-              className={[
-                'inline-flex items-center gap-1.5 px-2.5 py-1 min-h-[34px] rounded-xl border text-xs font-mono tabular-nums tracking-wider transition-[background-color,border-color,color,transform] duration-150 tactile-press shrink-0',
-                copiedCode
-                  ? 'bg-pine-jade/15 border-pine-jade/50 text-pine-jade dark:text-highlight-celadon'
-                  : 'bg-xuan-paper/90 dark:bg-night-ink/80 border-bamboo-deep/20 dark:border-bamboo-mid/20 text-ink-wash dark:text-ink-paper-light/80 hover:border-mineral-cyan/60 hover:text-ink-deep dark:hover:text-ink-paper-light',
-              ].join(' ')}
+              onClick={() => handleOpenSubjectModal(null)}
+              className="nodes-primary-pill mt-5 h-11 px-5 rounded-full inline-flex items-center gap-2 text-sm font-medium cursor-pointer"
             >
-              {copiedCode ? (
-                <>
-                  <Check className="w-3.5 h-3.5" />
-                  <span className="font-sans tracking-normal">
-                    {APP_COPY.islandScene.copiedCode}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span>{group.code}</span>
-                  <Copy className="w-3 h-3 opacity-70" />
-                </>
-              )}
+              <Plus className="w-4 h-4 stroke-[2.2]" />
+              <span>添加第一個科目</span>
             </button>
-          )}
-        </div>
-
-        {/* Online Study-Buddies Presence Pill & Capacity Indicator */}
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="inline-flex items-center gap-2.5 px-3 py-1.5 min-h-[42px] rounded-2xl bg-xuan-elevated/90 dark:bg-night-slate/90 backdrop-blur-md border border-bamboo-deep/20 dark:border-bamboo-mid/20 shadow-xuan-whisper"
-        >
-          <div className="flex items-center -space-x-1.5" aria-label="線上共讀書友">
-            {group.members.slice(0, 4).map((member) => (
-              <span
-                key={member.id}
-                title={member.name}
-                className={[
-                  'w-7 h-7 rounded-full border font-kaiti text-xs flex items-center justify-center shadow-xuan-whisper ring-2 ring-xuan-elevated dark:ring-night-slate',
-                  ACCENT_SEAL_CLASSES[member.accentToken],
-                ].join(' ')}
-              >
-                {member.sealChar}
-              </span>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-1.5 text-xs font-sans text-ink-wash dark:text-ink-paper-light/80">
-            <span
-              aria-hidden="true"
-              className={[
-                'w-2 h-2 rounded-full',
-                cloud.connected ? 'bg-mineral-cyan dark:bg-mineral-cyan-soft' : 'bg-ink-mist',
-              ].join(' ')}
-            />
-            <span className="tabular-nums">
-              {group.members.length} 位書友
-              {cloud.connected ? '共讀中' : '離線暫存'}
-            </span>
-          </div>
-
-          <span
-            aria-hidden="true"
-            className="hidden md:inline-block w-px h-4 bg-bamboo-deep/20 dark:bg-bamboo-mid/20"
-          />
-
-          <span className="hidden md:inline-flex items-center gap-1 text-xs font-mono tabular-nums text-ink-wash dark:text-ink-paper-light/75">
-            <span>
-              {subjectCount}/{MAX_SUBJECT_ISLANDS}
-            </span>
-            <span className="font-sans">{APP_COPY.islandScene.islandsCountLabel}</span>
-          </span>
-        </div>
-      </header>
-
-      {/* Active Layout Edit Mode Banner */}
-      <AnimatePresence>
-        {isLayoutEditMode && subjectCount > 0 && (
-          <motion.div
-            key="island-layout-banner"
-            initial={{ opacity: 0, transform: 'translate3d(-50%, -8px, 0)' }}
-            animate={{ opacity: 1, transform: 'translate3d(-50%, 0, 0)' }}
-            exit={{ opacity: 0, transform: 'translate3d(-50%, -8px, 0)' }}
-            transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
-            className="fixed top-[4.5rem] sm:top-20 left-1/2 z-30 max-w-[94vw] flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-mineral-cyan text-xuan-elevated shadow-xuan-float text-xs sm:text-sm"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-            <span className="font-kaiti tracking-wide truncate">
-              拖曳空島調整格局 · 點擊「−／＋」或拖曳右下角縮放各島大小
-            </span>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsLayoutEditMode(false);
-                setEditingIslandId(null);
-              }}
-              className="ml-1 px-2.5 py-0.5 rounded-full bg-xuan-elevated/20 hover:bg-xuan-elevated/35 text-xs font-sans font-medium transition-colors duration-150 shrink-0"
-            >
-              完成
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Main Zoomable & Pannable Floating Islands Sky Stage */}
-      <main className="relative z-10 flex-1 min-h-0 flex flex-col">
-        {subjectCount === 0 ? (
-          /* Composed Shuimo Empty State */
-          <div className="flex-1 flex flex-col items-center justify-center px-6 pb-20 text-center">
-            <motion.div
-              initial={{ opacity: 0, transform: reduceMotion ? 'scale(1)' : 'translate3d(0, 20px, 0) scale(0.94)' }}
-              animate={{ opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }}
-              transition={{ type: 'spring', stiffness: 120, damping: 18 }}
-              className="flex flex-col items-center max-w-md"
-            >
-              <div className="w-52 sm:w-60 opacity-70 animate-island-float">
-                <InkIslandArtwork variantIndex={0} />
-              </div>
-              <p className="mt-2 font-kaiti text-lg sm:text-xl text-ink-deep dark:text-ink-paper-light tracking-wide leading-relaxed">
-                {APP_COPY.islandScene.emptyIslandsPrompt}
-              </p>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleOpenCreate();
-                }}
-                className="mt-5 inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] rounded-xl font-sans text-sm font-medium bg-ink-deep text-xuan-paper dark:bg-xuan-paper dark:text-night-ink shadow-xuan-whisper hover:opacity-90 transition-[opacity,transform] duration-150 tactile-press"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{APP_COPY.islandScene.createSubjectSubmit}</span>
-              </button>
-            </motion.div>
           </div>
         ) : (
-          /* Unified Zoomable, Pannable, Arrangeable Open-Sky Archipelago (Desktop, iPad & Mobile) */
           <div
-            ref={skyViewportRef}
-            onPointerDown={handleSkyPointerDown}
-            onPointerMove={handleSkyPointerMove}
-            onPointerUp={handleSkyPointerUp}
-            onPointerCancel={handleSkyPointerUp}
-            style={{ touchAction: 'none' }}
-            className={`relative flex-1 w-full overflow-hidden ${
-              isPanningSky ? 'cursor-grabbing' : 'cursor-grab'
-            }`}
+            ref={stageRef}
+            style={{
+              transform: `translate3d(${camera.panX.toFixed(1)}px, ${camera.panY.toFixed(1)}px, 0) scale(${camera.zoom})`,
+              transformOrigin: '50% 50%',
+            }}
+            className="relative w-full h-full will-change-transform"
           >
-            <div
-              ref={skyStageRef}
-              style={{
-                transform: `translate3d(${camera.panX.toFixed(1)}px, ${camera.panY.toFixed(1)}px, 0) scale(${camera.zoom})`,
-                transformOrigin: '50% 50%',
-              }}
-              className="relative w-full h-full max-w-[1600px] mx-auto will-change-transform"
-            >
-              {/* Animated Flying Skiffs gliding dynamically between islands as they move */}
-              <FlyingSkiffsLayer subjects={group.subjects} className="z-0" />
+            {group.subjects.map((subject) => {
+              const colorKey = resolveSubjectBlobColorKey(subject);
+              const sizeKey = resolveSubjectBlobSizeKey(subject);
+              const pal = SUBJECT_BLOB_PALETTE[colorKey];
+              const diameter = SUBJECT_BLOB_SIZES[sizeKey].diameter;
+              const boxSize = getBlobBoxSize(diameter);
+              const phys = ensurePhysics(subject.id);
+              const initialPath = computeBlobPath(phys);
+              const gradId = `nodes-blob-grad-${subject.id}`;
+              const fillHighlight = darkMode ? pal.darkHighlight : pal.highlight;
+              const fillBase = darkMode ? pal.darkBase : pal.base;
+              const labelColor = darkMode ? pal.darkText : pal.text;
+              const fontSizeClass =
+                sizeKey === 'small'
+                  ? 'text-[15px]'
+                  : sizeKey === 'large'
+                    ? 'text-[18px]'
+                    : 'text-[16.5px]';
 
-              {/* Floating Shuimo Subject Islands positioned across customizable cloud strata */}
-              <div className="relative z-10 w-full h-full">
-                {group.subjects.map((subject, index) => {
-                  const isElevated =
-                    armedSubjectId === subject.id ||
-                    enteringSubjectId === subject.id ||
-                    editingIslandId === subject.id ||
-                    activeDragIslandId === subject.id ||
-                    activeResizeIslandId === subject.id;
-                  return (
-                    <div
-                      key={subject.id}
-                      style={{
-                        left: `${subject.position.x}%`,
-                        top: `${subject.position.y}%`,
+              return (
+                <div
+                  key={subject.id}
+                  ref={(el) => {
+                    if (el) blobElRefs.current.set(subject.id, el);
+                    else blobElRefs.current.delete(subject.id);
+                  }}
+                  data-subject-blob="true"
+                  data-subject-id={subject.id}
+                  data-blob-color={colorKey}
+                  data-blob-size={sizeKey}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`進入科目「${subject.name}」（${subject.mindMap.nodes.length} 個節點）`}
+                  style={{ width: `${boxSize}px`, height: `${boxSize}px` }}
+                  onPointerEnter={() => {
+                    ensurePhysics(subject.id).hovered = true;
+                  }}
+                  onPointerLeave={() => {
+                    ensurePhysics(subject.id).hovered = false;
+                  }}
+                  onPointerDown={(e) => handleBlobPointerDown(subject, e)}
+                  onPointerMove={(e) => handleBlobPointerMove(subject, e)}
+                  onPointerUp={(e) => handleBlobPointerUp(subject, e)}
+                  onPointerCancel={(e) => handleBlobPointerUp(subject, e)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onEnterSubject(subject, window.innerWidth * 0.5, window.innerHeight * 0.5);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setTouchFocusedId((prev) => (prev === subject.id ? null : subject.id));
+                  }}
+                  className={`nodes-subject-blob focus:outline-none ${
+                    fadingOutId === subject.id ? 'fading-out' : ''
+                  } ${touchFocusedId === subject.id ? 'touch-focused' : ''}`}
+                >
+                  <svg
+                    className="nodes-blob-svg"
+                    width="100%"
+                    height="100%"
+                    viewBox={`0 0 ${VIEWBOX_SIZE} ${VIEWBOX_SIZE}`}
+                    overflow="visible"
+                  >
+                    <defs>
+                      <radialGradient id={gradId} cx="36%" cy="32%" r="68%">
+                        <stop offset="0%" stopColor={fillHighlight} />
+                        <stop offset="100%" stopColor={fillBase} />
+                      </radialGradient>
+                    </defs>
+                    <path
+                      ref={(el) => {
+                        if (el) blobPathRefs.current.set(subject.id, el);
+                        else blobPathRefs.current.delete(subject.id);
                       }}
-                      className={[
-                        'absolute -translate-x-1/2 -translate-y-1/2',
-                        isElevated ? 'z-30' : 'z-10 hover:z-30 focus-within:z-30',
-                      ].join(' ')}
+                      d={initialPath}
+                      fill={`url(#${gradId})`}
+                      stroke="none"
+                    />
+                  </svg>
+
+                  {/* Hover / Focus Top-Center Edit & Delete Mini Circular Buttons */}
+                  <div className="nodes-blob-actions">
+                    <button
+                      type="button"
+                      data-blob-action="true"
+                      data-edit-subject={subject.id}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenSubjectModal(subject);
+                      }}
+                      title="編輯科目"
+                      aria-label={`編輯科目「${subject.name}」`}
+                      className="nodes-mini-icon-btn"
                     >
-                      {renderIslandNode(subject, index)}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      data-blob-action="true"
+                      data-delete-subject={subject.id}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => handleDeleteSubjectBlob(subject, e)}
+                      title="刪除科目"
+                      aria-label={`刪除科目「${subject.name}」`}
+                      className="nodes-mini-icon-btn del-btn"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Centered Subject Title */}
+                  <div className="absolute inset-0 flex flex-col items-center justify-center px-8 text-center pointer-events-none">
+                    <span
+                      className={`font-semibold tracking-wide leading-snug break-words ${fontSizeClass}`}
+                      style={{ color: labelColor }}
+                    >
+                      {subject.name}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </main>
 
-      {/* Bottom-Left Sky Camera Zoom & Archipelago Layout Control Pill */}
-      {subjectCount > 0 && (
-        <div
-          data-sky-control="true"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            bottom: 'max(1.25rem, env(safe-area-inset-bottom, 1.25rem))',
-            left: 'max(1rem, env(safe-area-inset-left, 1rem))',
-          }}
-          className="fixed z-30 inline-flex items-center gap-1.5 px-2 py-1.5 rounded-2xl bg-xuan-elevated/95 dark:bg-night-slate/95 backdrop-blur-md border border-bamboo-deep/20 dark:border-bamboo-mid/25 shadow-xuan-whisper"
+      {/* Top-Left: ← 返回 Soft Pill */}
+      <button
+        type="button"
+        data-board-control="true"
+        data-subject-back-btn="true"
+        onClick={onBackToLanding}
+        className="nodes-soft-pill fixed top-5 sm:top-6 left-4 sm:left-6 z-40 h-10 px-4 rounded-full flex items-center gap-2 text-[14px] font-medium cursor-pointer"
+        style={{ top: 'max(1.25rem, env(safe-area-inset-top, 1.25rem))' }}
+      >
+        <ArrowLeft className="w-4 h-4" />
+        <span>返回</span>
+      </button>
+
+      {/* Top-Center: Room Header Pill (Icon + Room Name -> Edit Room | #RoomCode -> Copy) */}
+      <div
+        data-board-control="true"
+        data-room-header-pill="true"
+        className="nodes-soft-pill fixed top-5 sm:top-6 left-1/2 -translate-x-1/2 z-40 h-10 pl-2 pr-2.5 rounded-full flex items-center gap-2 max-w-[calc(100vw-200px)] sm:max-w-[440px]"
+        style={{ top: 'max(1.25rem, env(safe-area-inset-top, 1.25rem))' }}
+      >
+        <button
+          type="button"
+          data-edit-room-trigger="true"
+          onClick={handleOpenRoomModal}
+          title="編輯房間名稱與圖示"
+          className="flex items-center gap-2 min-w-0 pr-1 rounded-full hover:opacity-80 transition-opacity cursor-pointer"
         >
-          {/* Zoom Out / Percentage / Zoom In */}
-          <div className="inline-flex items-center rounded-xl bg-xuan-paper/85 dark:bg-night-elevated/85 border border-bamboo-deep/15 dark:border-bamboo-mid/20 p-0.5">
-            <button
-              type="button"
-              onClick={() => zoomSkyAtPoint(camera.zoom - 0.18)}
-              disabled={camera.zoom <= SKY_MIN_ZOOM + 0.01}
-              aria-label="縮小空島視角"
-              title="縮小觀看空島全景"
-              className="p-1.5 rounded-lg text-ink-wash dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-slate disabled:opacity-35 transition-colors duration-150"
-            >
-              <ZoomOut className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setCamera(INITIAL_SKY_CAMERA)}
-              title="重設空島視角為 100%"
-              className="px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-ink-deep dark:text-ink-paper-light hover:text-mineral-cyan dark:hover:text-mineral-cyan-soft min-w-[42px] text-center"
-            >
-              {Math.round(camera.zoom * 100)}%
-            </button>
-            <button
-              type="button"
-              onClick={() => zoomSkyAtPoint(camera.zoom + 0.18)}
-              disabled={camera.zoom >= SKY_MAX_ZOOM - 0.01}
-              aria-label="放大空島視角"
-              title="放大細看空島水墨"
-              className="p-1.5 rounded-lg text-ink-wash dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-slate disabled:opacity-35 transition-colors duration-150"
-            >
-              <ZoomIn className="w-3.5 h-3.5" />
-            </button>
-          </div>
+          <span className="w-7 h-7 rounded-full bg-sageFill dark:bg-sageStroke/25 text-sageStroke dark:text-highlight-celadon flex items-center justify-center shrink-0">
+            <RoomIconGlyph iconKey={group.iconKey ?? 'nodes'} />
+          </span>
+          <span className="text-[14px] font-semibold text-ink dark:text-ink-paper-light truncate">
+            {group.name}
+          </span>
+        </button>
 
-          {isCustomCamera && (
+        {group.code && (
+          <>
+            <span className="w-px h-4 bg-line dark:bg-night-border shrink-0 hidden sm:inline-block" />
             <button
               type="button"
-              onClick={() => setCamera(INITIAL_SKY_CAMERA)}
-              aria-label="重設空島視角"
-              title="回到預設視角"
-              className="p-1.5 rounded-xl text-ink-wash dark:text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated transition-colors duration-150"
+              data-room-code-chip="true"
+              onClick={() => void handleCopyCode()}
+              title="點擊複製房間碼"
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-paper dark:bg-night-elevated hover:bg-xuan-warm dark:hover:bg-night-border text-[12px] font-mono font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors shrink-0 cursor-pointer"
             >
-              <LocateFixed className="w-4 h-4" />
+              {copiedCode ? (
+                <>
+                  <Check className="w-3 h-3 text-sageStroke" />
+                  <span>已複製</span>
+                </>
+              ) : (
+                <span>#{group.code}</span>
+              )}
             </button>
-          )}
+          </>
+        )}
+      </div>
 
-          {onUpdateIslandLayout && (
-            <>
-              <span
-                aria-hidden="true"
-                className="w-px h-5 bg-bamboo-deep/20 dark:bg-bamboo-mid/20"
-              />
+      {/* Top-Right: Unified Nodes Account / Cloud / Supabase / AI / Dark Mode Pill */}
+      <div
+        data-board-control="true"
+        className="fixed top-5 sm:top-6 right-4 sm:right-6 z-40"
+        style={{ top: 'max(1.25rem, env(safe-area-inset-top, 1.25rem))' }}
+      >
+        <CloudSyncWidget
+          cloud={cloud}
+          darkMode={darkMode}
+          onToggleDarkMode={onToggleDarkMode}
+          onToggleCloud={onToggleCloud}
+          onTriggerCloudSync={onTriggerCloudSync}
+          onToggleDemoCollab={onToggleDemoCollab}
+          onExportBackup={onExportBackup}
+          onAuthRegister={onAuthRegister}
+          onAuthLogin={onAuthLogin}
+          onAuthGoogleLogin={onAuthGoogleLogin}
+          onAuthLogout={onAuthLogout}
+          onSaveCloudConfig={onSaveCloudConfig}
+          onTestSupabase={onTestSupabase}
+          onBindLocalFolder={onBindLocalFolder}
+          onReconnectSavedLocalFolder={onReconnectSavedLocalFolder}
+          onBindGoogleDriveOAuth={onBindGoogleDriveOAuth}
+          onBindGoogleDriveToken={onBindGoogleDriveToken}
+          onUnbindDrive={onUnbindDrive}
+          onSaveNowToDrive={onSaveNowToDrive}
+          onReloadFromDrive={onReloadFromDrive}
+        />
+      </div>
+
+      {/* Bottom-Left: Lightweight Board Zoom & Recenter Pill (55%–200%) */}
+      <div
+        data-board-control="true"
+        data-subject-zoom-bar="true"
+        className="nodes-soft-pill fixed bottom-6 sm:bottom-7 left-4 sm:left-7 z-40 h-10 px-1.5 rounded-full flex items-center gap-0.5 text-xs"
+        style={{ bottom: 'max(1.5rem, env(safe-area-inset-bottom, 1.5rem))' }}
+      >
+        <button
+          type="button"
+          onClick={() => stepCameraZoom(-0.15)}
+          disabled={camera.zoom <= MIN_ZOOM + 0.01}
+          title="縮小科目白板"
+          aria-label="縮小科目白板"
+          className="w-7 h-7 rounded-full inline-flex items-center justify-center text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated disabled:opacity-35 transition-colors cursor-pointer"
+        >
+          <Minus className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={resetCamera}
+          title="重設視角為 100%"
+          className="min-w-[44px] px-1 h-7 rounded-full font-mono tabular-nums text-[12px] font-medium text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors cursor-pointer"
+        >
+          {Math.round(camera.zoom * 100)}%
+        </button>
+        <button
+          type="button"
+          onClick={() => stepCameraZoom(0.15)}
+          disabled={camera.zoom >= MAX_ZOOM - 0.01}
+          title="放大科目白板"
+          aria-label="放大科目白板"
+          className="w-7 h-7 rounded-full inline-flex items-center justify-center text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated disabled:opacity-35 transition-colors cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+        </button>
+        {(camera.zoom !== 1 || Math.abs(camera.panX) > 2 || Math.abs(camera.panY) > 2) && (
+          <>
+            <span className="w-px h-4 bg-line dark:bg-night-border mx-0.5" />
+            <button
+              type="button"
+              onClick={resetCamera}
+              title="回中定位"
+              aria-label="回中定位"
+              className="w-7 h-7 rounded-full inline-flex items-center justify-center text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors cursor-pointer"
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+            </button>
+          </>
+        )}
+      </div>
+
+      {/* Bottom-Right: Primary Solid Charcoal "+ 添加科目" Pill */}
+      <button
+        type="button"
+        data-board-control="true"
+        data-add-subject-btn="true"
+        onClick={() => handleOpenSubjectModal(null)}
+        className="nodes-primary-pill fixed bottom-6 sm:bottom-7 right-4 sm:right-7 z-40 h-12 px-5 rounded-full flex items-center gap-2 text-[14.5px] font-medium tracking-wide cursor-pointer"
+        style={{ bottom: 'max(1.5rem, env(safe-area-inset-bottom, 1.5rem))' }}
+      >
+        <Plus className="w-4 h-4 stroke-[2.2]" />
+        <span>添加科目</span>
+      </button>
+
+      {/* Bottom-Left Floating Toast (positioned neatly above zoom bar, supports 5s Undo Delete) */}
+      <AnimatePresence>
+        {toastState && (
+          <motion.div
+            key="subject-board-toast"
+            role="status"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: 0.18 }}
+            className="fixed bottom-20 left-4 sm:left-7 z-50 px-4 py-2.5 rounded-full bg-ink dark:bg-ink-paper-light text-paper dark:text-night-ink text-[13px] font-medium shadow-nodes-primary flex items-center gap-3 whitespace-nowrap"
+          >
+            <span>{toastState.text}</span>
+            {toastState.undoSubject && (
               <button
                 type="button"
-                aria-pressed={isLayoutEditMode}
-                onClick={() => {
-                  setIsLayoutEditMode((prev) => {
-                    const next = !prev;
-                    if (!next) setEditingIslandId(null);
-                    setArmedSubjectId(null);
-                    return next;
-                  });
-                }}
-                title={isLayoutEditMode ? '完成空島格局調整' : '拖曳位置與調整各空島大小'}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium transition-colors duration-150 tactile-press ${
-                  isLayoutEditMode
-                    ? 'bg-mineral-cyan text-xuan-elevated shadow-sm'
-                    : 'text-ink-deep dark:text-ink-paper-light hover:bg-xuan-warm dark:hover:bg-night-elevated'
-                }`}
+                data-undo-delete-subject="true"
+                onClick={handleUndoDeleteSubject}
+                className="text-rootFill dark:text-gold-deep hover:underline underline-offset-2 font-semibold cursor-pointer"
               >
-                {isLayoutEditMode ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    <span className="font-kaiti">完成格局</span>
-                  </>
-                ) : (
-                  <>
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-mineral-cyan dark:text-mineral-cyan-soft" />
-                    <span className="font-kaiti">調整格局</span>
-                  </>
-                )}
+                復原
               </button>
-
-              {isLayoutEditMode && onResetIslandsLayout && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onResetIslandsLayout(group.id);
-                    setCamera(INITIAL_SKY_CAMERA);
-                  }}
-                  aria-label="重設所有空島預設格局與大小"
-                  title="恢復預設格局"
-                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs text-ink-wash dark:text-ink-mist hover:text-cinnabar dark:hover:text-cinnabar-soft hover:bg-xuan-warm dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline font-kaiti">恢復預設</span>
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Gentle Max-15 Capacity Notice Toast */}
-      <AnimatePresence>
-        {limitNoticeVisible && (
-          <motion.div
-            key="max-islands-toast"
-            role="status"
-            aria-live="polite"
-            initial={{ opacity: 0, transform: 'translate3d(-50%, 12px, 0) scale(0.96)' }}
-            animate={{ opacity: 1, transform: 'translate3d(-50%, 0, 0) scale(1)' }}
-            exit={{ opacity: 0, transform: 'translate3d(-50%, 8px, 0) scale(0.96)' }}
-            transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
-            className="fixed z-40 left-1/2 bottom-24 sm:bottom-8 max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-2xl bg-xuan-elevated/95 dark:bg-night-slate/95 backdrop-blur-md border border-cinnabar/35 shadow-xuan-float text-xs sm:text-sm font-sans text-ink-deep dark:text-ink-paper-light text-center"
-          >
-            {APP_COPY.islandScene.maxReachedNotice}
+            )}
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Bottom-Right Realistic Small Chinese Ink Brush FAB */}
-      <InkBrushFab
-        count={subjectCount}
-        maxCount={MAX_SUBJECT_ISLANDS}
-        onClick={handleOpenCreate}
-      />
+      {/* Modal 1: Add / Edit Subject (with 16 Morandi Colors in 4×4 Grid + Small/Medium/Large Size) */}
+      <AnimatePresence>
+        {subjectModalOpen && (
+          <motion.div
+            key="subject-modal-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setSubjectModalOpen(false);
+            }}
+            className="fixed inset-0 bg-ink/20 dark:bg-night-ink/70 backdrop-blur-[2px] flex items-center justify-center p-4 z-50"
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="nodes-subject-modal-title"
+              initial={{ opacity: 0, y: 10, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.97 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full max-w-[400px] bg-surface dark:bg-night-slate border border-line/80 dark:border-night-line rounded-3xl p-6 shadow-nodes-modal"
+            >
+              <div className="flex items-center justify-between mb-5">
+                <h2
+                  id="nodes-subject-modal-title"
+                  className="text-[17px] font-bold text-ink dark:text-ink-paper-light"
+                >
+                  {editingSubjectId ? '編輯科目' : '添加科目'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setSubjectModalOpen(false)}
+                  aria-label="關閉科目視窗"
+                  className="w-8 h-8 rounded-full hover:bg-paper dark:hover:bg-night-elevated flex items-center justify-center text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
-      {/* Create Subject Modal with 15 Live Image-1 Shuimo Island Previews */}
-      <CreateSubjectModal
-        open={modalOpen}
-        existingSubjects={group.subjects}
-        onClose={() => setModalOpen(false)}
-        onCreate={handleCreateSubject}
-      />
+              <form onSubmit={handleSubjectFormSubmit} className="space-y-5">
+                <div>
+                  <label
+                    htmlFor="nodes-subject-name"
+                    className="block text-[13px] font-medium text-muted dark:text-ink-mist mb-2"
+                  >
+                    科目名稱
+                  </label>
+                  <input
+                    ref={subjectNameInputRef}
+                    id="nodes-subject-name"
+                    type="text"
+                    required
+                    maxLength={16}
+                    value={subjectNameDraft}
+                    onChange={(e) => setSubjectNameDraft(e.target.value)}
+                    placeholder="例如：憲法、系統架構、閱讀筆記"
+                    className="w-full h-11 px-4 rounded-2xl bg-paper dark:bg-night-ink text-[14.5px] text-ink dark:text-ink-paper-light outline-none focus:ring-2 focus:ring-ink/20 dark:focus:ring-rootStroke/40 transition-all"
+                  />
+                </div>
+
+                {/* 16 Morandi Soft Pastel Gradient Swatches (4×4 Grid) */}
+                <div>
+                  <div className="flex items-center justify-between mb-2.5">
+                    <span className="text-[13px] font-medium text-muted dark:text-ink-mist">
+                      柔和配色（16 色）
+                    </span>
+                    <span className="text-[12px] font-medium text-ink dark:text-ink-paper-light">
+                      {selectedPaletteInfo.name}
+                    </span>
+                  </div>
+                  <div
+                    data-subject-color-grid="true"
+                    className="grid grid-cols-4 sm:grid-cols-8 gap-2.5 sm:gap-2 justify-items-center"
+                  >
+                    {SUBJECT_BLOB_COLOR_ORDER.map((colorKey) => {
+                      const pal = SUBJECT_BLOB_PALETTE[colorKey];
+                      const active = selectedColor === colorKey;
+                      const gradHi = darkMode ? pal.darkHighlight : pal.highlight;
+                      const gradBase = darkMode ? pal.darkBase : pal.base;
+                      return (
+                        <button
+                          key={colorKey}
+                          type="button"
+                          data-color-swatch={colorKey}
+                          title={pal.name}
+                          aria-label={pal.name}
+                          aria-pressed={active}
+                          onClick={() => setSelectedColor(colorKey)}
+                          style={{
+                            background: `radial-gradient(circle at 35% 32%, ${gradHi}, ${gradBase})`,
+                          }}
+                          className={`w-9 h-9 sm:w-8 sm:h-8 rounded-full flex items-center justify-center transition-transform cursor-pointer ${
+                            active
+                              ? 'scale-110 ring-2 ring-offset-2 ring-ink dark:ring-ink-paper-light ring-offset-surface dark:ring-offset-night-slate'
+                              : 'hover:scale-105'
+                          }`}
+                        >
+                          {active && (
+                            <Check
+                              className="w-3.5 h-3.5 stroke-[2.6]"
+                              style={{ color: darkMode ? pal.darkText : pal.text }}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Size Selector (小 / 中 / 大) */}
+                <div>
+                  <span className="block text-[13px] font-medium text-muted dark:text-ink-mist mb-2.5">
+                    尺寸大小
+                  </span>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {(['small', 'medium', 'large'] as const).map((sizeKey) => {
+                      const item = SUBJECT_BLOB_SIZES[sizeKey];
+                      const active = selectedSize === sizeKey;
+                      const dotPx = sizeKey === 'small' ? 12 : sizeKey === 'large' ? 20 : 16;
+                      return (
+                        <button
+                          key={sizeKey}
+                          type="button"
+                          data-size-choice={sizeKey}
+                          onClick={() => setSelectedSize(sizeKey)}
+                          className={`h-11 rounded-2xl flex items-center justify-center gap-2 text-[13.5px] font-medium transition-all cursor-pointer ${
+                            active
+                              ? 'bg-ink dark:bg-ink-paper-light text-paper dark:text-night-ink shadow-sm'
+                              : 'bg-paper dark:bg-night-elevated text-ink dark:text-ink-paper-light hover:opacity-90'
+                          }`}
+                        >
+                          <span
+                            className={`rounded-full inline-block ${
+                              active
+                                ? 'bg-paper/85 dark:bg-night-ink/80'
+                                : 'bg-ink/25 dark:bg-ink-paper-light/30'
+                            }`}
+                            style={{ width: `${dotPx}px`, height: `${dotPx}px` }}
+                          />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-1 flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSubjectModalOpen(false)}
+                    className="flex-1 h-11 rounded-2xl bg-paper dark:bg-night-elevated text-[14px] font-medium text-ink dark:text-ink-paper-light hover:opacity-90 transition-opacity"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    data-subject-submit-btn="true"
+                    className="nodes-primary-pill flex-1 h-11 rounded-2xl text-[14px] font-medium cursor-pointer"
+                  >
+                    {editingSubjectId ? '儲存變更' : '建立科目'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal 2: Room Settings (Edit Name, Choose 6 Geometric Icons, Copy Room Code, Danger Delete Group) */}
+      <AnimatePresence>
+        {roomModalOpen && (
+          <motion.div
+            key="room-modal-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setRoomModalOpen(false);
+            }}
+            className="fixed inset-0 bg-ink/20 dark:bg-night-ink/70 backdrop-blur-[2px] flex items-center justify-center p-4 z-50"
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="nodes-room-modal-title"
+              initial={{ opacity: 0, y: 10, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.97 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full max-w-[380px] bg-surface dark:bg-night-slate border border-line/80 dark:border-night-line rounded-3xl p-6 shadow-nodes-modal"
+            >
+              <div className="flex items-center justify-between mb-5">
+                <h3
+                  id="nodes-room-modal-title"
+                  className="text-[17px] font-bold text-ink dark:text-ink-paper-light"
+                >
+                  房間設定
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setRoomModalOpen(false)}
+                  aria-label="關閉房間設定"
+                  className="w-8 h-8 rounded-full hover:bg-paper dark:hover:bg-night-elevated flex items-center justify-center text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleRoomFormSubmit} className="space-y-5">
+                <div>
+                  <label
+                    htmlFor="nodes-room-name-input"
+                    className="block text-[13px] font-medium text-muted dark:text-ink-mist mb-2"
+                  >
+                    房間名稱
+                  </label>
+                  <input
+                    ref={roomNameInputRef}
+                    id="nodes-room-name-input"
+                    type="text"
+                    required
+                    maxLength={24}
+                    value={roomNameDraft}
+                    onChange={(e) => setRoomNameDraft(e.target.value)}
+                    placeholder="例如：法研讀書會"
+                    className="w-full h-11 px-4 rounded-2xl bg-paper dark:bg-night-ink text-[14.5px] text-ink dark:text-ink-paper-light outline-none focus:ring-2 focus:ring-ink/20 dark:focus:ring-rootStroke/40 transition-all"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-[13px] font-medium text-muted dark:text-ink-mist mb-2.5">
+                    幾何圖示
+                  </span>
+                  <div className="grid grid-cols-6 gap-2">
+                    {ROOM_ICON_KEYS.map((item) => {
+                      const active = roomIconDraft === item.key;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          title={item.label}
+                          aria-label={item.label}
+                          onClick={() => setRoomIconDraft(item.key)}
+                          className={`h-11 rounded-2xl flex items-center justify-center transition-all cursor-pointer ${
+                            active
+                              ? 'bg-ink dark:bg-ink-paper-light text-paper dark:text-night-ink shadow-sm scale-105'
+                              : 'bg-paper dark:bg-night-elevated text-ink dark:text-ink-paper-light hover:opacity-85'
+                          }`}
+                        >
+                          <RoomIconGlyph iconKey={item.key} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {group.code && (
+                  <div className="flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-paper dark:bg-night-ink">
+                    <span className="text-[12.5px] text-muted dark:text-ink-mist">房間碼</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCode()}
+                      className="inline-flex items-center gap-1.5 font-mono text-[13px] font-semibold text-ink dark:text-ink-paper-light hover:underline underline-offset-2 cursor-pointer"
+                    >
+                      <span>#{group.code}</span>
+                      <Copy className="w-3.5 h-3.5 text-muted dark:text-ink-mist" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="pt-1 flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setRoomModalOpen(false)}
+                    className="flex-1 h-11 rounded-2xl bg-paper dark:bg-night-elevated text-[14px] font-medium text-ink dark:text-ink-paper-light hover:opacity-90 transition-opacity"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    className="nodes-primary-pill flex-1 h-11 rounded-2xl text-[14px] font-medium cursor-pointer"
+                  >
+                    儲存設定
+                  </button>
+                </div>
+              </form>
+
+              {/* Danger Zone: Permanently Delete Entire Group (Syncs to Cloud/Supabase) */}
+              <div className="mt-5 pt-4 border-t border-line dark:border-night-line">
+                {!confirmDeleteRoom ? (
+                  <button
+                    type="button"
+                    data-room-delete-btn="true"
+                    onClick={() => setConfirmDeleteRoom(true)}
+                    className="w-full h-10 rounded-2xl bg-danger-fill dark:bg-danger/15 text-danger dark:text-danger-soft text-[13.5px] font-medium hover:opacity-90 transition-opacity inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>刪除整個群組</span>
+                  </button>
+                ) : (
+                  <div className="rounded-2xl bg-danger-fill/80 dark:bg-danger/15 border border-danger/30 p-3 space-y-2.5">
+                    <p className="text-xs text-danger dark:text-danger-soft leading-relaxed text-center font-medium">
+                      確定永久刪除「{group.name}」與內部 {group.subjects.length} 個科目？
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteRoom(false)}
+                        className="h-9 rounded-xl bg-surface dark:bg-night-elevated text-xs font-medium text-ink dark:text-ink-paper-light"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        data-room-delete-confirm="true"
+                        onClick={handleConfirmDeleteGroup}
+                        className="h-9 rounded-xl bg-danger text-surface text-xs font-medium hover:opacity-90"
+                      >
+                        確定刪除
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

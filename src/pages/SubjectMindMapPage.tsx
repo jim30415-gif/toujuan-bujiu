@@ -1030,8 +1030,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         setSelectedRelationId(null);
         showToast(
           archivedToDrive
-            ? '已將畫作裱裝入卷，並自動歸檔原圖至個人雲端硬碟（assets/）'
-            : '已將畫作裱裝入卷',
+            ? '已將圖片加入白板，並自動歸檔原圖至個人雲端硬碟（assets/）'
+            : '已將圖片加入白板',
         );
       })();
     },
@@ -1490,7 +1490,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   return (
     <div className="relative w-full h-full overflow-hidden select-none">
-      {/* Top Floating Calligraphy Toolbar */}
+      {/* Top Floating Nodes Toolbar */}
       <MindMapToolbar
         subjectName={subject.name}
         groupName={group.name}
@@ -1512,8 +1512,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         connectStatusText={
           activeTool === 'connect'
             ? connectSourceLabel
-              ? `起點「${connectSourceLabel}」— 請點選目標節點或畫框建立關聯線`
-              : '請點選起點（心智圖節點或裱裝畫框）以建立關聯線'
+              ? `起點「${connectSourceLabel}」— 請點選目標節點或圖片建立關聯線`
+              : '請點選起點（心智圖節點或圖片）以建立關聯線'
             : null
         }
         onBackToGroup={onBackToGroup}
@@ -1539,7 +1539,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onCancelConnect={() => handleChangeTool('select')}
       />
 
-      {/* Infinite Xuan-Paper Whiteboard Surface */}
+      {/* Infinite Nodes Warm-Paper Dot-Grid Whiteboard Surface */}
       <div
         ref={canvasRef}
         onPointerDown={handleCanvasPointerDown}
@@ -1552,13 +1552,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         style={{
           touchAction: 'none',
           backgroundImage:
-            'radial-gradient(circle, rgba(142, 115, 66, 0.22) 1px, transparent 1px)',
+            'radial-gradient(circle, var(--nodes-border-strong) 1.15px, transparent 1.15px)',
           backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
           backgroundPosition: `calc(50% + ${Math.round(camera.panX)}px) calc(50% + ${Math.round(
             camera.panY,
           )}px)`,
         }}
-        className={`relative z-10 w-full h-full overflow-hidden ${canvasCursorClass}`}
+        className={`relative z-10 w-full h-full overflow-hidden bg-paper dark:bg-night-ink ${canvasCursorClass}`}
       >
         {/* World Transform Origin Layer */}
         <div
@@ -1577,7 +1577,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             layer="highlighter"
           />
 
-          {/* 2. Mounted Painting Canvas Image Frames (supports node <-> image relation linking!) */}
+          {/* 2. Canvas Image Cards (supports node <-> image relation linking!) */}
           {mindMap.images.map((item) => (
             <CanvasImageFrame
               key={item.id}
@@ -1637,7 +1637,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             onRelationTransformEnd={handleRelationTransformEnd}
           />
 
-          {/* 4. Calligraphy Mind Map Nodes with 4-Directional '+' Expansion & Multi-Select */}
+          {/* 4. Nodes Mind-Map Cards with 4-Directional '+' Expansion & Multi-Select */}
           {mindMap.nodes.map((node) => {
             const nodeIsSelected = selectedNodeSet.has(node.id);
             const nodeIsDragging =
@@ -1678,7 +1678,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             );
           })}
 
-          {/* 4b. Live Xuan-Gold Marquee Selection Rectangle */}
+          {/* 4b. Live Marquee Selection Rectangle */}
           {marqueeRect && (
             <div
               aria-hidden="true"
@@ -1688,11 +1688,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 width: Math.abs(marqueeRect.currentX - marqueeRect.startX),
                 height: Math.abs(marqueeRect.currentY - marqueeRect.startY),
               }}
-              className="pointer-events-none absolute z-[36] rounded-lg border-2 border-dashed border-gold-radiant bg-gold-radiant/15 dark:bg-gold-radiant/20"
+              className="pointer-events-none absolute z-[36] rounded-xl border-2 border-dashed border-rootStroke bg-rootFill/40 dark:bg-rootStroke/20"
             />
           )}
 
-          {/* 5. Brush ink annotations ABOVE nodes + Eraser ring */}
+          {/* 5. Brush annotations ABOVE nodes + Eraser ring */}
           <FreehandInkLayer
             strokes={mindMap.strokes}
             activeStroke={activeStroke}
@@ -1714,9 +1714,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               >
                 <MousePointer2 className={`w-4 h-4 drop-shadow-sm -rotate-12 ${accent.icon}`} />
                 <span
-                  className={`mt-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-kaiti text-xs tracking-wide shadow-xuan-whisper whitespace-nowrap ${accent.pill}`}
+                  className={`mt-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium shadow-nodes-pill whitespace-nowrap ${accent.pill}`}
                 >
-                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-[2px] bg-xuan-elevated/20 text-[10px] font-semibold">
+                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-surface/20 text-[10px] font-semibold">
                     {cursor.sealChar}
                   </span>
                   <span>{cursor.name}</span>
@@ -1730,9 +1730,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       {/* Subtle Bottom-Left Interaction Guide on Desktop */}
       <div
         style={{ bottom: 'calc(0.875rem + env(safe-area-inset-bottom, 0px))' }}
-        className="pointer-events-none fixed left-4 z-20 hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-full bg-xuan-elevated/85 dark:bg-night-slate/85 backdrop-blur-sm border border-bamboo-deep/15 dark:border-bamboo-mid/20 text-[11px] text-ink-wash dark:text-ink-mist shadow-xuan-whisper"
+        className="pointer-events-none fixed left-4 z-20 hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface/90 dark:bg-night-slate/90 backdrop-blur-sm border border-line dark:border-night-line text-[11px] text-muted dark:text-ink-mist shadow-nodes-pill"
       >
-        <span>懸停「＋」展枝 · 關聯可連圖片</span>
+        <span>懸停「＋」新增分支 · 關聯線可連圖片</span>
         <span aria-hidden="true">·</span>
         <span>Shift+點擊或拉框複選</span>
         <span aria-hidden="true">·</span>
@@ -1742,7 +1742,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       {/* Subtle Bottom-Right Node/Relation Counter Pill */}
       <div
         style={{ bottom: 'calc(0.875rem + env(safe-area-inset-bottom, 0px))' }}
-        className="pointer-events-none fixed right-4 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full bg-xuan-elevated/85 dark:bg-night-slate/85 backdrop-blur-sm border border-bamboo-deep/15 dark:border-bamboo-mid/20 text-[11px] font-mono tabular-nums text-ink-wash dark:text-ink-mist shadow-xuan-whisper"
+        className="pointer-events-none fixed right-4 z-20 flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface/90 dark:bg-night-slate/90 backdrop-blur-sm border border-line dark:border-night-line text-[11px] font-mono tabular-nums text-muted dark:text-ink-mist shadow-nodes-pill"
       >
         <span>{mindMap.nodes.length} 節點</span>
         {mindMap.relations.length > 0 && (
@@ -1754,12 +1754,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         {mindMap.images.length > 0 && (
           <>
             <span aria-hidden="true">·</span>
-            <span>{mindMap.images.length} 畫框</span>
+            <span>{mindMap.images.length} 圖片</span>
           </>
         )}
       </div>
 
-      {/* Floating Xuan Toast Notification */}
+      {/* Floating Nodes Toast Notification */}
       <AnimatePresence>
         {toastMessage && (
           <motion.div
@@ -1769,11 +1769,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             initial={{ opacity: 0, transform: 'translate3d(-50%, 12px, 0) scale(0.96)' }}
             animate={{ opacity: 1, transform: 'translate3d(-50%, 0, 0) scale(1)' }}
             exit={{ opacity: 0, transform: 'translate3d(-50%, 8px, 0) scale(0.96)' }}
-            transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             style={{ bottom: 'calc(1.25rem + env(safe-area-inset-bottom, 0px))' }}
-            className="fixed left-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-full bg-ink-deep/95 dark:bg-xuan-elevated/95 text-xuan-elevated dark:text-ink-deep shadow-xuan-float text-sm font-kaiti tracking-wide max-w-[90vw]"
+            className="fixed left-1/2 z-50 flex items-center gap-2 px-4 py-2.5 rounded-full bg-ink/95 dark:bg-surface/95 text-surface dark:text-ink shadow-nodes-primary text-sm font-medium max-w-[90vw]"
           >
-            <CheckCircle2 className="w-4 h-4 text-gold-radiant shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-rootStroke shrink-0" />
             <span className="truncate">{toastMessage}</span>
           </motion.div>
         )}

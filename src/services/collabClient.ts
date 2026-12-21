@@ -1890,6 +1890,56 @@ export async function supabaseSaveSubjectPosition(
   }).catch(() => undefined);
 }
 
+export async function supabaseUpdateGroup(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  groupId: string,
+  patch: { readonly name?: string; readonly sealText?: string },
+): Promise<void> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const body: Record<string, unknown> = {};
+  if (patch.name !== undefined) body.name = patch.name;
+  if (patch.sealText !== undefined) body.seal_text = patch.sealText;
+  if (Object.keys(body).length === 0) return;
+  await fetch(`${base}/rest/v1/study_groups?id=eq.${encodeURIComponent(groupId)}`, {
+    method: 'PATCH',
+    headers: supabaseHeaders(anonKey, user.token),
+    body: JSON.stringify(body),
+  }).catch(() => undefined);
+}
+
+export async function supabaseUpdateSubjectMeta(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  subjectId: string,
+  patch: { readonly name?: string; readonly variantIndex?: number },
+): Promise<void> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  const body: Record<string, unknown> = { updated_at: Date.now() };
+  if (patch.name !== undefined) body.name = patch.name;
+  if (typeof patch.variantIndex === 'number') body.variant_index = patch.variantIndex;
+  await fetch(`${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`, {
+    method: 'PATCH',
+    headers: supabaseHeaders(anonKey, user.token),
+    body: JSON.stringify(body),
+  }).catch(() => undefined);
+}
+
+export async function supabaseDeleteSubject(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  subjectId: string,
+): Promise<void> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  await fetch(`${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`, {
+    method: 'DELETE',
+    headers: supabaseHeaders(anonKey, user.token),
+  }).catch(() => undefined);
+}
+
 /**
  * Native Phoenix WebSocket Realtime connection for Supabase Broadcast, Presence, and Postgres Changes.
  */

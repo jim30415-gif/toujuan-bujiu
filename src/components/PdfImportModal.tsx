@@ -196,11 +196,11 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
       {isOpen && (
         <motion.div
           key="pdf-import-backdrop"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink-deep/45 dark:bg-night-ink/70 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-ink/30 dark:bg-night-ink/75 backdrop-blur-sm"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18, ease: [0.23, 1, 0.32, 1] }}
+          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
           onClick={() => {
             if (!isImporting) onClose();
           }}
@@ -210,27 +210,27 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby="pdf-import-modal-title"
-            initial={{ opacity: 0, scale: 0.95, y: 10 }}
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 8 }}
-            transition={{ duration: 0.22, ease: [0.23, 1, 0.32, 1] }}
+            exit={{ opacity: 0, scale: 0.96, y: 6 }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl max-h-[90dvh] overflow-y-auto overscroll-contain rounded-2xl bg-xuan-elevated dark:bg-night-slate border border-bamboo-deep/25 dark:border-bamboo-mid/30 shadow-xuan-float text-ink-deep dark:text-ink-paper-light"
+            className="w-full max-w-xl max-h-[90dvh] overflow-y-auto overscroll-contain rounded-[24px] bg-surface dark:bg-night-slate border border-line dark:border-night-line shadow-nodes-modal text-ink dark:text-ink-paper-light"
           >
             {/* Header */}
-            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-bamboo-deep/15 dark:border-bamboo-mid/20">
+            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-line dark:border-night-line">
               <div className="flex items-start gap-3">
-                <span className="mt-0.5 w-9 h-9 rounded-full bg-gold-radiant/15 border border-gold-radiant/40 flex items-center justify-center text-gold-deep dark:text-gold-radiant shrink-0">
+                <span className="mt-0.5 w-9 h-9 rounded-full bg-rootFill dark:bg-rootStroke/20 border border-rootStroke/50 flex items-center justify-center text-gold-deep dark:text-rootStroke shrink-0">
                   <Sparkles className="w-4 h-4" />
                 </span>
                 <div>
                   <h2
                     id="pdf-import-modal-title"
-                    className="font-kaiti text-lg font-semibold tracking-wide"
+                    className="text-base font-bold tracking-tight"
                   >
                     {copy.title}
                   </h2>
-                  <p className="text-xs text-ink-wash dark:text-ink-mist mt-0.5 leading-relaxed">
+                  <p className="text-xs text-muted dark:text-ink-mist mt-0.5 leading-relaxed">
                     {copy.subtitle}
                   </p>
                 </div>
@@ -240,7 +240,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                 disabled={isImporting}
                 onClick={onClose}
                 aria-label="關閉視窗"
-                className="w-8 h-8 rounded-full flex items-center justify-center text-ink-wash dark:text-ink-mist hover:bg-xuan-warm dark:hover:bg-night-elevated disabled:opacity-40 transition-colors duration-150 tactile-press shrink-0"
+                className="w-8 h-8 rounded-full flex items-center justify-center text-muted dark:text-ink-mist hover:bg-paper dark:hover:bg-night-elevated disabled:opacity-40 transition-colors duration-150 tactile-press shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -250,19 +250,19 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
               {/* Universal AI API Inline Config */}
               {!isImporting && (
                 <div
-                  className={`rounded-xl p-3.5 border text-xs space-y-2.5 ${
+                  className={`rounded-2xl p-3.5 border text-xs space-y-2.5 ${
                     aiReady
-                      ? 'bg-pine-jade/10 dark:bg-pine-jade/15 border-pine-jade/30'
-                      : 'bg-xuan-warm/65 dark:bg-night-elevated/70 border-gold-radiant/35'
+                      ? 'bg-sageFill/70 dark:bg-sageStroke/15 border-sageStroke/35'
+                      : 'bg-paper dark:bg-night-elevated/80 border-line dark:border-night-border'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-ink-deep dark:text-ink-paper-light">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-ink dark:text-ink-paper-light">
                       <Sparkles
                         className={`w-3.5 h-3.5 ${
                           aiReady
-                            ? 'text-pine-jade dark:text-highlight-celadon'
-                            : 'text-gold-deep dark:text-gold-radiant'
+                            ? 'text-sageStroke dark:text-highlight-celadon'
+                            : 'text-gold-deep dark:text-rootStroke'
                         }`}
                       />
                       {aiReady
@@ -274,7 +274,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                       <button
                         type="button"
                         onClick={() => setShowKeyInput((prev) => !prev)}
-                        className="text-[11px] font-medium text-mineral-cyan dark:text-mineral-cyan-soft hover:underline"
+                        className="text-[11px] font-medium text-blueStroke dark:text-mineral-cyan-soft hover:underline"
                       >
                         {keySavedBadge
                           ? '已儲存'
@@ -293,19 +293,19 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     <form onSubmit={handleSaveKeyQuick} className="space-y-2 pt-0.5">
                       <div className="flex items-center gap-2">
                         <div className="relative flex-1">
-                          <KeyRound className="w-3.5 h-3.5 text-ink-mist absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <KeyRound className="w-3.5 h-3.5 text-muted-soft absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                           <input
                             type={showKeyText ? 'text' : 'password'}
                             value={aiKeyDraft}
                             onChange={(e) => setAiKeyDraft(e.target.value)}
                             placeholder="填入任意 AI API Key（OpenAI / Gemini / Claude / OpenRouter⋯）"
-                            className="w-full min-h-[38px] pl-8 pr-10 py-1 rounded-lg bg-xuan-elevated dark:bg-night-slate text-base sm:text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                            className="w-full min-h-[38px] pl-8 pr-10 py-1 rounded-xl bg-surface dark:bg-night-slate text-base sm:text-xs font-mono text-ink dark:text-ink-paper-light placeholder:text-muted-soft border border-line dark:border-night-border focus:border-ink dark:focus:border-rootStroke focus:outline-none"
                           />
                           <button
                             type="button"
                             onClick={() => setShowKeyText((prev) => !prev)}
                             aria-label={showKeyText ? '隱藏金鑰' : '顯示金鑰'}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-mist hover:text-ink-deep dark:hover:text-ink-paper-light"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-soft hover:text-ink dark:hover:text-ink-paper-light"
                           >
                             {showKeyText ? (
                               <EyeOff className="w-3.5 h-3.5" />
@@ -316,7 +316,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                         </div>
                         <button
                           type="submit"
-                          className="shrink-0 inline-flex items-center gap-1 min-h-[38px] px-3 py-1 rounded-lg bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink text-xs font-medium hover:opacity-90 transition-opacity duration-150 tactile-press"
+                          className="shrink-0 inline-flex items-center gap-1 min-h-[38px] px-3.5 py-1 rounded-xl bg-ink dark:bg-rootStroke text-surface dark:text-night-ink text-xs font-semibold hover:opacity-90 transition-opacity duration-150 tactile-press"
                         >
                           <Check className="w-3.5 h-3.5" />
                           <span>儲存</span>
@@ -328,14 +328,14 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                           value={aiBaseUrlDraft}
                           onChange={(e) => setAiBaseUrlDraft(e.target.value)}
                           placeholder="API 網址（選填，留空自動判斷）"
-                          className="w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-xuan-elevated dark:bg-night-slate text-base sm:text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          className="w-full min-h-[36px] px-2.5 py-1 rounded-xl bg-surface dark:bg-night-slate text-base sm:text-xs font-mono text-ink dark:text-ink-paper-light placeholder:text-muted-soft border border-line dark:border-night-border focus:border-ink dark:focus:border-rootStroke focus:outline-none"
                         />
                         <input
                           type="text"
                           value={aiModelDraft}
                           onChange={(e) => setAiModelDraft(e.target.value)}
                           placeholder="模型名稱（選填，例：gpt-4o-mini）"
-                          className="w-full min-h-[36px] px-2.5 py-1 rounded-lg bg-xuan-elevated dark:bg-night-slate text-base sm:text-xs font-mono text-ink-deep dark:text-ink-paper-light placeholder:text-ink-mist border border-ink-deep/15 dark:border-ink-paper-light/15 focus:border-gold-radiant focus:outline-none"
+                          className="w-full min-h-[36px] px-2.5 py-1 rounded-xl bg-surface dark:bg-night-slate text-base sm:text-xs font-mono text-ink dark:text-ink-paper-light placeholder:text-muted-soft border border-line dark:border-night-border focus:border-ink dark:focus:border-rootStroke focus:outline-none"
                         />
                       </div>
                     </form>
@@ -346,17 +346,17 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
               {/* Synthesizing loading state */}
               {isImporting ? (
                 <div className="py-12 flex flex-col items-center justify-center text-center gap-4">
-                  <div className="w-14 h-14 rounded-full bg-xuan-warm dark:bg-night-elevated border border-gold-radiant/45 flex items-center justify-center shadow-xuan-whisper">
-                    <Loader2 className="w-6 h-6 text-gold-deep dark:text-gold-radiant animate-spin" />
+                  <div className="w-14 h-14 rounded-full bg-rootFill dark:bg-night-elevated border border-rootStroke/50 flex items-center justify-center shadow-nodes-pill">
+                    <Loader2 className="w-6 h-6 text-gold-deep dark:text-rootStroke animate-spin" />
                   </div>
                   <div className="space-y-1">
-                    <p className="font-kaiti text-lg text-ink-deep dark:text-ink-paper-light">
+                    <p className="text-base font-semibold text-ink dark:text-ink-paper-light">
                       {aiReady
                         ? 'AI 正在研讀 PDF 並生成心智圖脈絡⋯'
                         : copy.generatingLabel}
                     </p>
                     {sourceLabel && (
-                      <p className="text-xs text-ink-mist font-mono truncate max-w-xs mx-auto">
+                      <p className="text-xs text-muted dark:text-ink-mist font-mono truncate max-w-xs mx-auto">
                         {sourceLabel}
                       </p>
                     )}
@@ -365,33 +365,33 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
               ) : previewOutcome && previewMap && outlinePreview ? (
                 /* Generated Mind Map Preview */
                 <div className="space-y-4">
-                  <div className="rounded-xl p-4 bg-xuan-paper dark:bg-night-elevated border border-gold-radiant/35 space-y-3">
+                  <div className="rounded-2xl p-4 bg-paper dark:bg-night-elevated border border-line dark:border-night-border space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] tracking-wide font-medium border ${
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] tracking-wide font-medium border ${
                             previewOutcome.source === 'gemini-ai'
-                              ? 'bg-pine-jade/15 border-pine-jade/30 text-pine-jade dark:text-highlight-celadon'
+                              ? 'bg-sageFill dark:bg-sageStroke/20 border-sageStroke/35 text-sageStroke dark:text-highlight-celadon'
                               : previewOutcome.source === 'local-pdfjs'
-                                ? 'bg-mineral-cyan/10 border-mineral-cyan/30 text-mineral-cyan dark:text-mineral-cyan-soft'
-                                : 'bg-gold-radiant/15 border-gold-radiant/35 text-gold-deep dark:text-gold-radiant'
+                                ? 'bg-blueFill dark:bg-blueStroke/20 border-blueStroke/35 text-blueStroke dark:text-mineral-cyan-soft'
+                                : 'bg-rootFill dark:bg-rootStroke/20 border-rootStroke/40 text-gold-deep dark:text-rootStroke'
                           }`}
                         >
                           {previewOutcome.source === 'gemini-ai'
-                            ? 'Gemini 2.5 Flash AI 解析完成'
+                            ? 'AI 解析完成'
                             : previewOutcome.source === 'local-pdfjs'
-                              ? '本機 PDF 文字結構解析（設定 Gemini Key 可升級多模態 AI 解析）'
-                              : '內建講義範例大綱'}
+                              ? '本機 PDF 文字結構解析（設定 AI API 可升級多模態 AI 解析）'
+                              : '內建範例文件大綱'}
                         </span>
-                        <h3 className="font-kaiti text-xl font-semibold text-ink-deep dark:text-ink-paper-light mt-1.5">
+                        <h3 className="text-lg font-bold text-ink dark:text-ink-paper-light mt-1.5">
                           {outlinePreview.root.text}
                         </h3>
                       </div>
                       <div className="flex items-center gap-2 text-xs">
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-xuan-warm dark:bg-night-slate border border-bamboo-deep/25 text-ink-deep dark:text-ink-paper-light font-mono tabular-nums">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-surface dark:bg-night-slate border border-line dark:border-night-border text-ink dark:text-ink-paper-light font-mono tabular-nums">
                           {previewMap.nodes.length} 節點
                         </span>
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-cinnabar/10 border border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft font-mono tabular-nums">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-danger/10 border border-danger/25 text-danger dark:text-danger-soft font-mono tabular-nums">
                           <GitFork className="w-3 h-3" />
                           {previewMap.relations.length} 條關聯線
                         </span>
@@ -405,9 +405,9 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                         return (
                           <div
                             key={branch.id}
-                            className="rounded-lg p-2.5 bg-xuan-elevated dark:bg-night-slate border border-bamboo-deep/20 dark:border-bamboo-mid/20"
+                            className="rounded-xl p-2.5 bg-surface dark:bg-night-slate border border-line dark:border-night-line"
                           >
-                            <p className="font-kaiti text-sm font-semibold text-ink-deep dark:text-ink-paper-light">
+                            <p className="text-sm font-semibold text-ink dark:text-ink-paper-light">
                               {branch.text}
                             </p>
                             {subPoints.length > 0 && (
@@ -415,7 +415,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                                 {subPoints.map((pt) => (
                                   <li
                                     key={pt.id}
-                                    className="font-kaiti text-xs text-ink-wash dark:text-ink-mist truncate"
+                                    className="text-xs text-muted dark:text-ink-mist truncate"
                                   >
                                     · {pt.text}
                                   </li>
@@ -428,12 +428,12 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     </div>
 
                     {previewMap.relations.length > 0 && (
-                      <div className="pt-2 border-t border-bamboo-deep/15 dark:border-bamboo-mid/15 flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-ink-mist">跨分支關聯：</span>
+                      <div className="pt-2 border-t border-line dark:border-night-line flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-muted dark:text-ink-mist">跨分支關聯：</span>
                         {previewMap.relations.map((rel) => (
                           <span
                             key={rel.id}
-                            className="font-kaiti text-xs px-2 py-0.5 rounded-full bg-xuan-elevated dark:bg-night-slate border border-cinnabar/30 text-cinnabar dark:text-cinnabar-soft"
+                            className="text-xs px-2.5 py-0.5 rounded-full bg-surface dark:bg-night-slate border border-danger/30 text-danger dark:text-danger-soft"
                           >
                             {rel.label}
                           </span>
@@ -442,7 +442,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     )}
                   </div>
 
-                  <p className="text-xs text-ink-mist">
+                  <p className="text-xs text-muted dark:text-ink-mist">
                     套用後將以四向均勻散開構圖呈現在目前白板（可用工具列「復原」鍵回到原本畫布）。
                   </p>
 
@@ -453,15 +453,15 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                         setPreviewOutcome(null);
                         setErrorMsg('');
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm text-ink-wash dark:text-ink-mist hover:bg-xuan-warm dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm text-muted dark:text-ink-mist hover:bg-paper dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      重新選擇文獻
+                      重新選擇文件
                     </button>
                     <button
                       type="button"
                       onClick={handleApply}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl font-kaiti text-base font-medium bg-ink-deep text-xuan-elevated dark:bg-gold-radiant dark:text-night-ink hover:opacity-90 shadow-xuan-whisper transition-opacity duration-150 tactile-press"
+                      className="inline-flex items-center gap-2 px-5 py-2 rounded-full text-sm font-semibold bg-ink text-surface dark:bg-rootStroke dark:text-night-ink hover:opacity-90 shadow-nodes-primary transition-opacity duration-150 tactile-press"
                     >
                       <Sparkles className="w-4 h-4" />
                       {copy.applyBtn}
@@ -478,10 +478,10 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     }}
                     onDragLeave={() => setIsDragOver(false)}
                     onDrop={handleDrop}
-                    className={`rounded-xl border-2 border-dashed p-6 text-center transition-colors duration-150 ${
+                    className={`rounded-2xl border-2 border-dashed p-6 text-center transition-colors duration-150 ${
                       isDragOver
-                        ? 'border-gold-radiant bg-gold-radiant/10'
-                        : 'border-bamboo-deep/35 dark:border-bamboo-mid/35 bg-xuan-paper/75 dark:bg-night-elevated/55 hover:border-gold-radiant'
+                        ? 'border-rootStroke bg-rootFill/40 dark:bg-rootStroke/15'
+                        : 'border-borderStrong dark:border-night-border bg-paper/80 dark:bg-night-elevated/60 hover:border-rootStroke'
                     }`}
                   >
                     <input
@@ -492,20 +492,20 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                       className="hidden"
                     />
                     <div className="flex flex-col items-center gap-2.5">
-                      <span className="w-11 h-11 rounded-full bg-xuan-warm dark:bg-night-slate border border-bamboo-deep/25 flex items-center justify-center text-bamboo-deep dark:text-bamboo-light">
+                      <span className="w-11 h-11 rounded-full bg-surface dark:bg-night-slate border border-line dark:border-night-border flex items-center justify-center text-ink dark:text-ink-paper-light shadow-sm">
                         <FileUp className="w-5 h-5" />
                       </span>
                       <div className="space-y-1">
                         <button
                           type="button"
                           onClick={() => fileInputRef.current?.click()}
-                          className="px-4 py-1.5 rounded-full bg-ink-deep text-xuan-elevated dark:bg-gold-radiant dark:text-night-ink text-sm font-medium hover:opacity-90 transition-opacity duration-150 tactile-press"
+                          className="px-4 py-1.5 rounded-full bg-ink text-surface dark:bg-rootStroke dark:text-night-ink text-sm font-semibold hover:opacity-90 transition-opacity duration-150 tactile-press"
                         >
                           {copy.uploadCta}
                         </button>
-                        <p className="text-xs text-ink-mist">
+                        <p className="text-xs text-muted dark:text-ink-mist">
                           {aiReady
-                            ? '將以 Gemini 2.5 Flash 多模態引擎完整辨識 PDF 內文、表格與圖示'
+                            ? '將以已設定的 AI API 自動辨識 PDF 內文、表格並建立心智圖'
                             : '支援拖曳本機 PDF 講義、論文或筆記檔案至此'}
                         </p>
                       </div>
@@ -515,7 +515,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                   {errorMsg && (
                     <p
                       role="alert"
-                      className="text-xs text-cinnabar dark:text-cinnabar-soft bg-cinnabar/10 border border-cinnabar/25 rounded-lg px-3 py-2 leading-relaxed"
+                      className="text-xs text-danger dark:text-danger-soft bg-danger/10 border border-danger/25 rounded-xl px-3 py-2 leading-relaxed"
                     >
                       {errorMsg}
                     </p>
@@ -523,7 +523,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
 
                   {/* Built-in Sample PDF Presets */}
                   <div className="space-y-2.5">
-                    <p className="text-xs font-medium tracking-wider text-ink-wash dark:text-ink-mist">
+                    <p className="text-xs font-medium tracking-wider text-muted dark:text-ink-mist">
                       {copy.orTrySample}
                     </p>
                     <div className="space-y-2">
@@ -532,22 +532,22 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                           key={preset.id}
                           type="button"
                           onClick={() => void handlePickSample(preset.id)}
-                          className="w-full text-left flex items-center justify-between gap-3 rounded-xl px-4 py-3 bg-xuan-paper/80 dark:bg-night-elevated/65 border border-bamboo-deep/20 dark:border-bamboo-mid/25 hover:border-gold-radiant dark:hover:border-gold-radiant transition-colors duration-150 tactile-press"
+                          className="w-full text-left flex items-center justify-between gap-3 rounded-2xl px-4 py-3 bg-paper dark:bg-night-elevated/70 border border-line dark:border-night-border hover:border-rootStroke dark:hover:border-rootStroke transition-colors duration-150 tactile-press"
                         >
                           <div className="flex items-center gap-3 min-w-0">
-                            <span className="w-9 h-9 rounded-lg bg-cinnabar/10 border border-cinnabar/20 text-cinnabar dark:text-cinnabar-soft flex items-center justify-center shrink-0">
+                            <span className="w-9 h-9 rounded-xl bg-danger/10 border border-danger/20 text-danger dark:text-danger-soft flex items-center justify-center shrink-0">
                               <FileText className="w-4 h-4" />
                             </span>
                             <div className="min-w-0">
-                              <p className="font-kaiti text-base font-medium text-ink-deep dark:text-ink-paper-light truncate">
+                              <p className="text-sm font-semibold text-ink dark:text-ink-paper-light truncate">
                                 {preset.title}
                               </p>
-                              <p className="text-xs text-ink-mist truncate font-mono">
+                              <p className="text-xs text-muted dark:text-ink-mist truncate font-mono">
                                 {preset.filename} · {preset.pages} 頁
                               </p>
                             </div>
                           </div>
-                          <span className="text-xs font-medium text-gold-deep dark:text-gold-radiant whitespace-nowrap px-2.5 py-1 rounded-full bg-gold-radiant/15">
+                          <span className="text-xs font-semibold text-gold-deep dark:text-rootStroke whitespace-nowrap px-2.5 py-1 rounded-full bg-rootFill dark:bg-rootStroke/20">
                             一鍵生成
                           </span>
                         </button>
