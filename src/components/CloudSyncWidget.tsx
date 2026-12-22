@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Cloud,
+  CloudUpload,
   Copy,
   Eye,
   EyeOff,
@@ -44,11 +45,15 @@ import type {
   CloudConfigPatch,
   CloudSyncState,
   CollaboratorPresence,
+  CollabUploadOptions,
+  CollabUploadResult,
+  StudyGroup,
   SupabaseTestResult,
 } from '../types';
 
 export interface CloudSyncWidgetProps {
   readonly cloud: CloudSyncState;
+  readonly groups?: readonly StudyGroup[];
   readonly darkMode?: boolean;
   readonly onToggleDarkMode?: () => void;
   readonly onToggleCloud: () => void;
@@ -80,6 +85,8 @@ export interface CloudSyncWidgetProps {
   readonly onUnbindDrive?: () => void;
   readonly onSaveNowToDrive?: () => Promise<{ readonly ok: boolean; readonly error?: string }>;
   readonly onReloadFromDrive?: () => Promise<{ readonly ok: boolean; readonly error?: string }>;
+  readonly onUploadToCollab?: (options?: CollabUploadOptions) => Promise<CollabUploadResult>;
+  readonly onActiveGroupRemapped?: (oldId: string, newId: string) => void;
   readonly className?: string;
 }
 
@@ -138,6 +145,7 @@ const GoogleBrandMark: React.FC = () => (
 
 export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   cloud,
+  groups = [],
   darkMode = false,
   onToggleDarkMode,
   onTriggerCloudSync,
@@ -151,6 +159,8 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   onUnbindDrive,
   onSaveNowToDrive,
   onReloadFromDrive,
+  onUploadToCollab,
+  onActiveGroupRemapped,
   className = '',
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -188,6 +198,13 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSuccess, setAuthSuccess] = useState<string | null>(null);
 
+  // Upload Personal / Google Drive notes to Co-Editing state
+  const [uploadingCollab, setUploadingCollab] = useState(false);
+  const [uploadingRoomId, setUploadingRoomId] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
   // Tab 3: Universal AI API state
   const [aiKeyDraft, setAiKeyDraft] = useState(cloud.aiApiKey || cloud.geminiApiKey);
   const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState(cloud.aiApiBaseUrl);
@@ -209,8 +226,11 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   const hasRememberedGoogleUser = Boolean(drive.userEmail || drive.userName);
   const isGoogleExpired = hasRememberedGoogleUser && !drive.connected;
   const isPersonalDriveActive = drive.connected;
-  const isCollabLoggedIn = Boolean(cloud.user && cloud.connected);
-  const isSyncing = cloud.syncStatus === 'syncing' || driveBusy || testingSupabase;
+  const isCollabLoggedIn = Boolean(cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'));
+  const remoteOrigin: 'supabase' | 'backend' = cloud.mode === 'backend' ? 'backend' : 'supabase';
+  const nonEmptyGroups = groups.filter((g) => !g.isEmpty);
+  const unsyncedGroups = nonEmptyGroups.filter((g) => g.syncOrigin !== remoteOrigin);
+  const isSyncing = cloud.syncStatus === 'syncing' || driveBusy || testingSupabase || uploadingCollab;
   const aiReady = Boolean(
     cloud.aiBackendConfigured || (cloud.aiApiKey || cloud.geminiApiKey).trim() || cloud.aiApiBaseUrl.trim(),
   );
@@ -225,12 +245,15 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     setAiModelDraft(cloud.aiModel);
     setActiveTab(cloud.mode === 'supabase' && !drive.connected ? 'supabase' : 'drive');
     setShowApiConfigDetails(false);
-    setShowSupabaseConfigDetails(!buildSupabase.configured);
+    setShowSupabaseConfigDetails(!buildSupabase.configured && !cloud.user);
     setShowEmailAuthForm(false);
     setAuthError(null);
     setAuthSuccess(null);
     setDriveError(null);
     setDriveNotice(null);
+    setUploadProgress(null);
+    setUploadSuccess(null);
+    setUploadError(null);
     setSupabaseTestResult(null);
     setAiSaved(false);
     setCidSavedToast(false);
@@ -251,13 +274,13 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
   useEffect(() => {
     if (!isOpen) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !authLoading && !driveBusy) {
+      if (event.key === 'Escape' && !authLoading && !driveBusy && !uploadingCollab) {
         setIsOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, authLoading, driveBusy]);
+  }, [isOpen, authLoading, driveBusy, uploadingCollab]);
 
   const statusBadgeText = isCollabLoggedIn
     ? 'Supabase 共編中'
@@ -506,6 +529,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
         return;
       }
       setPassword('');
+      setShowSupabaseConfigDetails(false);
       setAuthSuccess(
         authMode === 'register'
           ? '帳號已建立，已開啟 Supabase 即時共編。'
@@ -524,6 +548,47 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
       await onAuthLogout?.();
     } finally {
       setAuthLoading(false);
+    }
+  };
+
+  const handleUploadToCollab = async (options?: {
+    readonly groupIds?: readonly string[];
+    readonly fromGoogleDrive?: boolean;
+  }) => {
+    if (!onUploadToCollab) return;
+    setUploadingCollab(true);
+    setUploadingRoomId(options?.groupIds?.length === 1 ? options.groupIds[0] : null);
+    setUploadProgress(
+      options?.fromGoogleDrive
+        ? '正在讀取 Google 雲端筆記並上傳至共編⋯'
+        : '正在將筆記上傳至共編書庫⋯',
+    );
+    setUploadError(null);
+    setUploadSuccess(null);
+    try {
+      const res = await onUploadToCollab({
+        groupIds: options?.groupIds,
+        fromGoogleDrive: options?.fromGoogleDrive,
+        onProgress: (msg) => setUploadProgress(msg),
+      });
+      if (!res.ok) {
+        setUploadError(res.error || '上傳至共編失敗，請檢查 Supabase 連線後再試。');
+        return;
+      }
+      if (res.groups) {
+        for (const summary of res.groups) {
+          if (summary.originalId !== summary.id) {
+            onActiveGroupRemapped?.(summary.originalId, summary.id);
+          }
+        }
+      }
+      setUploadSuccess(
+        res.message || `已成功上傳 ${res.uploadedGroups} 個群組（共 ${res.uploadedSubjects} 個科目）至共編！`,
+      );
+    } finally {
+      setUploadingCollab(false);
+      setUploadingRoomId(null);
+      setUploadProgress(null);
     }
   };
 
@@ -617,7 +682,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             onClick={(event) => {
-              if (event.target === event.currentTarget && !authLoading && !driveBusy) {
+              if (event.target === event.currentTarget && !authLoading && !driveBusy && !uploadingCollab) {
                 setIsOpen(false);
               }
             }}
@@ -717,7 +782,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                     <button
                       type="button"
                       onClick={() => setIsOpen(false)}
-                      disabled={authLoading || driveBusy}
+                      disabled={authLoading || driveBusy || uploadingCollab}
                       aria-label="關閉視窗"
                       className="inline-flex items-center justify-center w-9 h-9 -mr-1 rounded-xl text-muted dark:text-ink-paper-light/70 hover:bg-paper dark:hover:bg-night-elevated hover:text-ink dark:hover:text-ink-paper-light transition-colors duration-150 tactile-press"
                     >
@@ -932,12 +997,44 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleGoogleConnect(true)}
-                              disabled={driveBusy}
+                              disabled={driveBusy || uploadingCollab}
                               className="shrink-0 inline-flex items-center justify-center min-h-[42px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/85 hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs font-medium disabled:opacity-55 transition-colors duration-150 tactile-press"
                             >
                               切換帳號
                             </button>
                           </div>
+
+                          {isCollabLoggedIn && onUploadToCollab ? (
+                            <button
+                              type="button"
+                              data-tab1-drive-to-collab="true"
+                              onClick={() => void handleUploadToCollab({ fromGoogleDrive: true })}
+                              disabled={driveBusy || uploadingCollab}
+                              className="w-full inline-flex items-center justify-center gap-2 min-h-[42px] px-3.5 py-2 rounded-xl bg-mineral-cyan/15 dark:bg-mineral-cyan/25 text-mineral-cyan dark:text-mineral-cyan-soft border border-mineral-cyan/35 hover:bg-mineral-cyan/20 text-xs sm:text-sm font-semibold disabled:opacity-55 transition-colors duration-150 tactile-press"
+                            >
+                              <CloudUpload className="w-4 h-4 shrink-0" />
+                              <span>
+                                {uploadingCollab
+                                  ? '正在上傳雲端筆記至共編⋯'
+                                  : '將 Google 雲端筆記上傳至 Supabase 共編'}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              data-goto-supabase-upload="true"
+                              onClick={() => setActiveTab('supabase')}
+                              className="w-full inline-flex items-center justify-between gap-2 min-h-[38px] px-3 py-2 rounded-xl bg-xuan-elevated/80 dark:bg-night-slate/85 border border-ink-deep/10 dark:border-ink-paper-light/15 text-xs text-ink-wash dark:text-ink-paper-light/85 hover:text-ink-deep dark:hover:text-ink-paper-light transition-colors duration-150"
+                            >
+                              <span className="inline-flex items-center gap-1.5 min-w-0">
+                                <CloudUpload className="w-3.5 h-3.5 text-mineral-cyan dark:text-mineral-cyan-soft shrink-0" />
+                                <span className="truncate">
+                                  要把個人雲端筆記放上共編？點此前往「Supabase 共編」登入上傳
+                                </span>
+                              </span>
+                              <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -1008,6 +1105,34 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                       </div>
                     </div>
 
+                    {uploadProgress && (
+                      <p
+                        role="status"
+                        data-collab-upload-progress="true"
+                        className="text-xs text-mineral-cyan dark:text-mineral-cyan-soft bg-mineral-cyan/10 border border-mineral-cyan/25 rounded-lg px-3 py-2 leading-relaxed"
+                      >
+                        {uploadProgress}
+                      </p>
+                    )}
+                    {uploadSuccess && (
+                      <p
+                        role="status"
+                        data-collab-upload-status="success"
+                        className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2 leading-relaxed"
+                      >
+                        {uploadSuccess}
+                      </p>
+                    )}
+                    {uploadError && (
+                      <p
+                        role="alert"
+                        data-collab-upload-status="error"
+                        className="text-xs text-cinnabar dark:text-cinnabar-soft bg-cinnabar/10 border border-cinnabar/25 rounded-lg px-3 py-2 leading-relaxed"
+                      >
+                        {uploadError}
+                      </p>
+                    )}
+
                     {driveNotice && (
                       <p
                         role="status"
@@ -1052,14 +1177,17 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                 {/* ========================================================= */}
                 {activeTab === 'supabase' && (
                   <div className="space-y-3.5">
-                    {/* Supabase Connection Card (collapses neatly when Vercel env defaults are ready) */}
+                    {/* Supabase Connection Card (collapses neatly when Vercel env defaults are ready or signed in) */}
                     <div className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-ink-deep/10 dark:border-ink-paper-light/15 p-4 space-y-2.5">
-                      {buildSupabase.configured && !showSupabaseConfigDetails ? (
+                      {(buildSupabase.configured || Boolean(cloud.user)) &&
+                      !showSupabaseConfigDetails ? (
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-pine-jade dark:text-highlight-celadon min-w-0">
                             <CheckCircle2 className="w-4 h-4 shrink-0" />
                             <span className="truncate">
-                              Supabase 共編書庫已就緒（Vercel 環境變數）
+                              {buildSupabase.configured
+                                ? 'Supabase 共編書庫已就緒（Vercel 環境變數）'
+                                : 'Supabase 共編書庫已連線'}
                             </span>
                           </span>
                           <button
@@ -1073,7 +1201,7 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
                         </div>
                       ) : (
                         <>
-                          {buildSupabase.configured && (
+                          {(buildSupabase.configured || Boolean(cloud.user)) && (
                             <div className="flex items-center justify-between gap-2 pb-1 border-b border-ink-deep/10 dark:border-ink-paper-light/10">
                               <span className="text-xs font-medium text-ink-deep dark:text-ink-paper-light">
                                 Supabase 連線設定
@@ -1240,78 +1368,242 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
 
                     {/* Collaborator Account Section */}
                     {cloud.user ? (
-                      <div className="rounded-xl bg-xuan-warm/60 dark:bg-night-elevated/75 border border-ink-deep/10 dark:border-ink-paper-light/10 p-4 space-y-3">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-3 min-w-0">
-                            {cloud.user.avatarUrl ? (
-                              <img
-                                src={cloud.user.avatarUrl}
-                                alt={cloud.user.displayName}
-                                referrerPolicy="no-referrer"
-                                className="w-10 h-10 rounded-full object-cover border border-ink-deep/15 dark:border-ink-paper-light/20 shrink-0 bg-xuan-elevated"
-                              />
-                            ) : (
-                              <span
-                                className={`inline-flex items-center justify-center w-10 h-10 rounded-[4px] font-kaiti text-lg shrink-0 ${getSealBadgeClass(
-                                  cloud.user.accentToken,
-                                )}`}
-                              >
-                                {cloud.user.sealChar}
-                              </span>
-                            )}
-                            <div className="min-w-0">
-                              <p className="font-kaiti text-base font-semibold text-ink-deep dark:text-ink-paper-light truncate">
-                                {cloud.user.displayName}
-                              </p>
-                              <p className="text-xs font-mono text-ink-wash dark:text-ink-mist truncate">
-                                {cloud.user.email}
-                              </p>
+                      <div className="space-y-3">
+                        <div className="rounded-xl bg-xuan-warm/60 dark:bg-night-elevated/75 border border-ink-deep/10 dark:border-ink-paper-light/10 p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              {cloud.user.avatarUrl ? (
+                                <img
+                                  src={cloud.user.avatarUrl}
+                                  alt={cloud.user.displayName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-10 h-10 rounded-full object-cover border border-ink-deep/15 dark:border-ink-paper-light/20 shrink-0 bg-xuan-elevated"
+                                />
+                              ) : (
+                                <span
+                                  className={`inline-flex items-center justify-center w-10 h-10 rounded-[4px] font-kaiti text-lg shrink-0 ${getSealBadgeClass(
+                                    cloud.user.accentToken,
+                                  )}`}
+                                >
+                                  {cloud.user.sealChar}
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-kaiti text-base font-semibold text-ink-deep dark:text-ink-paper-light truncate">
+                                  {cloud.user.displayName}
+                                </p>
+                                <p className="text-xs font-mono text-ink-wash dark:text-ink-mist truncate">
+                                  {cloud.user.email}
+                                </p>
+                              </div>
                             </div>
+
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-pine-jade dark:text-highlight-celadon shrink-0">
+                              {cloud.connected ? (
+                                <Wifi className="w-3.5 h-3.5" />
+                              ) : (
+                                <WifiOff className="w-3.5 h-3.5 text-ink-mist" />
+                              )}
+                              <span>{cloud.onlinePeerCount} 人在線</span>
+                            </span>
                           </div>
 
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-pine-jade dark:text-highlight-celadon shrink-0">
-                            {cloud.connected ? (
-                              <Wifi className="w-3.5 h-3.5" />
-                            ) : (
-                              <WifiOff className="w-3.5 h-3.5 text-ink-mist" />
+                          {authSuccess && (
+                            <p
+                              role="status"
+                              className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2"
+                            >
+                              {authSuccess}
+                            </p>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={onTriggerCloudSync}
+                              disabled={isSyncing}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-ink-deep dark:bg-bamboo-mid text-xuan-paper dark:text-night-ink text-xs sm:text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
+                            >
+                              <RefreshCw className="w-4 h-4" />
+                              <span>{isSyncing ? '同步中⋯' : '立即同步'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleLogoutClick()}
+                              disabled={authLoading || uploadingCollab}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/80 hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs sm:text-sm font-medium transition-colors duration-150 tactile-press"
+                            >
+                              <LogOut className="w-4 h-4" />
+                              <span>登出</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Upload Personal / Google Drive Notes Straight Into Co-Editing */}
+                        {onUploadToCollab && (
+                          <div
+                            data-collab-upload-panel="true"
+                            className="rounded-xl bg-xuan-warm/55 dark:bg-night-elevated/70 border border-mineral-cyan/25 dark:border-mineral-cyan-soft/25 p-4 space-y-3"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-ink-deep dark:text-ink-paper-light">
+                                <CloudUpload className="w-4 h-4 text-mineral-cyan dark:text-mineral-cyan-soft shrink-0" />
+                                <span>上傳個人／雲端筆記至共編</span>
+                              </span>
+                              <span
+                                data-unsynced-count-badge="true"
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                                  unsyncedGroups.length > 0
+                                    ? 'bg-gold-radiant/15 text-gold-deep dark:text-gold-glow border-gold-radiant/40'
+                                    : 'bg-pine-jade/15 text-pine-jade dark:text-highlight-celadon border-pine-jade/30'
+                                }`}
+                              >
+                                {unsyncedGroups.length > 0
+                                  ? `${unsyncedGroups.length} 個尚未上傳`
+                                  : '全部已共編'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <button
+                                type="button"
+                                data-upload-unsynced-collab="true"
+                                disabled={uploadingCollab || nonEmptyGroups.length === 0}
+                                onClick={() => void handleUploadToCollab()}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-mineral-cyan text-xuan-elevated text-xs font-semibold hover:opacity-90 disabled:opacity-45 transition-opacity duration-150 tactile-press"
+                              >
+                                <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {uploadingCollab && !uploadingRoomId
+                                    ? '上傳中⋯'
+                                    : unsyncedGroups.length > 0
+                                      ? `一鍵上傳未同步群組 (${unsyncedGroups.length})`
+                                      : `全部重新同步至共編 (${nonEmptyGroups.length})`}
+                                </span>
+                              </button>
+
+                              {drive.connected && (
+                                <button
+                                  type="button"
+                                  data-upload-drive-to-collab="true"
+                                  disabled={uploadingCollab}
+                                  onClick={() => void handleUploadToCollab({ fromGoogleDrive: true })}
+                                  className="shrink-0 inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl border border-mineral-cyan/35 bg-xuan-elevated dark:bg-night-slate text-mineral-cyan dark:text-mineral-cyan-soft text-xs font-medium hover:bg-mineral-cyan/10 disabled:opacity-45 transition-colors duration-150 tactile-press"
+                                >
+                                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                                  <span>從 Google 雲端匯入上傳</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {nonEmptyGroups.length > 0 && (
+                              <div className="max-h-44 overflow-y-auto nodes-custom-scroll space-y-1.5 pr-0.5">
+                                {nonEmptyGroups.map((g) => {
+                                  const isSynced = g.syncOrigin === remoteOrigin;
+                                  const isThisUploading = uploadingCollab && uploadingRoomId === g.id;
+                                  const originLabel = isSynced
+                                    ? '已共編'
+                                    : g.syncOrigin === 'drive'
+                                      ? '雲端 · 未上傳'
+                                      : '本機 · 未上傳';
+                                  return (
+                                    <div
+                                      key={g.id}
+                                      data-upload-room-row={g.id}
+                                      data-room-sync-origin={g.syncOrigin ?? 'local'}
+                                      className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-xuan-elevated/90 dark:bg-night-slate/90 border border-ink-deep/10 dark:border-ink-paper-light/10"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className="text-xs font-semibold text-ink-deep dark:text-ink-paper-light truncate">
+                                            {g.name}
+                                          </span>
+                                          <span
+                                            className={`shrink-0 px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${
+                                              isSynced
+                                                ? 'bg-pine-jade/10 text-pine-jade dark:text-highlight-celadon border-pine-jade/25'
+                                                : 'bg-gold-radiant/15 text-gold-deep dark:text-gold-glow border-gold-radiant/35'
+                                            }`}
+                                          >
+                                            {originLabel}
+                                          </span>
+                                        </div>
+                                        <p className="text-[11px] font-mono text-ink-wash dark:text-ink-mist truncate mt-0.5">
+                                          #{g.code} · {g.subjects.length} 個科目
+                                        </p>
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        data-upload-room-btn={g.id}
+                                        disabled={uploadingCollab}
+                                        onClick={() => void handleUploadToCollab({ groupIds: [g.id] })}
+                                        className={`shrink-0 inline-flex items-center gap-1 min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-medium disabled:opacity-45 transition-colors duration-150 tactile-press ${
+                                          isSynced
+                                            ? 'border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/80 hover:bg-xuan-warm dark:hover:bg-night-elevated'
+                                            : 'bg-ink-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink hover:opacity-90'
+                                        }`}
+                                      >
+                                        <CloudUpload className="w-3 h-3 shrink-0" />
+                                        <span>
+                                          {isThisUploading
+                                            ? '上傳中⋯'
+                                            : isSynced
+                                              ? '覆蓋同步'
+                                              : '上傳共編'}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
                             )}
-                            <span>{cloud.onlinePeerCount} 人在線</span>
-                          </span>
-                        </div>
 
-                        {authSuccess && (
-                          <p
-                            role="status"
-                            className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2"
-                          >
-                            {authSuccess}
-                          </p>
+                            {uploadProgress && (
+                              <p
+                                role="status"
+                                data-collab-upload-progress="true"
+                                className="text-xs text-mineral-cyan dark:text-mineral-cyan-soft bg-mineral-cyan/10 border border-mineral-cyan/25 rounded-lg px-3 py-2 leading-relaxed"
+                              >
+                                {uploadProgress}
+                              </p>
+                            )}
+                            {uploadSuccess && (
+                              <p
+                                role="status"
+                                data-collab-upload-status="success"
+                                className="text-xs text-pine-jade dark:text-highlight-celadon bg-pine-jade/10 border border-pine-jade/25 rounded-lg px-3 py-2 leading-relaxed"
+                              >
+                                {uploadSuccess}
+                              </p>
+                            )}
+                            {uploadError && (
+                              <p
+                                role="alert"
+                                data-collab-upload-status="error"
+                                className="text-xs text-cinnabar dark:text-cinnabar-soft bg-cinnabar/10 border border-cinnabar/25 rounded-lg px-3 py-2 leading-relaxed"
+                              >
+                                {uploadError}
+                              </p>
+                            )}
+                          </div>
                         )}
-
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            onClick={onTriggerCloudSync}
-                            disabled={isSyncing}
-                            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-ink-deep dark:bg-bamboo-mid text-xuan-paper dark:text-night-ink text-xs sm:text-sm font-medium hover:opacity-90 disabled:opacity-55 transition-opacity duration-150 tactile-press"
-                          >
-                            <RefreshCw className="w-4 h-4" />
-                            <span>{isSyncing ? '同步中⋯' : '立即同步'}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => void handleLogoutClick()}
-                            disabled={authLoading}
-                            className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl border border-ink-deep/15 dark:border-ink-paper-light/15 text-ink-wash dark:text-ink-paper-light/80 hover:bg-xuan-elevated dark:hover:bg-night-slate text-xs sm:text-sm font-medium transition-colors duration-150 tactile-press"
-                          >
-                            <LogOut className="w-4 h-4" />
-                            <span>登出</span>
-                          </button>
-                        </div>
                       </div>
                     ) : (
                       <div className="space-y-3">
+                        {nonEmptyGroups.length > 0 && (
+                          <div
+                            data-prelogin-preserve-hint="true"
+                            className="flex items-start gap-2 rounded-xl bg-mineral-cyan/10 border border-mineral-cyan/25 px-3 py-2.5 text-xs text-ink-deep dark:text-ink-paper-light leading-relaxed"
+                          >
+                            <CloudUpload className="w-4 h-4 text-mineral-cyan dark:text-mineral-cyan-soft shrink-0 mt-0.5" />
+                            <span>
+                              您目前有 <strong>{nonEmptyGroups.length}</strong> 個個人／雲端群組筆記；登入共編後不會遺失，並可於此直接一鍵上傳至 Supabase 共編。
+                            </span>
+                          </div>
+                        )}
+
                         {/* Primary One-Click Google Sign-In for Supabase Co-Editing */}
                         <div className="space-y-2">
                           <button

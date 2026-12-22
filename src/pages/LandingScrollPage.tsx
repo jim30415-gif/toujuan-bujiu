@@ -54,6 +54,8 @@ export interface LandingScrollPageProps {
   readonly onUnbindDrive?: CloudSyncWidgetProps['onUnbindDrive'];
   readonly onSaveNowToDrive?: CloudSyncWidgetProps['onSaveNowToDrive'];
   readonly onReloadFromDrive?: CloudSyncWidgetProps['onReloadFromDrive'];
+  readonly onUploadToCollab?: CloudSyncWidgetProps['onUploadToCollab'];
+  readonly onActiveGroupRemapped?: CloudSyncWidgetProps['onActiveGroupRemapped'];
 }
 
 const HIDDEN_RECENT_STORAGE_KEY = 'nodes_hidden_recent_rooms_v1';
@@ -159,6 +161,8 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   onUnbindDrive,
   onSaveNowToDrive,
   onReloadFromDrive,
+  onUploadToCollab,
+  onActiveGroupRemapped,
 }) => {
   const reduceMotion = useReducedMotion();
 
@@ -900,6 +904,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         <div className="pointer-events-auto">
           <CloudSyncWidget
             cloud={cloud}
+            groups={groups}
             darkMode={darkMode}
             onToggleDarkMode={onToggleDarkMode}
             onToggleCloud={onToggleCloud}
@@ -919,6 +924,8 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
             onUnbindDrive={onUnbindDrive}
             onSaveNowToDrive={onSaveNowToDrive}
             onReloadFromDrive={onReloadFromDrive}
+            onUploadToCollab={onUploadToCollab}
+            onActiveGroupRemapped={onActiveGroupRemapped}
           />
         </div>
       </header>

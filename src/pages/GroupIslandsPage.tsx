@@ -3,6 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
   Check,
+  CloudUpload,
   Copy,
   LocateFixed,
   Minus,
@@ -36,6 +37,7 @@ import type {
 
 export interface GroupIslandsPageProps {
   readonly group: StudyGroup;
+  readonly groups?: readonly StudyGroup[];
   readonly cloud: CloudSyncState;
   readonly darkMode: boolean;
   readonly onBackToLanding: () => void;
@@ -106,6 +108,8 @@ export interface GroupIslandsPageProps {
   readonly onUnbindDrive?: CloudSyncWidgetProps['onUnbindDrive'];
   readonly onSaveNowToDrive?: CloudSyncWidgetProps['onSaveNowToDrive'];
   readonly onReloadFromDrive?: CloudSyncWidgetProps['onReloadFromDrive'];
+  readonly onUploadToCollab?: CloudSyncWidgetProps['onUploadToCollab'];
+  readonly onActiveGroupRemapped?: CloudSyncWidgetProps['onActiveGroupRemapped'];
 }
 
 interface BlobPhysics {
@@ -209,6 +213,7 @@ function getBlobBoxSize(diameter: number): number {
 
 export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
   group,
+  groups,
   cloud,
   darkMode,
   onBackToLanding,
@@ -238,6 +243,8 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
   onUnbindDrive,
   onSaveNowToDrive,
   onReloadFromDrive,
+  onUploadToCollab,
+  onActiveGroupRemapped,
 }) => {
   const reduceMotion = useReducedMotion();
 
@@ -266,6 +273,7 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
   const [fadingOutId, setFadingOutId] = useState<string | null>(null);
   const [touchFocusedId, setTouchFocusedId] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [publishingRoom, setPublishingRoom] = useState(false);
 
   // Bottom-left Toast with 5-second Undo Delete support
   const [toastState, setToastState] = useState<{
@@ -756,6 +764,49 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
     [clampAnchorPx, ensurePhysics, group.id, onEnterSubject, onUpdateIslandLayout],
   );
 
+  const isCollabSignedIn = Boolean(
+    cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'),
+  );
+  const isRoomSyncedToCollab =
+    cloud.mode === 'backend'
+      ? group.syncOrigin === 'backend'
+      : group.syncOrigin === 'supabase';
+  const canQuickPublishRoom =
+    isCollabSignedIn && !isRoomSyncedToCollab && Boolean(onUploadToCollab);
+
+  const handleQuickPublishRoom = useCallback(async () => {
+    if (!onUploadToCollab || publishingRoom) return;
+    setPublishingRoom(true);
+    showToast(`正在將「${group.name}」上傳至共編⋯`);
+    try {
+      const res = await onUploadToCollab({ groupIds: [group.id] });
+      if (!res.ok) {
+        showToast(res.error || '上傳至共編失敗，請稍後再試');
+        return;
+      }
+      const summary = res.groups?.[0];
+      if (summary && summary.originalId !== summary.id) {
+        onActiveGroupRemapped?.(summary.originalId, summary.id);
+      }
+      const finalCode = summary?.code || group.code;
+      showToast(
+        summary?.codeChanged
+          ? `已上傳至共編！已自動配發新房間碼 #${finalCode}`
+          : `已上傳至共編（#${finalCode}），夥伴可直接加入！`,
+      );
+    } finally {
+      setPublishingRoom(false);
+    }
+  }, [
+    group.code,
+    group.id,
+    group.name,
+    onActiveGroupRemapped,
+    onUploadToCollab,
+    publishingRoom,
+    showToast,
+  ]);
+
   // Copy room code
   const handleCopyCode = useCallback(async () => {
     if (!group.code) return;
@@ -772,13 +823,21 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
       document.body.removeChild(ta);
     }
     setCopiedCode(true);
-    showToast(`已複製房間碼：#${group.code}`);
+    if (!isRoomSyncedToCollab) {
+      showToast(
+        isCollabSignedIn
+          ? `已複製 #${group.code}（點上方「上傳至共編」後夥伴即可加入）`
+          : `已複製 #${group.code}（目前僅存個人空間，登入共編並上傳後夥伴即可加入）`,
+      );
+    } else {
+      showToast(`已複製房間碼：#${group.code}`);
+    }
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => {
       setCopiedCode(false);
       copyTimerRef.current = null;
     }, 1800);
-  }, [group.code, showToast]);
+  }, [group.code, isCollabSignedIn, isRoomSyncedToCollab, showToast]);
 
   // Find non-overlapping open spot when creating a new subject blob
   const findOpenPositionPct = useCallback(
@@ -1130,49 +1189,70 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
         <span>返回</span>
       </button>
 
-      {/* Top-Center: Room Header Pill (Icon + Room Name -> Edit Room | #RoomCode -> Copy) */}
+      {/* Top-Center: Room Header Pill (Icon + Room Name -> Edit Room | #RoomCode -> Copy | Quick Publish) */}
       <div
-        data-board-control="true"
-        data-room-header-pill="true"
-        className="nodes-soft-pill fixed top-5 sm:top-6 left-1/2 -translate-x-1/2 z-40 h-10 pl-2 pr-2.5 rounded-full flex items-center gap-2 max-w-[calc(100vw-200px)] sm:max-w-[440px]"
+        className="fixed top-5 sm:top-6 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-200px)] sm:max-w-[540px] pointer-events-none"
         style={{ top: 'max(1.25rem, env(safe-area-inset-top, 1.25rem))' }}
       >
-        <button
-          type="button"
-          data-edit-room-trigger="true"
-          onClick={handleOpenRoomModal}
-          title="編輯房間名稱與圖示"
-          className="flex items-center gap-2 min-w-0 pr-1 rounded-full hover:opacity-80 transition-opacity cursor-pointer"
+        <div
+          data-board-control="true"
+          data-room-header-pill="true"
+          className="nodes-soft-pill pointer-events-auto h-10 pl-2 pr-2.5 rounded-full flex items-center gap-2 max-w-full"
         >
-          <span className="w-7 h-7 rounded-full bg-sageFill dark:bg-sageStroke/25 text-sageStroke dark:text-highlight-celadon flex items-center justify-center shrink-0">
-            <RoomIconGlyph iconKey={group.iconKey ?? 'nodes'} />
-          </span>
-          <span className="text-[14px] font-semibold text-ink dark:text-ink-paper-light truncate">
-            {group.name}
-          </span>
-        </button>
+          <button
+            type="button"
+            data-edit-room-trigger="true"
+            onClick={handleOpenRoomModal}
+            title="編輯房間名稱與圖示"
+            className="flex items-center gap-2 min-w-0 pr-1 rounded-full hover:opacity-80 transition-opacity cursor-pointer"
+          >
+            <span className="w-7 h-7 rounded-full bg-sageFill dark:bg-sageStroke/25 text-sageStroke dark:text-highlight-celadon flex items-center justify-center shrink-0">
+              <RoomIconGlyph iconKey={group.iconKey ?? 'nodes'} />
+            </span>
+            <span className="text-[14px] font-semibold text-ink dark:text-ink-paper-light truncate">
+              {group.name}
+            </span>
+          </button>
 
-        {group.code && (
-          <>
-            <span className="w-px h-4 bg-line dark:bg-night-border shrink-0 hidden sm:inline-block" />
+          {group.code && (
+            <>
+              <span className="w-px h-4 bg-line dark:bg-night-border shrink-0 hidden sm:inline-block" />
+              <button
+                type="button"
+                data-room-code-chip="true"
+                onClick={() => void handleCopyCode()}
+                title="點擊複製房間碼"
+                className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-paper dark:bg-night-elevated hover:bg-xuan-warm dark:hover:bg-night-border text-[12px] font-mono font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors shrink-0 cursor-pointer"
+              >
+                {copiedCode ? (
+                  <>
+                    <Check className="w-3 h-3 text-sageStroke" />
+                    <span>已複製</span>
+                  </>
+                ) : (
+                  <span>#{group.code}</span>
+                )}
+              </button>
+            </>
+          )}
+
+          {canQuickPublishRoom && (
             <button
               type="button"
-              data-room-code-chip="true"
-              onClick={() => void handleCopyCode()}
-              title="點擊複製房間碼"
-              className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-paper dark:bg-night-elevated hover:bg-xuan-warm dark:hover:bg-night-border text-[12px] font-mono font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light transition-colors shrink-0 cursor-pointer"
+              data-publish-room-btn="true"
+              disabled={publishingRoom}
+              onClick={() => void handleQuickPublishRoom()}
+              title="將此個人房間（含所有科目心智圖）上傳至共編書庫"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-mineral-cyan text-xuan-elevated text-[11.5px] font-semibold hover:opacity-90 disabled:opacity-55 transition-opacity shrink-0 cursor-pointer tactile-press"
             >
-              {copiedCode ? (
-                <>
-                  <Check className="w-3 h-3 text-sageStroke" />
-                  <span>已複製</span>
-                </>
-              ) : (
-                <span>#{group.code}</span>
-              )}
+              <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">{publishingRoom ? '上傳中' : '上傳'}</span>
+              <span className="hidden sm:inline">
+                {publishingRoom ? '上傳中⋯' : '上傳至共編'}
+              </span>
             </button>
-          </>
-        )}
+          )}
+        </div>
       </div>
 
       {/* Top-Right: Unified Nodes Account / Cloud / Supabase / AI / Dark Mode Pill */}
@@ -1183,6 +1263,7 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
       >
         <CloudSyncWidget
           cloud={cloud}
+          groups={groups ?? [group]}
           darkMode={darkMode}
           onToggleDarkMode={onToggleDarkMode}
           onToggleCloud={onToggleCloud}
@@ -1202,6 +1283,8 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
           onUnbindDrive={onUnbindDrive}
           onSaveNowToDrive={onSaveNowToDrive}
           onReloadFromDrive={onReloadFromDrive}
+          onUploadToCollab={onUploadToCollab}
+          onActiveGroupRemapped={onActiveGroupRemapped}
         />
       </div>
 

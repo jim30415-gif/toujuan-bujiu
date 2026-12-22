@@ -54,6 +54,7 @@ import {
   supabaseSaveSubjectPosition,
   supabaseUpdateGroup,
   supabaseUpdateSubjectMeta,
+  supabaseUpsertGroupWithSubjects,
   testSupabaseConnection,
   type CollabRealtimeEvent,
   type RealtimeConnectionHandle,
@@ -65,6 +66,9 @@ import type {
   CloudBackendMode,
   CloudConfigPatch,
   CloudSyncState,
+  CollabUploadedGroupSummary,
+  CollabUploadOptions,
+  CollabUploadResult,
   CollaboratorPresence,
   DriveAssetArchiveResult,
   PersonalDriveState,
@@ -125,6 +129,52 @@ function ensureTrailingEmptySlip(groups: readonly StudyGroup[]): readonly StudyG
     return [...realGroups, ...existingEmpties];
   }
   return [...realGroups, createEmptySlip()];
+}
+
+/**
+ * Merges remote Supabase/Backend rooms with any local or Google-Drive-only rooms so
+ * logging into co-editing or syncing NEVER silently wipes the user's personal notes.
+ */
+function mergeRemoteAndLocalGroups(
+  remoteGroups: readonly StudyGroup[],
+  existingGroups: readonly StudyGroup[],
+  remoteOrigin: 'supabase' | 'backend',
+): readonly StudyGroup[] {
+  const existingById = new Map<string, StudyGroup>();
+  for (const g of existingGroups) {
+    if (!g.isEmpty) existingById.set(g.id, g);
+  }
+
+  const remoteIdSet = new Set<string>();
+  const hydratedRemote: StudyGroup[] = remoteGroups
+    .filter((g) => !g.isEmpty)
+    .map((rg) => {
+      remoteIdSet.add(rg.id);
+      const prev = existingById.get(rg.id);
+      const prevSubjectById = new Map((prev?.subjects ?? []).map((s) => [s.id, s]));
+      return {
+        ...rg,
+        themeColor: rg.themeColor ?? prev?.themeColor,
+        iconKey: rg.iconKey ?? prev?.iconKey,
+        syncOrigin: remoteOrigin,
+        subjects: rg.subjects.map((rs) => {
+          const prevSubj = prevSubjectById.get(rs.id);
+          return {
+            ...rs,
+            blobColor: rs.blobColor ?? prevSubj?.blobColor,
+            blobSize: rs.blobSize ?? prevSubj?.blobSize,
+            scale: rs.scale ?? prevSubj?.scale,
+          };
+        }),
+      };
+    });
+
+  // Preserve any local or Google-Drive-only rooms that haven't been uploaded to co-editing yet
+  const preservedLocalOnly: StudyGroup[] = existingGroups.filter(
+    (g) => !g.isEmpty && !remoteIdSet.has(g.id) && g.syncOrigin !== remoteOrigin,
+  );
+
+  return ensureTrailingEmptySlip([...hydratedRemote, ...preservedLocalOnly]);
 }
 
 function providerNameForMode(mode: CloudBackendMode): string {
@@ -368,36 +418,40 @@ export function useRealtimeSync() {
   const schedulePersonalDriveAutoSave = useCallback(() => {
     const cloud = workspaceRef.current.cloud;
     if (
-      cloud.mode !== 'personal-drive' ||
       !cloud.personalDrive.connected ||
       getActiveDriveRuntimeProvider() === 'none'
     ) {
       return;
     }
 
+    const isPrimaryDriveMode = cloud.mode === 'personal-drive';
+
     if (driveSaveTimerRef.current !== null) {
       window.clearTimeout(driveSaveTimerRef.current);
     }
 
-    patchWorkspace((prev) =>
-      prev.cloud.syncStatus === 'syncing'
-        ? prev
-        : {
-            ...prev,
-            cloud: { ...prev.cloud, syncStatus: 'syncing' },
-          },
-    );
+    if (isPrimaryDriveMode) {
+      patchWorkspace((prev) =>
+        prev.cloud.syncStatus === 'syncing'
+          ? prev
+          : {
+              ...prev,
+              cloud: { ...prev.cloud, syncStatus: 'syncing' },
+            },
+      );
+    }
 
     driveSaveTimerRef.current = window.setTimeout(() => {
       driveSaveTimerRef.current = null;
       const snapshot = workspaceRef.current;
       if (
-        snapshot.cloud.mode !== 'personal-drive' ||
         !snapshot.cloud.personalDrive.connected ||
         getActiveDriveRuntimeProvider() === 'none'
       ) {
         return;
       }
+
+      const primaryDrive = snapshot.cloud.mode === 'personal-drive';
 
       void saveWorkspaceToActiveDrive(snapshot).then((res) => {
         if (res.ok) {
@@ -406,23 +460,23 @@ export function useRealtimeSync() {
             ...prev,
             cloud: {
               ...prev.cloud,
-              connected: true,
-              syncStatus: 'synced',
-              lastSyncedAt: savedAt,
+              connected: primaryDrive ? true : prev.cloud.connected,
+              syncStatus: primaryDrive ? 'synced' : prev.cloud.syncStatus,
+              lastSyncedAt: primaryDrive ? savedAt : prev.cloud.lastSyncedAt,
               personalDrive: {
                 ...prev.cloud.personalDrive,
                 lastSavedAt: savedAt,
               },
             },
           }));
-        } else {
+        } else if (primaryDrive) {
           patchWorkspace((prev) => ({
             ...prev,
             cloud: { ...prev.cloud, syncStatus: 'error' },
           }));
         }
       });
-    }, 700);
+    }, isPrimaryDriveMode ? 700 : 1500);
   }, [patchWorkspace]);
 
   const broadcastLocalState = useCallback((next: AppWorkspaceState, notifyTabs = true) => {
@@ -497,9 +551,11 @@ export function useRealtimeSync() {
     let cancelled = false;
     const restoreSession = async () => {
       const cloud = workspaceRef.current.cloud;
+      const remoteOrigin: 'supabase' | 'backend' =
+        cloud.mode === 'supabase' ? 'supabase' : 'backend';
       try {
         const sessionData =
-          cloud.mode === 'supabase'
+          remoteOrigin === 'supabase'
             ? await supabaseGetMe(
                 cloud.supabaseUrl,
                 cloud.supabaseAnonKey,
@@ -511,11 +567,11 @@ export function useRealtimeSync() {
         commitState(
           (prev) => ({
             ...prev,
-            groups: ensureTrailingEmptySlip(sessionData.groups),
+            groups: mergeRemoteAndLocalGroups(sessionData.groups, prev.groups, remoteOrigin),
             cloud: {
               ...prev.cloud,
               connected: true,
-              backendOnline: cloud.mode === 'backend' ? true : prev.cloud.backendOnline,
+              backendOnline: remoteOrigin === 'backend' ? true : prev.cloud.backendOnline,
               user: sessionData.user,
               accountEmail: sessionData.user.email,
               lastSyncedAt: Date.now(),
@@ -959,42 +1015,65 @@ export function useRealtimeSync() {
 
       const now = Date.now();
       const loaded = outcome.loadedWorkspace;
+      const taggedDriveGroups = loaded
+        ? loaded.groups
+            .filter((g) => !g.isEmpty)
+            .map((g) => ({
+              ...g,
+              syncOrigin: 'drive' as const,
+            }))
+        : null;
 
       commitState(
-        (prev) => ({
-          ...prev,
-          groups:
-            loaded && !currentlyLoggedInCollab
-              ? ensureTrailingEmptySlip(loaded.groups)
-              : prev.groups,
-          darkMode:
-            loaded && !currentlyLoggedInCollab ? loaded.darkMode : prev.darkMode,
-          cloud: {
-            ...prev.cloud,
-            mode: nextMode,
-            providerName: providerNameForMode(nextMode),
-            connected: nextMode === 'personal-drive' ? true : prev.cloud.connected,
-            syncStatus: 'synced',
-            lastSyncedAt: now,
-            personalDrive: {
-              ...prev.cloud.personalDrive,
-              provider: outcome.provider,
-              connected: true,
-              accountLabel: outcome.accountLabel,
-              userName: outcome.userName ?? prev.cloud.personalDrive.userName ?? '',
-              userEmail: outcome.userEmail ?? prev.cloud.personalDrive.userEmail ?? '',
-              userAvatar: outcome.userAvatar ?? prev.cloud.personalDrive.userAvatar ?? '',
-              tokenExpiresAt: outcome.tokenExpiresAt ?? null,
-              folderName: outcome.folderName,
-              folderId: outcome.folderId,
-              lastSavedAt: loaded ? loaded.savedAt : now,
-              hasSavedFolderHandle:
-                outcome.provider === 'local-folder'
-                  ? true
-                  : prev.cloud.personalDrive.hasSavedFolderHandle,
+        (prev) => {
+          let nextGroups = prev.groups;
+          if (taggedDriveGroups) {
+            if (!currentlyLoggedInCollab) {
+              nextGroups = ensureTrailingEmptySlip(taggedDriveGroups);
+            } else {
+              // When already signed into Supabase/Backend, surface any Drive-only rooms alongside remote rooms
+              const existingIds = new Set(prev.groups.filter((g) => !g.isEmpty).map((g) => g.id));
+              const extraDriveGroups = taggedDriveGroups.filter((g) => !existingIds.has(g.id));
+              if (extraDriveGroups.length > 0) {
+                nextGroups = ensureTrailingEmptySlip([
+                  ...prev.groups.filter((g) => !g.isEmpty),
+                  ...extraDriveGroups,
+                ]);
+              }
+            }
+          }
+          return {
+            ...prev,
+            groups: nextGroups,
+            darkMode:
+              loaded && !currentlyLoggedInCollab ? loaded.darkMode : prev.darkMode,
+            cloud: {
+              ...prev.cloud,
+              mode: nextMode,
+              providerName: providerNameForMode(nextMode),
+              connected: nextMode === 'personal-drive' ? true : prev.cloud.connected,
+              syncStatus: 'synced',
+              lastSyncedAt: now,
+              personalDrive: {
+                ...prev.cloud.personalDrive,
+                provider: outcome.provider,
+                connected: true,
+                accountLabel: outcome.accountLabel,
+                userName: outcome.userName ?? prev.cloud.personalDrive.userName ?? '',
+                userEmail: outcome.userEmail ?? prev.cloud.personalDrive.userEmail ?? '',
+                userAvatar: outcome.userAvatar ?? prev.cloud.personalDrive.userAvatar ?? '',
+                tokenExpiresAt: outcome.tokenExpiresAt ?? null,
+                folderName: outcome.folderName,
+                folderId: outcome.folderId,
+                lastSavedAt: loaded ? loaded.savedAt : now,
+                hasSavedFolderHandle:
+                  outcome.provider === 'local-folder'
+                    ? true
+                    : prev.cloud.personalDrive.hasSavedFolderHandle,
+              },
             },
-          },
-        }),
+          };
+        },
         true,
         true, // Skip debounced write; if no file existed yet we write right below
       );
@@ -1164,21 +1243,35 @@ export function useRealtimeSync() {
       return { ok: false, error: res.error };
     }
     const payload = res.payload;
+    const driveGroups: StudyGroup[] = payload.groups
+      .filter((g) => !g.isEmpty)
+      .map((g) => ({ ...g, syncOrigin: 'drive' as const }));
     commitState(
-      (prev) => ({
-        ...prev,
-        groups: ensureTrailingEmptySlip(payload.groups),
-        darkMode: payload.darkMode,
-        cloud: {
-          ...prev.cloud,
-          syncStatus: 'synced',
-          lastSyncedAt: Date.now(),
-          personalDrive: {
-            ...prev.cloud.personalDrive,
-            lastSavedAt: payload.savedAt,
+      (prev) => {
+        const isInCollabMode = Boolean(
+          prev.cloud.user && (prev.cloud.mode === 'supabase' || prev.cloud.mode === 'backend'),
+        );
+        const driveIds = new Set(driveGroups.map((g) => g.id));
+        const keptRemoteGroups = isInCollabMode
+          ? prev.groups.filter(
+              (g) => !g.isEmpty && !driveIds.has(g.id) && g.syncOrigin === prev.cloud.mode,
+            )
+          : [];
+        return {
+          ...prev,
+          groups: ensureTrailingEmptySlip([...driveGroups, ...keptRemoteGroups]),
+          darkMode: payload.darkMode,
+          cloud: {
+            ...prev.cloud,
+            syncStatus: 'synced',
+            lastSyncedAt: Date.now(),
+            personalDrive: {
+              ...prev.cloud.personalDrive,
+              lastSavedAt: payload.savedAt,
+            },
           },
-        },
-      }),
+        };
+      },
       true,
       true,
     );
@@ -1250,7 +1343,7 @@ export function useRealtimeSync() {
         commitState(
           (prev) => ({
             ...prev,
-            groups: ensureTrailingEmptySlip(session.groups),
+            groups: mergeRemoteAndLocalGroups(session.groups, prev.groups, targetMode),
             cloud: {
               ...prev.cloud,
               connected: true,
@@ -1303,7 +1396,7 @@ export function useRealtimeSync() {
         commitState(
           (prev) => ({
             ...prev,
-            groups: ensureTrailingEmptySlip(session.groups),
+            groups: mergeRemoteAndLocalGroups(session.groups, prev.groups, targetMode),
             cloud: {
               ...prev.cloud,
               connected: true,
@@ -1360,6 +1453,7 @@ export function useRealtimeSync() {
         );
 
         let driveConnectedPatch: Partial<PersonalDriveState> | null = null;
+        let loadedDriveGroups: StudyGroup[] = [];
         if (includeDriveScope && payload.providerToken) {
           try {
             const driveOutcome = await connectGoogleDriveWithToken(payload.providerToken);
@@ -1375,6 +1469,14 @@ export function useRealtimeSync() {
                 folderName: driveOutcome.folderName,
                 folderId: driveOutcome.folderId,
               };
+              if (driveOutcome.loadedWorkspace?.groups) {
+                loadedDriveGroups = driveOutcome.loadedWorkspace.groups
+                  .filter((g) => !g.isEmpty)
+                  .map((g) => ({
+                    ...g,
+                    syncOrigin: g.syncOrigin === 'supabase' ? ('supabase' as const) : ('drive' as const),
+                  }));
+              }
             }
           } catch {
             // Soft fallback: Google Drive scope is optional; Supabase co-editing still succeeds
@@ -1382,28 +1484,36 @@ export function useRealtimeSync() {
         }
 
         commitState(
-          (prev) => ({
-            ...prev,
-            groups: ensureTrailingEmptySlip(session.groups),
-            cloud: {
-              ...prev.cloud,
-              connected: true,
-              mode: 'supabase',
-              providerName: providerNameForMode('supabase'),
-              supabaseUrl,
-              supabaseAnonKey,
-              user: session.user,
-              accountEmail: session.user.email,
-              lastSyncedAt: Date.now(),
-              syncStatus: 'synced',
-              personalDrive: driveConnectedPatch
-                ? {
-                    ...prev.cloud.personalDrive,
-                    ...driveConnectedPatch,
-                  }
-                : prev.cloud.personalDrive,
-            },
-          }),
+          (prev) => {
+            const existingNonEmpty = prev.groups.filter((g) => !g.isEmpty);
+            const existingIds = new Set(existingNonEmpty.map((g) => g.id));
+            const combinedLocalAndDrive = [
+              ...existingNonEmpty,
+              ...loadedDriveGroups.filter((g) => !existingIds.has(g.id)),
+            ];
+            return {
+              ...prev,
+              groups: mergeRemoteAndLocalGroups(session.groups, combinedLocalAndDrive, 'supabase'),
+              cloud: {
+                ...prev.cloud,
+                connected: true,
+                mode: 'supabase',
+                providerName: providerNameForMode('supabase'),
+                supabaseUrl,
+                supabaseAnonKey,
+                user: session.user,
+                accountEmail: session.user.email,
+                lastSyncedAt: Date.now(),
+                syncStatus: 'synced',
+                personalDrive: driveConnectedPatch
+                  ? {
+                      ...prev.cloud.personalDrive,
+                      ...driveConnectedPatch,
+                    }
+                  : prev.cloud.personalDrive,
+              },
+            };
+          },
           true,
           true,
         );
@@ -1634,6 +1744,13 @@ export function useRealtimeSync() {
   const isRemoteCollabActive = (cloud: CloudSyncState): boolean =>
     Boolean(cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'));
 
+  const isGroupRemoteSynced = (group: StudyGroup | undefined, cloud: CloudSyncState): boolean => {
+    if (!group || group.isEmpty || !isRemoteCollabActive(cloud)) return false;
+    return cloud.mode === 'supabase'
+      ? group.syncOrigin === 'supabase'
+      : group.syncOrigin === 'backend';
+  };
+
   const addEmptyBambooSlip = useCallback((): string => {
     const blankSlip = createEmptySlip();
     commitState((prev) => ({
@@ -1650,6 +1767,15 @@ export function useRealtimeSync() {
       const code = generateGroupCode();
       const newGroupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const cloud = workspaceRef.current.cloud;
+      const remoteActive = isRemoteCollabActive(cloud);
+      const localFallbackOrigin: StudyGroup['syncOrigin'] = cloud.personalDrive.connected
+        ? 'drive'
+        : 'local';
+      const initialOrigin: StudyGroup['syncOrigin'] = remoteActive
+        ? cloud.mode === 'supabase'
+          ? 'supabase'
+          : 'backend'
+        : localFallbackOrigin;
       const selfMember: CollaboratorPresence = cloud.user
         ? {
             id: cloud.user.id,
@@ -1669,6 +1795,7 @@ export function useRealtimeSync() {
         createdAt: Date.now(),
         members: [selfMember],
         subjects: [],
+        syncOrigin: initialOrigin,
       };
 
       commitState((prev) => ({
@@ -1683,7 +1810,9 @@ export function useRealtimeSync() {
       }));
 
       // Persist ONLY when authenticated in Supabase or Backend mode (0% Supabase in Personal Drive mode!)
-      if (isRemoteCollabActive(cloud) && cloud.user) {
+      if (remoteActive && cloud.user) {
+        const remoteOrigin: 'supabase' | 'backend' =
+          cloud.mode === 'supabase' ? 'supabase' : 'backend';
         const persistPromise =
           cloud.mode === 'supabase'
             ? supabaseCreateGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, {
@@ -1705,7 +1834,9 @@ export function useRealtimeSync() {
               (prev) => ({
                 ...prev,
                 groups: ensureTrailingEmptySlip(
-                  prev.groups.map((g) => (g.id === newGroupId ? serverGroup : g)),
+                  prev.groups.map((g) =>
+                    g.id === newGroupId ? { ...serverGroup, syncOrigin: remoteOrigin } : g,
+                  ),
                 ),
                 cloud: {
                   ...prev.cloud,
@@ -1720,6 +1851,9 @@ export function useRealtimeSync() {
           .catch(() => {
             patchWorkspace((prev) => ({
               ...prev,
+              groups: prev.groups.map((g) =>
+                g.id === newGroupId ? { ...g, syncOrigin: localFallbackOrigin } : g,
+              ),
               cloud: { ...prev.cloud, syncStatus: 'error' },
             }));
           });
@@ -1735,20 +1869,18 @@ export function useRealtimeSync() {
       const target = workspaceRef.current.groups.find((g) => g.id === groupId);
       if (!target) return;
       const cloud = workspaceRef.current.cloud;
+      const shouldDeleteRemote = isGroupRemoteSynced(target, cloud);
 
       commitState((prev) => ({
         ...prev,
         groups: ensureTrailingEmptySlip(prev.groups.filter((g) => g.id !== groupId)),
         cloud: {
           ...prev.cloud,
-          syncStatus:
-            !target.isEmpty && isRemoteCollabActive(prev.cloud)
-              ? 'syncing'
-              : prev.cloud.syncStatus,
+          syncStatus: shouldDeleteRemote ? 'syncing' : prev.cloud.syncStatus,
         },
       }));
 
-      if (!target.isEmpty && isRemoteCollabActive(cloud) && cloud.user) {
+      if (shouldDeleteRemote && cloud.user) {
         const persistPromise =
           cloud.mode === 'supabase'
             ? supabaseDeleteGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, groupId)
@@ -1791,6 +1923,15 @@ export function useRealtimeSync() {
       const code = rawCode && rawCode.length >= 4 ? rawCode : generateGroupCode();
       const newGroupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const cloud = workspaceRef.current.cloud;
+      const remoteActive = isRemoteCollabActive(cloud);
+      const localFallbackOrigin: StudyGroup['syncOrigin'] = cloud.personalDrive.connected
+        ? 'drive'
+        : 'local';
+      const initialOrigin: StudyGroup['syncOrigin'] = remoteActive
+        ? cloud.mode === 'supabase'
+          ? 'supabase'
+          : 'backend'
+        : localFallbackOrigin;
       const selfMember: CollaboratorPresence = cloud.user
         ? {
             id: cloud.user.id,
@@ -1812,6 +1953,7 @@ export function useRealtimeSync() {
         createdAt: Date.now(),
         members: [selfMember],
         subjects: [],
+        syncOrigin: initialOrigin,
       };
 
       commitState((prev) => ({
@@ -1823,7 +1965,9 @@ export function useRealtimeSync() {
         },
       }));
 
-      if (isRemoteCollabActive(cloud) && cloud.user) {
+      if (remoteActive && cloud.user) {
+        const remoteOrigin: 'supabase' | 'backend' =
+          cloud.mode === 'supabase' ? 'supabase' : 'backend';
         const persistPromise =
           cloud.mode === 'supabase'
             ? supabaseCreateGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, {
@@ -1850,6 +1994,7 @@ export function useRealtimeSync() {
                         ...serverGroup,
                         themeColor: createdGroup.themeColor,
                         iconKey: createdGroup.iconKey,
+                        syncOrigin: remoteOrigin,
                       }
                     : g,
                 ),
@@ -1866,6 +2011,9 @@ export function useRealtimeSync() {
           .catch(() => {
             patchWorkspace((prev) => ({
               ...prev,
+              groups: prev.groups.map((g) =>
+                g.id === newGroupId ? { ...g, syncOrigin: localFallbackOrigin } : g,
+              ),
               cloud: { ...prev.cloud, syncStatus: 'error' },
             }));
           });
@@ -1906,7 +2054,7 @@ export function useRealtimeSync() {
       }));
 
       const cloud = workspaceRef.current.cloud;
-      if (cloud.mode === 'supabase' && cloud.user && patch.name !== undefined) {
+      if (isGroupRemoteSynced(target, cloud) && cloud.mode === 'supabase' && cloud.user && patch.name !== undefined) {
         void supabaseUpdateGroup(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, groupId, {
           name: nextName,
           sealText: nextSeal,
@@ -1935,9 +2083,11 @@ export function useRealtimeSync() {
 
       if (isRemoteCollabActive(cloud) && cloud.user) {
         const authUser = cloud.user;
+        const remoteOrigin: 'supabase' | 'backend' =
+          cloud.mode === 'supabase' ? 'supabase' : 'backend';
         const pending: Promise<JoinGroupResult> = (async () => {
           try {
-            const joinedGroup =
+            const rawJoined =
               cloud.mode === 'supabase'
                 ? await supabaseJoinGroup(
                     cloud.supabaseUrl,
@@ -1946,6 +2096,7 @@ export function useRealtimeSync() {
                     normalized,
                   )
                 : await backendJoinGroup(cloud.serverUrl, authUser.token, normalized);
+            const joinedGroup: StudyGroup = { ...rawJoined, syncOrigin: remoteOrigin };
 
             commitState(
               (prev) => {
@@ -1980,12 +2131,14 @@ export function useRealtimeSync() {
         return { ok: true, groupId: fallbackGroupId, pending };
       }
 
+      const localOrigin: StudyGroup['syncOrigin'] = cloud.personalDrive.connected ? 'drive' : 'local';
       const directoryTemplate = JOINABLE_DIRECTORY_GROUPS[normalized];
       if (directoryTemplate) {
         const joined: StudyGroup = {
           ...directoryTemplate,
           id: fallbackGroupId,
           createdAt: Date.now(),
+          syncOrigin: localOrigin,
         };
         commitState((prev) => ({
           ...prev,
@@ -2005,6 +2158,7 @@ export function useRealtimeSync() {
           iconKey: 'nodes',
           createdAt: Date.now(),
           members: DEFAULT_COLLABORATORS.slice(0, 1),
+          syncOrigin: localOrigin,
           subjects: [
             {
               id: `subj-welcome-${Date.now()}`,
@@ -2097,6 +2251,9 @@ export function useRealtimeSync() {
         mindMap: createBlankSubjectMindMap(trimmedName),
       };
 
+      const cloud = workspaceRef.current.cloud;
+      const shouldSyncRemote = isGroupRemoteSynced(targetGroup, cloud);
+
       commitState((prev) => ({
         ...prev,
         groups: prev.groups.map((g) =>
@@ -2104,12 +2261,11 @@ export function useRealtimeSync() {
         ),
         cloud: {
           ...prev.cloud,
-          syncStatus: isRemoteCollabActive(prev.cloud) ? 'syncing' : prev.cloud.syncStatus,
+          syncStatus: shouldSyncRemote ? 'syncing' : prev.cloud.syncStatus,
         },
       }));
 
-      const cloud = workspaceRef.current.cloud;
-      if (isRemoteCollabActive(cloud) && cloud.user) {
+      if (shouldSyncRemote && cloud.user) {
         const persistPromise =
           cloud.mode === 'supabase'
             ? supabaseAddSubject(
@@ -2216,7 +2372,7 @@ export function useRealtimeSync() {
       }));
 
       const cloud = workspaceRef.current.cloud;
-      if (cloud.mode === 'supabase' && cloud.user) {
+      if (isGroupRemoteSynced(targetGroup, cloud) && cloud.mode === 'supabase' && cloud.user) {
         void supabaseUpdateSubjectMeta(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, subjectId, {
           name: nextName,
           variantIndex: nextVariantIndex,
@@ -2242,7 +2398,7 @@ export function useRealtimeSync() {
       }));
 
       const cloud = workspaceRef.current.cloud;
-      if (cloud.mode === 'supabase' && cloud.user) {
+      if (isGroupRemoteSynced(targetGroup, cloud) && cloud.mode === 'supabase' && cloud.user) {
         void supabaseDeleteSubject(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, subjectId);
       }
 
@@ -2253,6 +2409,8 @@ export function useRealtimeSync() {
 
   const restoreSubjectIsland = useCallback(
     (groupId: string, subject: SubjectIsland): void => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+
       commitState((prev) => ({
         ...prev,
         groups: prev.groups.map((g) => {
@@ -2263,7 +2421,7 @@ export function useRealtimeSync() {
       }));
 
       const cloud = workspaceRef.current.cloud;
-      if (cloud.mode === 'supabase' && cloud.user) {
+      if (isGroupRemoteSynced(targetGroup, cloud) && cloud.mode === 'supabase' && cloud.user) {
         void supabaseAddSubject(
           cloud.supabaseUrl,
           cloud.supabaseAnonKey,
@@ -2285,6 +2443,7 @@ export function useRealtimeSync() {
         readonly scale?: number;
       },
     ) => {
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
       const clampedPosition = patch.position
         ? {
             x: Math.max(6, Math.min(94, Number(patch.position.x.toFixed(2)))),
@@ -2316,7 +2475,12 @@ export function useRealtimeSync() {
       }));
 
       const cloud = workspaceRef.current.cloud;
-      if (clampedPosition && cloud.mode === 'supabase' && cloud.user) {
+      if (
+        clampedPosition &&
+        isGroupRemoteSynced(targetGroup, cloud) &&
+        cloud.mode === 'supabase' &&
+        cloud.user
+      ) {
         const authUser = cloud.user;
         const supaUrl = cloud.supabaseUrl;
         const supaKey = cloud.supabaseAnonKey;
@@ -2363,7 +2527,7 @@ export function useRealtimeSync() {
       }));
 
       const cloud = workspaceRef.current.cloud;
-      if (cloud.mode === 'supabase' && cloud.user) {
+      if (isGroupRemoteSynced(targetGroup, cloud) && cloud.mode === 'supabase' && cloud.user) {
         const authUser = cloud.user;
         for (const item of updatedPositions) {
           void supabaseSaveSubjectPosition(
@@ -2389,6 +2553,8 @@ export function useRealtimeSync() {
       const targetSubject = targetGroup?.subjects.find((subj) => subj.id === subjectId);
       if (!targetSubject) return;
 
+      const cloud = workspaceRef.current.cloud;
+      const shouldSyncRemote = isGroupRemoteSynced(targetGroup, cloud);
       const nextMindMap = updater(targetSubject.mindMap);
       const updatedAtNow = Date.now();
 
@@ -2411,12 +2577,11 @@ export function useRealtimeSync() {
         }),
         cloud: {
           ...prev.cloud,
-          syncStatus: isRemoteCollabActive(prev.cloud) ? 'syncing' : prev.cloud.syncStatus,
+          syncStatus: shouldSyncRemote ? 'syncing' : prev.cloud.syncStatus,
         },
       }));
 
-      const cloud = workspaceRef.current.cloud;
-      if (!isRemoteCollabActive(cloud) || !cloud.user) return;
+      if (!shouldSyncRemote || !cloud.user) return;
 
       const key = `${groupId}:${subjectId}`;
       pendingMindMapsRef.current.set(key, { groupId, subjectId, mindMap: nextMindMap });
@@ -2448,22 +2613,48 @@ export function useRealtimeSync() {
           restSaveTimersRef.current.delete(key);
           const latest = pendingMindMapsRef.current.get(key);
           const latestCloud = workspaceRef.current.cloud;
-          if (!latest || !latestCloud.user || !isRemoteCollabActive(latestCloud)) return;
+          const latestGroup = latest
+            ? workspaceRef.current.groups.find((g) => g.id === latest.groupId)
+            : undefined;
+          if (!latest || !latestCloud.user || !isGroupRemoteSynced(latestGroup, latestCloud)) {
+            return;
+          }
           pendingMindMapsRef.current.delete(key);
+          const authToken = latestCloud.user.token;
 
           const savePromise =
             latestCloud.mode === 'supabase'
-              ? supabaseSaveMindMap(
-                  latestCloud.supabaseUrl,
-                  latestCloud.supabaseAnonKey,
-                  latestCloud.user.token,
-                  latest.groupId,
-                  latest.subjectId,
-                  latest.mindMap,
-                )
+              ? (async () => {
+                  const res = await supabaseSaveMindMap(
+                    latestCloud.supabaseUrl,
+                    latestCloud.supabaseAnonKey,
+                    authToken,
+                    latest.groupId,
+                    latest.subjectId,
+                    latest.mindMap,
+                  );
+                  if (res.matchedRows === 0) {
+                    const liveGroup = workspaceRef.current.groups.find(
+                      (g) => g.id === latest.groupId,
+                    );
+                    const liveSubject = liveGroup?.subjects.find(
+                      (s) => s.id === latest.subjectId,
+                    );
+                    if (liveSubject) {
+                      await supabaseAddSubject(
+                        latestCloud.supabaseUrl,
+                        latestCloud.supabaseAnonKey,
+                        authToken,
+                        latest.groupId,
+                        { ...liveSubject, mindMap: latest.mindMap },
+                      );
+                    }
+                  }
+                  return { updatedAt: res.updatedAt };
+                })()
               : backendSaveMindMap(
                   latestCloud.serverUrl,
-                  latestCloud.user.token,
+                  authToken,
                   tabIdRef.current,
                   latest.groupId,
                   latest.subjectId,
@@ -2527,6 +2718,8 @@ export function useRealtimeSync() {
     if (isRemoteCollabActive(cloud) && cloud.user) {
       const token = cloud.user.token;
       const refreshToken = cloud.user.refreshToken;
+      const remoteOrigin: 'supabase' | 'backend' =
+        cloud.mode === 'supabase' ? 'supabase' : 'backend';
       const fetchPromise =
         cloud.mode === 'supabase'
           ? supabaseGetMe(cloud.supabaseUrl, cloud.supabaseAnonKey, token, refreshToken)
@@ -2537,7 +2730,7 @@ export function useRealtimeSync() {
           commitState(
             (prev) => ({
               ...prev,
-              groups: ensureTrailingEmptySlip(res.groups),
+              groups: mergeRemoteAndLocalGroups(res.groups, prev.groups, remoteOrigin),
               cloud: {
                 ...prev.cloud,
                 connected: true,
@@ -2578,6 +2771,309 @@ export function useRealtimeSync() {
       );
     });
   }, [commitState, patchWorkspace, saveNowToCloudDrive]);
+
+  /**
+   * Uploads personal Google Drive or local rooms (with all subjects & mind maps)
+   * straight into Supabase or Self-Hosted Co-Editing so collaborators can edit them live.
+   */
+  const uploadGroupsToCollab = useCallback(
+    async (options?: CollabUploadOptions): Promise<CollabUploadResult> => {
+      const cloud = workspaceRef.current.cloud;
+      if (!cloud.user || (cloud.mode !== 'supabase' && cloud.mode !== 'backend')) {
+        return {
+          ok: false,
+          uploadedGroups: 0,
+          uploadedSubjects: 0,
+          error: '請先登入「Supabase 共編」帳號，再將個人筆記上傳至共編書庫。',
+        };
+      }
+
+      const remoteOrigin: 'supabase' | 'backend' =
+        cloud.mode === 'supabase' ? 'supabase' : 'backend';
+
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: { ...prev.cloud, syncStatus: 'syncing' },
+      }));
+
+      try {
+        let sourceGroups: StudyGroup[] = [];
+
+        if (options?.fromGoogleDrive) {
+          options.onProgress?.('正在從 Google 雲端硬碟讀取筆記備份⋯');
+          const loaded = await loadWorkspaceFromActiveDrive();
+          if (!loaded.ok || !loaded.payload) {
+            patchWorkspace((prev) => ({
+              ...prev,
+              cloud: { ...prev.cloud, syncStatus: 'synced' },
+            }));
+            return {
+              ok: false,
+              uploadedGroups: 0,
+              uploadedSubjects: 0,
+              error: loaded.error || '無法讀取 Google 雲端硬碟備份，請先確認已連線 Google 帳號。',
+            };
+          }
+          sourceGroups = loaded.payload.groups
+            .filter((g) => !g.isEmpty)
+            .map((g) => ({ ...g, syncOrigin: 'drive' as const }));
+        } else {
+          sourceGroups = workspaceRef.current.groups.filter((g) => !g.isEmpty);
+        }
+
+        let targetGroups: StudyGroup[];
+        if (options?.groupIds && options.groupIds.length > 0) {
+          const wanted = new Set(options.groupIds);
+          targetGroups = sourceGroups.filter((g) => wanted.has(g.id));
+        } else if (options?.fromGoogleDrive) {
+          targetGroups = sourceGroups;
+        } else {
+          const unsynced = sourceGroups.filter((g) => g.syncOrigin !== remoteOrigin);
+          targetGroups = unsynced.length > 0 ? unsynced : sourceGroups;
+        }
+
+        if (targetGroups.length === 0) {
+          patchWorkspace((prev) => ({
+            ...prev,
+            cloud: { ...prev.cloud, syncStatus: 'synced' },
+          }));
+          return {
+            ok: false,
+            uploadedGroups: 0,
+            uploadedSubjects: 0,
+            error: options?.fromGoogleDrive
+              ? '您的 Google 雲端硬碟備份內目前沒有可上傳的群組筆記。'
+              : '目前沒有可上傳的群組筆記。',
+          };
+        }
+
+        if (cloud.mode === 'supabase') {
+          options?.onProgress?.('正在驗證 Supabase 登入階段並比對遠端共編房間⋯');
+          const meRes = await supabaseGetMe(
+            cloud.supabaseUrl,
+            cloud.supabaseAnonKey,
+            cloud.user.token,
+            cloud.user.refreshToken,
+          );
+          const activeUser = meRes.user;
+          let liveRemoteGroups: StudyGroup[] = [...meRes.groups];
+          const uploadedByOriginalId = new Map<string, StudyGroup>();
+          const summaries: CollabUploadedGroupSummary[] = [];
+          let totalSubjects = 0;
+
+          for (let i = 0; i < targetGroups.length; i += 1) {
+            const localGroup = targetGroups[i];
+            options?.onProgress?.(
+              `正在上傳群組（${i + 1} / ${targetGroups.length}）：${localGroup.name}⋯`,
+            );
+            const outcome = await supabaseUpsertGroupWithSubjects(
+              cloud.supabaseUrl,
+              cloud.supabaseAnonKey,
+              activeUser,
+              localGroup,
+              liveRemoteGroups,
+              options?.onProgress,
+            );
+
+            const existsIdx = liveRemoteGroups.findIndex((rg) => rg.id === outcome.group.id);
+            if (existsIdx >= 0) {
+              liveRemoteGroups = liveRemoteGroups.map((rg, idx) =>
+                idx === existsIdx ? outcome.group : rg,
+              );
+            } else {
+              liveRemoteGroups = [outcome.group, ...liveRemoteGroups];
+            }
+
+            uploadedByOriginalId.set(localGroup.id, outcome.group);
+            totalSubjects += outcome.uploadedSubjects;
+            summaries.push({
+              originalId: localGroup.id,
+              id: outcome.group.id,
+              name: outcome.group.name,
+              code: outcome.group.code,
+              action: outcome.action,
+              codeChanged: outcome.codeChanged,
+              subjectCount: outcome.uploadedSubjects,
+            });
+          }
+
+          commitState(
+            (prev) => {
+              const remappedPrev = prev.groups.map((g) => uploadedByOriginalId.get(g.id) ?? g);
+              return {
+                ...prev,
+                groups: mergeRemoteAndLocalGroups(liveRemoteGroups, remappedPrev, 'supabase'),
+                cloud: {
+                  ...prev.cloud,
+                  connected: true,
+                  user: activeUser,
+                  accountEmail: activeUser.email,
+                  syncStatus: 'synced',
+                  lastSyncedAt: Date.now(),
+                },
+              };
+            },
+            true,
+            true,
+          );
+
+          if (workspaceRef.current.cloud.personalDrive.connected) {
+            schedulePersonalDriveAutoSave();
+          }
+
+          const anyCodeChanged = summaries.some((s) => s.codeChanged);
+          let message: string;
+          if (summaries.length === 1) {
+            const only = summaries[0];
+            message = only.codeChanged
+              ? `已上傳「${only.name}」（共 ${only.subjectCount} 個科目）至 Supabase 共編！因原房間碼已存在，已自動配發新房間碼 #${only.code}。`
+              : `已上傳「${only.name}」（#${only.code}，共 ${only.subjectCount} 個科目）至 Supabase 共編，夥伴可立即以房間碼加入！`;
+          } else {
+            message = anyCodeChanged
+              ? `已成功上傳 ${summaries.length} 個群組（共 ${totalSubjects} 個科目）至 Supabase 共編！部分重複的房間碼已自動配發新代碼。`
+              : `已成功上傳 ${summaries.length} 個群組（共 ${totalSubjects} 個科目）至 Supabase 共編！`;
+          }
+
+          return {
+            ok: true,
+            uploadedGroups: summaries.length,
+            uploadedSubjects: totalSubjects,
+            groups: summaries,
+            message,
+          };
+        }
+
+        // Self-hosted backend upload path
+        options?.onProgress?.('正在連線共編伺服器並上傳筆記⋯');
+        const backendMe = await backendGetMe(cloud.serverUrl, cloud.user.token);
+        let liveRemoteGroups: StudyGroup[] = [...backendMe.groups];
+        const uploadedByOriginalId = new Map<string, StudyGroup>();
+        const summaries: CollabUploadedGroupSummary[] = [];
+        let totalSubjects = 0;
+
+        for (let i = 0; i < targetGroups.length; i += 1) {
+          const localGroup = targetGroups[i];
+          options?.onProgress?.(
+            `正在上傳群組（${i + 1} / ${targetGroups.length}）：${localGroup.name}⋯`,
+          );
+          const matched = liveRemoteGroups.find(
+            (rg) =>
+              rg.id === localGroup.id ||
+              (localGroup.code && rg.code.toUpperCase() === localGroup.code.toUpperCase()),
+          );
+          const targetRemoteGroup =
+            matched ??
+            (await backendCreateGroup(cloud.serverUrl, cloud.user.token, {
+              id: localGroup.id,
+              code: localGroup.code || generateGroupCode(),
+              name: localGroup.name || '未命名共編空間',
+              sealText: localGroup.sealText || 'N',
+            }));
+
+          const uploadedSubjects: SubjectIsland[] = [];
+          for (const subj of localGroup.subjects) {
+            const existingSubj = targetRemoteGroup.subjects.find(
+              (rs) => rs.id === subj.id || rs.name.trim() === subj.name.trim(),
+            );
+            if (existingSubj) {
+              const saved = await backendSaveMindMap(
+                cloud.serverUrl,
+                cloud.user.token,
+                tabIdRef.current,
+                targetRemoteGroup.id,
+                existingSubj.id,
+                subj.mindMap,
+              );
+              uploadedSubjects.push({ ...subj, id: existingSubj.id, updatedAt: saved.updatedAt });
+            } else {
+              const createdSubj = await backendAddSubject(
+                cloud.serverUrl,
+                cloud.user.token,
+                targetRemoteGroup.id,
+                {
+                  id: subj.id,
+                  name: subj.name,
+                  variantIndex: subj.variantIndex,
+                  position: subj.position,
+                  mindMap: subj.mindMap,
+                },
+              );
+              uploadedSubjects.push(createdSubj);
+            }
+          }
+
+          const mergedGroup: StudyGroup = {
+            ...targetRemoteGroup,
+            themeColor: localGroup.themeColor ?? targetRemoteGroup.themeColor,
+            iconKey: localGroup.iconKey ?? targetRemoteGroup.iconKey,
+            syncOrigin: 'backend',
+            subjects: uploadedSubjects,
+          };
+
+          const existsIdx = liveRemoteGroups.findIndex((rg) => rg.id === mergedGroup.id);
+          if (existsIdx >= 0) {
+            liveRemoteGroups = liveRemoteGroups.map((rg, idx) =>
+              idx === existsIdx ? mergedGroup : rg,
+            );
+          } else {
+            liveRemoteGroups = [mergedGroup, ...liveRemoteGroups];
+          }
+
+          uploadedByOriginalId.set(localGroup.id, mergedGroup);
+          totalSubjects += uploadedSubjects.length;
+          summaries.push({
+            originalId: localGroup.id,
+            id: mergedGroup.id,
+            name: mergedGroup.name,
+            code: mergedGroup.code,
+            action: matched ? 'updated' : 'created',
+            subjectCount: uploadedSubjects.length,
+          });
+        }
+
+        commitState(
+          (prev) => {
+            const remappedPrev = prev.groups.map((g) => uploadedByOriginalId.get(g.id) ?? g);
+            return {
+              ...prev,
+              groups: mergeRemoteAndLocalGroups(liveRemoteGroups, remappedPrev, 'backend'),
+              cloud: {
+                ...prev.cloud,
+                connected: true,
+                syncStatus: 'synced',
+                lastSyncedAt: Date.now(),
+              },
+            };
+          },
+          true,
+          true,
+        );
+
+        return {
+          ok: true,
+          uploadedGroups: summaries.length,
+          uploadedSubjects: totalSubjects,
+          groups: summaries,
+          message: `已成功上傳 ${summaries.length} 個群組（共 ${totalSubjects} 個科目）至共編伺服器！`,
+        };
+      } catch (err) {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: { ...prev.cloud, syncStatus: 'error' },
+        }));
+        return {
+          ok: false,
+          uploadedGroups: 0,
+          uploadedSubjects: 0,
+          error:
+            err instanceof Error
+              ? err.message
+              : '上傳至共編失敗，請檢查網路與 Supabase 連線設定後再試。',
+        };
+      }
+    },
+    [commitState, patchWorkspace, schedulePersonalDriveAutoSave],
+  );
 
   const toggleDarkMode = useCallback(() => {
     commitState((prev) => ({
@@ -2640,6 +3136,7 @@ export function useRealtimeSync() {
     updateSubjectMindMap,
     toggleCloudConnection,
     triggerCloudSync,
+    uploadGroupsToCollab,
     toggleDarkMode,
     toggleDemoCollab,
     exportWorkspaceBackup,

@@ -30,6 +30,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
     updateSubjectMindMap,
     toggleCloudConnection,
     triggerCloudSync,
+    uploadGroupsToCollab,
     toggleDarkMode,
     toggleDemoCollab,
     exportWorkspaceBackup,
@@ -90,6 +91,10 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
     },
     [activeGroupId, deleteGroup],
   );
+
+  const handleActiveGroupRemapped = useCallback((oldId: string, newId: string) => {
+    setActiveGroupId((prev) => (prev === oldId ? newId : prev));
+  }, []);
 
   const handleEnterGroup = useCallback(
     (group: StudyGroup, _clientX: number, _clientY: number) => {
@@ -167,6 +172,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 onUnbindDrive={unbindCloudDrive}
                 onSaveNowToDrive={saveNowToCloudDrive}
                 onReloadFromDrive={reloadFromCloudDrive}
+                onUploadToCollab={uploadGroupsToCollab}
+                onActiveGroupRemapped={handleActiveGroupRemapped}
               />
             </motion.div>
           )}
@@ -182,6 +189,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
             >
               <GroupIslandsPage
                 group={activeGroup}
+                groups={workspace.groups}
                 cloud={workspace.cloud}
                 darkMode={workspace.darkMode}
                 onBackToLanding={handleBackToLanding}
@@ -212,6 +220,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 onUnbindDrive={unbindCloudDrive}
                 onSaveNowToDrive={saveNowToCloudDrive}
                 onReloadFromDrive={reloadFromCloudDrive}
+                onUploadToCollab={uploadGroupsToCollab}
+                onActiveGroupRemapped={handleActiveGroupRemapped}
               />
             </motion.div>
           )}

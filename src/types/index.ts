@@ -126,6 +126,7 @@ export interface StudyGroup {
   readonly sealText: string;
   readonly themeColor?: string;
   readonly iconKey?: RoomIconKey;
+  readonly syncOrigin?: 'local' | 'drive' | 'supabase' | 'backend';
   readonly createdAt: number;
   readonly members: readonly CollaboratorPresence[];
   readonly subjects: readonly SubjectIsland[];
@@ -223,6 +224,31 @@ export interface AuthActionResult {
   readonly ok: boolean;
   readonly error?: string;
   readonly notice?: string;
+}
+
+export interface CollabUploadOptions {
+  readonly groupIds?: readonly string[];
+  readonly fromGoogleDrive?: boolean;
+  readonly onProgress?: (status: string) => void;
+}
+
+export interface CollabUploadedGroupSummary {
+  readonly originalId: string;
+  readonly id: string;
+  readonly name: string;
+  readonly code: string;
+  readonly action: 'created' | 'updated';
+  readonly codeChanged?: boolean;
+  readonly subjectCount: number;
+}
+
+export interface CollabUploadResult {
+  readonly ok: boolean;
+  readonly uploadedGroups: number;
+  readonly uploadedSubjects: number;
+  readonly groups?: readonly CollabUploadedGroupSummary[];
+  readonly message?: string;
+  readonly error?: string;
 }
 
 export interface SupabaseTestResult {

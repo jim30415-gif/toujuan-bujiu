@@ -8,6 +8,7 @@ import type {
   SupabaseTestResult,
 } from '../types';
 import { createBlankSubjectMindMap, ISLAND_SLOTS } from '../data/mockData';
+import { compressImageDataUrlForSupabase } from './cloudDriveService';
 
 export interface AiOutlineSection {
   readonly heading: string;
@@ -1853,6 +1854,7 @@ async function fetchSupabaseGroups(
     name: g.name,
     isEmpty: false,
     sealText: g.seal_text,
+    syncOrigin: 'supabase' as const,
     createdAt: Number(g.created_at || Date.now()),
     members: memberRows
       .filter((m) => m.group_id === g.id)
@@ -2045,7 +2047,11 @@ export async function supabaseCreateGroup(
     }),
   });
   if (!groupRes.ok) {
-    throw new Error(await parseErrorMessage(groupRes, '建立 Supabase 群組失敗'));
+    const err = new Error(await parseErrorMessage(groupRes, '建立 Supabase 群組失敗')) as Error & {
+      status?: number;
+    };
+    err.status = groupRes.status;
+    throw err;
   }
 
   const memberRes = await fetch(`${base}/rest/v1/study_group_members`, {
@@ -2070,6 +2076,7 @@ export async function supabaseCreateGroup(
     name: payload.name,
     isEmpty: false,
     sealText: payload.sealText,
+    syncOrigin: 'supabase',
     createdAt: now,
     members: [
       {
@@ -2162,7 +2169,11 @@ export async function supabaseAddSubject(
     }),
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, '新增 Supabase 科目失敗'));
+    const err = new Error(await parseErrorMessage(res, '新增 Supabase 科目失敗')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   return subject;
 }
@@ -2175,14 +2186,17 @@ export async function supabaseSaveMindMap(
   subjectId: string,
   mindMap: SubjectMindMap,
   keepalive = false,
-): Promise<{ readonly updatedAt: number }> {
+): Promise<{ readonly updatedAt: number; readonly matchedRows?: number }> {
   const base = normalizeSupabaseUrl(supabaseUrl);
   const updatedAt = Date.now();
+  const headers = keepalive
+    ? supabaseHeaders(anonKey, token)
+    : { ...supabaseHeaders(anonKey, token), Prefer: 'return=representation' };
   const res = await fetch(
     `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}&group_id=eq.${encodeURIComponent(groupId)}`,
     {
       method: 'PATCH',
-      headers: supabaseHeaders(anonKey, token),
+      headers,
       keepalive,
       body: JSON.stringify({
         mind_map_json: mindMap,
@@ -2192,6 +2206,16 @@ export async function supabaseSaveMindMap(
   );
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res, '儲存 Supabase 心智圖失敗'));
+  }
+  if (!keepalive) {
+    try {
+      const rows = (await res.json()) as unknown;
+      if (Array.isArray(rows)) {
+        return { updatedAt, matchedRows: rows.length };
+      }
+    } catch {
+      // Ignore empty body responses
+    }
   }
   return { updatedAt };
 }
@@ -2263,6 +2287,245 @@ export async function supabaseDeleteSubject(
     method: 'DELETE',
     headers: supabaseHeaders(anonKey, user.token),
   }).catch(() => undefined);
+}
+
+function generateUniqueCollabCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let result = '';
+  for (let i = 0; i < 6; i += 1) {
+    result += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return result;
+}
+
+function isSupabaseDuplicateError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  const status = (err as { status?: number })?.status;
+  return (
+    status === 409 ||
+    msg.includes('23505') ||
+    msg.includes('duplicate key') ||
+    msg.includes('already exists') ||
+    msg.includes('unique constraint')
+  );
+}
+
+async function prepareMindMapForSupabase(mindMap: SubjectMindMap): Promise<SubjectMindMap> {
+  if (!mindMap.images || mindMap.images.length === 0) return mindMap;
+  const compressedImages = await Promise.all(
+    mindMap.images.map(async (img) => {
+      if (!img.src || !img.src.startsWith('data:image/')) return img;
+      try {
+        const slimSrc = await compressImageDataUrlForSupabase(img.src);
+        return slimSrc === img.src ? img : { ...img, src: slimSrc };
+      } catch {
+        return img;
+      }
+    }),
+  );
+  return { ...mindMap, images: compressedImages };
+}
+
+export interface SupabaseUpsertGroupOutcome {
+  readonly group: StudyGroup;
+  readonly action: 'created' | 'updated';
+  readonly codeChanged: boolean;
+  readonly uploadedSubjects: number;
+}
+
+/**
+ * Safely uploads (creates or updates) a local or Google-Drive StudyGroup and ALL of its
+ * subjects & mind maps into Supabase Postgres so collaborators can immediately co-edit.
+ * Automatically handles duplicate room codes, primary-key ID collisions, and large inline images.
+ */
+export async function supabaseUpsertGroupWithSubjects(
+  supabaseUrl: string,
+  anonKey: string,
+  user: AuthUser,
+  localGroup: StudyGroup,
+  existingRemoteGroups: readonly StudyGroup[],
+  onProgress?: (status: string) => void,
+): Promise<SupabaseUpsertGroupOutcome> {
+  const normalizedCode = (localGroup.code || '').trim().toUpperCase();
+  const matchedRemote =
+    existingRemoteGroups.find((g) => g.id === localGroup.id) ??
+    (normalizedCode
+      ? existingRemoteGroups.find((g) => g.code.trim().toUpperCase() === normalizedCode)
+      : undefined);
+
+  let targetGroup: StudyGroup;
+  let action: 'created' | 'updated';
+  let codeChanged = false;
+
+  if (matchedRemote) {
+    action = 'updated';
+    targetGroup = {
+      ...matchedRemote,
+      name: localGroup.name || matchedRemote.name,
+      sealText: localGroup.sealText || matchedRemote.sealText,
+      themeColor: localGroup.themeColor ?? matchedRemote.themeColor,
+      iconKey: localGroup.iconKey ?? matchedRemote.iconKey,
+      syncOrigin: 'supabase',
+    };
+    if (localGroup.name && localGroup.name !== matchedRemote.name) {
+      await supabaseUpdateGroup(supabaseUrl, anonKey, user, matchedRemote.id, {
+        name: localGroup.name,
+        sealText: localGroup.sealText || matchedRemote.sealText,
+      });
+    }
+  } else {
+    action = 'created';
+    let candidateId =
+      localGroup.id && !localGroup.id.startsWith('grp-empty-')
+        ? localGroup.id
+        : `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let candidateCode = normalizedCode || generateUniqueCollabCode();
+    let created: StudyGroup | null = null;
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        onProgress?.(
+          attempt === 0
+            ? `正在建立共編房間「${localGroup.name}」⋯`
+            : `房間代碼已存在，正在自動配發新代碼並建立「${localGroup.name}」⋯`,
+        );
+        created = await supabaseCreateGroup(supabaseUrl, anonKey, user, {
+          id: candidateId,
+          code: candidateCode,
+          name: localGroup.name || '未命名共編空間',
+          sealText: localGroup.sealText || Array.from(localGroup.name || 'N')[0] || 'N',
+        });
+        break;
+      } catch (err) {
+        lastError = err;
+        if (!isSupabaseDuplicateError(err)) {
+          throw err;
+        }
+        candidateId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        candidateCode = generateUniqueCollabCode();
+        codeChanged = true;
+      }
+    }
+
+    if (!created) {
+      throw lastError instanceof Error ? lastError : new Error('建立 Supabase 共編群組失敗');
+    }
+
+    targetGroup = {
+      ...created,
+      themeColor: localGroup.themeColor,
+      iconKey: localGroup.iconKey,
+      syncOrigin: 'supabase',
+    };
+  }
+
+  const existingRemoteSubjects = matchedRemote?.subjects ?? [];
+  const usedRemoteSubjectIds = new Set<string>();
+  const uploadedSubjectsList: SubjectIsland[] = [];
+  const totalSubjects = localGroup.subjects.length;
+
+  for (let i = 0; i < totalSubjects; i += 1) {
+    const rawSubj = localGroup.subjects[i];
+    onProgress?.(
+      `正在上傳「${targetGroup.name}」科目（${i + 1} / ${totalSubjects}）：${rawSubj.name}⋯`,
+    );
+
+    const preparedMindMap = await prepareMindMapForSupabase(rawSubj.mindMap);
+    const matchingRemoteSubj =
+      existingRemoteSubjects.find(
+        (rs) => rs.id === rawSubj.id && !usedRemoteSubjectIds.has(rs.id),
+      ) ??
+      existingRemoteSubjects.find(
+        (rs) => rs.name.trim() === rawSubj.name.trim() && !usedRemoteSubjectIds.has(rs.id),
+      );
+
+    if (matchingRemoteSubj) {
+      usedRemoteSubjectIds.add(matchingRemoteSubj.id);
+      const saveRes = await supabaseSaveMindMap(
+        supabaseUrl,
+        anonKey,
+        user.token,
+        targetGroup.id,
+        matchingRemoteSubj.id,
+        preparedMindMap,
+      );
+      await supabaseUpdateSubjectMeta(supabaseUrl, anonKey, user, matchingRemoteSubj.id, {
+        name: rawSubj.name,
+        variantIndex: rawSubj.variantIndex,
+      });
+      if (rawSubj.position) {
+        await supabaseSaveSubjectPosition(
+          supabaseUrl,
+          anonKey,
+          user,
+          matchingRemoteSubj.id,
+          rawSubj.position,
+        );
+      }
+      uploadedSubjectsList.push({
+        ...rawSubj,
+        id: matchingRemoteSubj.id,
+        updatedAt: saveRes.updatedAt,
+        mindMap: preparedMindMap,
+      });
+      continue;
+    }
+
+    // Insert brand-new subject into Supabase, auto-regenerating ID if primary key collides
+    let candidateSubjId = rawSubj.id || `subj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let insertedSubj: SubjectIsland | null = null;
+    let lastSubjErr: unknown = null;
+
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const subjectToInsert: SubjectIsland = {
+          ...rawSubj,
+          id: candidateSubjId,
+          mindMap: preparedMindMap,
+          updatedAt: Date.now(),
+        };
+        insertedSubj = await supabaseAddSubject(
+          supabaseUrl,
+          anonKey,
+          user.token,
+          targetGroup.id,
+          subjectToInsert,
+        );
+        break;
+      } catch (err) {
+        lastSubjErr = err;
+        if (!isSupabaseDuplicateError(err)) {
+          throw err;
+        }
+        candidateSubjId = `subj-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      }
+    }
+
+    if (!insertedSubj) {
+      throw lastSubjErr instanceof Error
+        ? lastSubjErr
+        : new Error(`上傳科目「${rawSubj.name}」至 Supabase 失敗`);
+    }
+    usedRemoteSubjectIds.add(insertedSubj.id);
+    uploadedSubjectsList.push(insertedSubj);
+  }
+
+  // Keep any untouched remote-only subjects in this matched group so collaborators' other subjects aren't lost
+  const preservedRemoteOnlySubjects = existingRemoteSubjects.filter(
+    (rs) => !usedRemoteSubjectIds.has(rs.id),
+  );
+
+  return {
+    group: {
+      ...targetGroup,
+      subjects: [...uploadedSubjectsList, ...preservedRemoteOnlySubjects],
+      syncOrigin: 'supabase',
+    },
+    action,
+    codeChanged,
+    uploadedSubjects: uploadedSubjectsList.length,
+  };
 }
 
 /**

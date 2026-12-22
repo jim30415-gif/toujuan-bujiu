@@ -155,11 +155,14 @@
 
 .nodes-soft-pill:hover {
   background-color: #FFFFFF;
-  transform: translateY(-1px);
   box-shadow: 0 8px 22px rgba(44, 40, 37, 0.10), 0 2px 5px rgba(44, 40, 37, 0.05);
 }
 
-.nodes-soft-pill:active {
+button.nodes-soft-pill:hover {
+  transform: translateY(-1px);
+}
+
+button.nodes-soft-pill:active {
   transform: translateY(0) scale(0.98);
 }
 
