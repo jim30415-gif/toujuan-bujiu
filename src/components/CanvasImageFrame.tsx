@@ -115,8 +115,15 @@ export const CanvasImageFrame: React.FC<CanvasImageFrameProps> = ({
       return;
     }
     const frameId = window.requestAnimationFrame(() => {
-      captionInputRef.current?.focus({ preventScroll: true });
-      captionInputRef.current?.select();
+      const el = captionInputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      try {
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      } catch {
+        // Ignore selection errors on unsupported input types
+      }
     });
     return () => window.cancelAnimationFrame(frameId);
   }, [isEditingCaption, item.caption]);

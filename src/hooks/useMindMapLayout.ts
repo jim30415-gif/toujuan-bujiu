@@ -598,9 +598,86 @@ export function addCoreRootNode(
 }
 
 /**
- * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left')
- * and runs the recursive subtree-extent layout engine on that root's tree so branches
- * across all depths spread cleanly with zero node overlap.
+ * Computes a collision-free position for a newly created branch node relative to
+ * its parent's current coordinates WITHOUT moving any existing nodes on the canvas.
+ */
+function findNonOverlappingBranchPosition(
+  existingNodes: readonly MindMapNode[],
+  parent: MindMapNode,
+  direction: BranchDirection,
+  newNode: MindMapNode,
+): { readonly x: number; readonly y: number } {
+  const parentBounds = estimateNodeBounds(parent);
+  const newBounds = estimateNodeBounds(newNode);
+  const parentHalfW = parentBounds.width / 2;
+  const parentHalfH = parentBounds.height / 2;
+  const newHalfW = newBounds.width / 2;
+  const newHalfH = newBounds.height / 2;
+
+  const existingBoxes = existingNodes.map((n) => {
+    const b = estimateNodeBounds(n);
+    return {
+      x: n.x,
+      y: n.y,
+      halfW: b.width / 2,
+      halfH: b.height / 2,
+    };
+  });
+
+  const CLEARANCE_X = 24;
+  const CLEARANCE_Y = 22;
+  const isOccupied = (cx: number, cy: number): boolean =>
+    existingBoxes.some(
+      (box) =>
+        Math.abs(box.x - cx) < box.halfW + newHalfW + CLEARANCE_X &&
+        Math.abs(box.y - cy) < box.halfH + newHalfH + CLEARANCE_Y,
+    );
+
+  // Fan symmetrically around parent center: 0, +1, -1, +2, -2, ...
+  const fanIndices: number[] = [0];
+  for (let i = 1; i <= 24; i += 1) {
+    fanIndices.push(i, -i);
+  }
+
+  if (direction === 'right' || direction === 'left') {
+    const sign = direction === 'right' ? 1 : -1;
+    const baseX = parent.x + sign * (parentHalfW + DEPTH_GAP + newHalfW);
+    const stepY = Math.max(76, newBounds.height + 28);
+    const stepX = Math.max(180, newBounds.width + DEPTH_GAP);
+
+    for (let ring = 0; ring < 4; ring += 1) {
+      const candidateX = Math.round(baseX + sign * ring * stepX);
+      for (const idx of fanIndices) {
+        const candidateY = Math.round(parent.y + idx * stepY);
+        if (!isOccupied(candidateX, candidateY)) {
+          return { x: candidateX, y: candidateY };
+        }
+      }
+    }
+    return { x: Math.round(baseX), y: Math.round(parent.y + stepY) };
+  }
+
+  const sign = direction === 'bottom' ? 1 : -1;
+  const baseY = parent.y + sign * (parentHalfH + DEPTH_GAP + newHalfH);
+  const stepX = Math.max(188, newBounds.width + 32);
+  const stepY = Math.max(88, newBounds.height + DEPTH_GAP);
+
+  for (let ring = 0; ring < 4; ring += 1) {
+    const candidateY = Math.round(baseY + sign * ring * stepY);
+    for (const idx of fanIndices) {
+      const candidateX = Math.round(parent.x + idx * stepX);
+      if (!isOccupied(candidateX, candidateY)) {
+        return { x: candidateX, y: candidateY };
+      }
+    }
+  }
+  return { x: Math.round(parent.x + stepX), y: Math.round(baseY) };
+}
+
+/**
+ * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left').
+ * Preserves every existing node's exact position (never snapping user-dragged nodes back)
+ * while placing the new node in the nearest balanced, collision-free slot.
  */
 export function addBalancedBranchNode(
   nodes: readonly MindMapNode[],
@@ -609,6 +686,7 @@ export function addBalancedBranchNode(
   initialText?: string,
   textColor?: string,
   nodeColor?: string,
+  rebalance = false,
 ): { readonly nextNodes: readonly MindMapNode[]; readonly newNodeId: string } {
   const parent = nodes.find((n) => n.id === parentId);
   if (!parent) {
@@ -616,7 +694,7 @@ export function addBalancedBranchNode(
   }
 
   const newNodeId = `node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const newNode: MindMapNode = {
+  const draftNode: MindMapNode = {
     id: newNodeId,
     text: initialText ?? APP_COPY.defaultChildNodeText,
     x: parent.x,
@@ -628,18 +706,29 @@ export function addBalancedBranchNode(
     ...(nodeColor ? { nodeColor } : {}),
   };
 
-  const withNewNode = [...nodes, newNode];
-  const affectedRootId = findRootNodeId(withNewNode, parentId);
-  const nextNodes = rebalanceMindMapTree(withNewNode, affectedRootId);
+  if (rebalance) {
+    const withNewNode = [...nodes, draftNode];
+    const affectedRootId = findRootNodeId(withNewNode, parentId);
+    const nextNodes = rebalanceMindMapTree(withNewNode, affectedRootId);
+    return { nextNodes, newNodeId };
+  }
+
+  const pos = findNonOverlappingBranchPosition(nodes, parent, direction, draftNode);
+  const placedNode: MindMapNode = {
+    ...draftNode,
+    x: pos.x,
+    y: pos.y,
+  };
+
   return {
-    nextNodes,
+    nextNodes: [...nodes, placedNode],
     newNodeId,
   };
 }
 
 /**
- * Deletes one or more nodes and their descendant subtrees, cleans attached relations,
- * and rebalances affected trees while always preserving at least one core root node.
+ * Deletes one or more nodes and their descendant subtrees and cleans attached relations,
+ * preserving all remaining nodes' exact positions while keeping at least one core root node.
  */
 export function deleteNodesAndSubtrees(
   mindMap: SubjectMindMap,
@@ -660,15 +749,10 @@ export function deleteNodesAndSubtrees(
   if (candidateIds.size === 0) return mindMap;
 
   const toRemove = new Set<string>();
-  const affectedRootIds = new Set<string>();
 
   for (const id of candidateIds) {
     const target = mindMap.nodes.find((n) => n.id === id);
     if (!target) continue;
-    const rootId = findRootNodeId(mindMap.nodes, id);
-    if (rootId && !candidateIds.has(rootId)) {
-      affectedRootIds.add(rootId);
-    }
     toRemove.add(id);
     const descendants = collectDescendantIds(mindMap.nodes, id);
     descendants.forEach((d) => toRemove.add(d));
@@ -676,12 +760,7 @@ export function deleteNodesAndSubtrees(
 
   if (toRemove.size === 0) return mindMap;
 
-  let remainingNodes: readonly MindMapNode[] = mindMap.nodes.filter((n) => !toRemove.has(n.id));
-  for (const rootId of affectedRootIds) {
-    if (remainingNodes.some((n) => n.id === rootId)) {
-      remainingNodes = rebalanceMindMapTree(remainingNodes, rootId);
-    }
-  }
+  const remainingNodes: readonly MindMapNode[] = mindMap.nodes.filter((n) => !toRemove.has(n.id));
 
   return {
     ...mindMap,
@@ -890,6 +969,8 @@ export function layoutOutlineToMindMap(
       nodes = childRes.nextNodes;
     });
   });
+
+  nodes = rebalanceMindMapTree(nodes, rootId);
 
   const relations: MindMapRelation[] = [];
   if (sectionNodeIds.length >= 2) {

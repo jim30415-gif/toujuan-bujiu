@@ -165,9 +165,14 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
     draftLabelRef.current = initial;
     setDraftLabel(initial);
     const frameId = window.requestAnimationFrame(() => {
-      inputRef.current?.focus({ preventScroll: true });
-      if (initial) {
-        inputRef.current?.select();
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      try {
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      } catch {
+        // Ignore selection errors on unsupported input types
       }
     });
     return () => window.cancelAnimationFrame(frameId);

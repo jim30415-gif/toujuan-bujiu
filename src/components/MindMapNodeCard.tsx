@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { Check, CornerDownLeft, Plus, Trash2 } from 'lucide-react';
 import { APP_COPY, INK_TEXT_COLORS } from '../data/mockData';
 import type { BranchDirection, MindMapNode, MindMapTool } from '../types';
 import {
@@ -126,11 +126,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const [isPanningFromNode, setIsPanningFromNode] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const editorRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const prevEditingRef = useRef(false);
   const draftTextRef = useRef(node.text);
   const committedRef = useRef(false);
   const canceledByEscapeRef = useRef(false);
+  const lastNewlinePointerAtRef = useRef<number>(0);
   const onCommitTextRef = useRef(onCommitText);
   onCommitTextRef.current = onCommitText;
 
@@ -162,10 +163,6 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const hasCustomWidth = typeof node.width === 'number' && node.width > 0;
   const hasCustomHeight = typeof node.height === 'number' && node.height > 0;
   const hasCustomSize = hasCustomWidth || hasCustomHeight;
-  const useMultilineEditor =
-    (hasCustomHeight && (node.height ?? 0) >= 72) ||
-    node.text.includes('\n') ||
-    (hasCustomWidth && (node.text.length * node.fontSize > (node.width ?? 200) - 36));
 
   useEffect(() => {
     if (isEditing && !prevEditingRef.current) {
@@ -175,18 +172,33 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       canceledByEscapeRef.current = false;
       setDraftText(initial);
       prevEditingRef.current = true;
-      const focusNow = () => {
+      const focusAtEnd = () => {
         const el = editorRef.current;
         if (!el) return;
         el.focus({ preventScroll: true });
-        if (initial) {
-          el.select();
+        try {
+          const end = initial.length;
+          el.setSelectionRange(end, end);
+        } catch {
+          // Ignore selection errors on unsupported environments
         }
       };
-      focusNow();
+      focusAtEnd();
       const frameId = window.requestAnimationFrame(() => {
-        if (document.activeElement !== editorRef.current) {
-          focusNow();
+        const el = editorRef.current;
+        if (!el) return;
+        if (document.activeElement !== el) {
+          focusAtEnd();
+        } else {
+          // Ensure caret rests at the end after React commits updated initial value (never select-all)
+          try {
+            const end = el.value.length;
+            if (el.selectionStart === 0 && el.selectionEnd === end && end > 0) {
+              el.setSelectionRange(end, end);
+            }
+          } catch {
+            // Ignore selection errors
+          }
         }
       });
       return () => window.cancelAnimationFrame(frameId);
@@ -240,6 +252,28 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     draftTextRef.current = latestValue;
     const trimmed = latestValue.trim();
     onCommitText(node.id, trimmed || APP_COPY.defaultRootNodeText);
+  };
+
+  const insertNewlineAtCaret = () => {
+    const el = editorRef.current;
+    const current = el?.value ?? draftTextRef.current;
+    const start = el?.selectionStart ?? current.length;
+    const end = el?.selectionEnd ?? start;
+    const next = `${current.slice(0, start)}\n${current.slice(end)}`;
+    draftTextRef.current = next;
+    setDraftText(next);
+    onTypingActivity?.(node.id);
+    window.requestAnimationFrame(() => {
+      const target = editorRef.current;
+      if (!target) return;
+      target.focus({ preventScroll: true });
+      const nextCaret = start + 1;
+      try {
+        target.setSelectionRange(nextCaret, nextCaret);
+      } catch {
+        // Ignore selection errors
+      }
+    });
   };
 
   const handleCardPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -626,7 +660,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
             }
           }}
           className={`relative rounded-node transition-[background-color,border-color,box-shadow] duration-150 ${
-            hasCustomWidth ? '' : 'max-w-[280px]'
+            hasCustomWidth ? '' : 'w-max max-w-[280px]'
           } ${
             hasCustomHeight ? 'flex items-center justify-center overflow-hidden' : ''
           } ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
@@ -634,16 +668,13 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           }`}
         >
           {isEditing ? (
-            useMultilineEditor ? (
+            hasCustomHeight ? (
               <textarea
-                ref={(el) => {
-                  editorRef.current = el;
-                }}
+                ref={editorRef}
                 data-node-editor="true"
-                enterKeyHint="done"
+                enterKeyHint="enter"
                 value={draftText}
                 placeholder={APP_COPY.defaultRootNodeText}
-                rows={Math.max(2, Math.min(8, draftText.split('\n').length))}
                 onPointerDown={(e) => e.stopPropagation()}
                 onChange={(e) => {
                   const next = e.target.value;
@@ -664,7 +695,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                 onBlur={commitEditing}
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     e.preventDefault();
                     commitEditing();
@@ -679,69 +710,80 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                   fontSize: `${Math.max(16, node.fontSize)}px`,
                   color: resolvedInputTextColor,
                 }}
-                className={`bg-transparent outline-none resize-none text-center w-full h-full leading-snug tracking-tight ${
+                className={`bg-transparent outline-none resize-none overflow-y-auto text-center w-full h-full leading-snug tracking-tight ${
                   customBgIsDark
                     ? 'placeholder:text-ink-paper-light/60'
                     : 'placeholder:text-muted-soft'
                 } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
                   useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
                 }`}
-                aria-label="編輯節點文字"
+                aria-label="編輯節點文字（Enter 換行，Ctrl+Enter 或點選外部完成）"
               />
             ) : (
-              <input
-                ref={(el) => {
-                  editorRef.current = el;
-                }}
-                type="text"
-                data-node-editor="true"
-                enterKeyHint="done"
-                value={draftText}
-                placeholder={APP_COPY.defaultRootNodeText}
-                onPointerDown={(e) => e.stopPropagation()}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  draftTextRef.current = next;
-                  setDraftText(next);
-                  onTypingActivity?.(node.id);
-                }}
-                onCompositionUpdate={(e) => {
-                  draftTextRef.current = e.currentTarget.value;
-                  onTypingActivity?.(node.id);
-                }}
-                onCompositionEnd={(e) => {
-                  const next = e.currentTarget.value;
-                  draftTextRef.current = next;
-                  setDraftText(next);
-                  onTypingActivity?.(node.id);
-                }}
-                onBlur={commitEditing}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === 'Enter') {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    e.preventDefault();
-                    commitEditing();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    canceledByEscapeRef.current = true;
-                    committedRef.current = true;
-                    onCancelEdit();
-                  }
-                }}
-                style={{
-                  fontSize: `${Math.max(16, node.fontSize)}px`,
-                  color: resolvedInputTextColor,
-                }}
-                className={`bg-transparent outline-none text-center w-full min-w-[72px] leading-snug tracking-tight ${
-                  customBgIsDark
-                    ? 'placeholder:text-ink-paper-light/60'
-                    : 'placeholder:text-muted-soft'
-                } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
-                  useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
-                }`}
-                aria-label="編輯節點文字"
-              />
+              <div className="grid w-full">
+                {/* Invisible mirror keeps card width & height seamlessly aligned with multi-line text */}
+                <span
+                  aria-hidden="true"
+                  style={{ fontSize: `${Math.max(16, node.fontSize)}px` }}
+                  className={`invisible col-start-1 row-start-1 whitespace-pre-wrap break-words text-center leading-snug tracking-tight min-w-[110px] ${
+                    node.isRoot ? 'font-bold' : 'font-medium'
+                  }`}
+                >
+                  {(draftText || APP_COPY.defaultRootNodeText) +
+                    (draftText.endsWith('\n') ? ' ' : '')}
+                </span>
+                <textarea
+                  ref={editorRef}
+                  data-node-editor="true"
+                  enterKeyHint="enter"
+                  rows={1}
+                  value={draftText}
+                  placeholder={APP_COPY.defaultRootNodeText}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    draftTextRef.current = next;
+                    setDraftText(next);
+                    onTypingActivity?.(node.id);
+                  }}
+                  onCompositionUpdate={(e) => {
+                    draftTextRef.current = e.currentTarget.value;
+                    onTypingActivity?.(node.id);
+                  }}
+                  onCompositionEnd={(e) => {
+                    const next = e.currentTarget.value;
+                    draftTextRef.current = next;
+                    setDraftText(next);
+                    onTypingActivity?.(node.id);
+                  }}
+                  onBlur={commitEditing}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      e.preventDefault();
+                      commitEditing();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      canceledByEscapeRef.current = true;
+                      committedRef.current = true;
+                      onCancelEdit();
+                    }
+                  }}
+                  style={{
+                    fontSize: `${Math.max(16, node.fontSize)}px`,
+                    color: resolvedInputTextColor,
+                  }}
+                  className={`col-start-1 row-start-1 bg-transparent outline-none resize-none overflow-hidden text-center w-full h-full leading-snug tracking-tight ${
+                    customBgIsDark
+                      ? 'placeholder:text-ink-paper-light/60'
+                      : 'placeholder:text-muted-soft'
+                  } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
+                    useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
+                  }`}
+                  aria-label="編輯節點文字（Enter 換行，Ctrl+Enter 或點選外部完成）"
+                />
+              </div>
             )
           ) : (
             <div
@@ -776,6 +818,61 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
             </span>
           )}
         </div>
+
+        {/* Floating Newline & Done Pill beneath active inline editor (touch + desktop friendly) */}
+        {isEditing && (
+          <div
+            data-node-edit-actions="true"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+            }}
+            onMouseDown={(e) => e.preventDefault()}
+            className="pointer-events-auto absolute top-full mt-2 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1 px-1.5 py-1 rounded-full bg-surface/95 dark:bg-night-elevated/95 backdrop-blur-md border border-line dark:border-night-border shadow-nodes-pill whitespace-nowrap"
+          >
+            <button
+              type="button"
+              data-node-newline-btn="true"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                lastNewlinePointerAtRef.current = performance.now();
+                insertNewlineAtCaret();
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (performance.now() - lastNewlinePointerAtRef.current < 300) return;
+                insertNewlineAtCaret();
+              }}
+              title="在游標處換行（Enter）"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-slate transition-colors duration-150 tactile-press"
+            >
+              <CornerDownLeft className="w-3 h-3" />
+              <span>換行</span>
+            </button>
+            <span aria-hidden="true" className="w-px h-3.5 bg-line dark:bg-night-line" />
+            <button
+              type="button"
+              data-node-commit-btn="true"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                commitEditing();
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation();
+                commitEditing();
+              }}
+              title="完成並儲存（Ctrl+Enter 或點擊空白處）"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-ink text-surface dark:bg-rootStroke dark:text-night-ink hover:opacity-90 transition-opacity duration-150 tactile-press"
+            >
+              <Check className="w-3 h-3" />
+              <span>完成</span>
+            </button>
+          </div>
+        )}
 
         {/* Live Dimension Pill while actively resizing */}
         {isResizing && hasCustomWidth && hasCustomHeight && (
