@@ -967,6 +967,51 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [pushUndoSnapshot],
   );
 
+  const handleNodeResizeStart = useCallback((_nodeId: string) => {
+    dragSnapshotRef.current = mindMapRef.current;
+  }, []);
+
+  const handleNodeResize = useCallback(
+    (nodeId: string, nextX: number, nextY: number, nextWidth: number, nextHeight: number) => {
+      onUpdateMindMap((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) =>
+          n.id === nodeId
+            ? { ...n, x: nextX, y: nextY, width: nextWidth, height: nextHeight }
+            : n,
+        ),
+      }));
+    },
+    [onUpdateMindMap],
+  );
+
+  const handleNodeResizeEnd = useCallback(
+    (_nodeId: string, resized: boolean) => {
+      if (resized && dragSnapshotRef.current) {
+        pushUndoSnapshot(dragSnapshotRef.current);
+      }
+      dragSnapshotRef.current = null;
+    },
+    [pushUndoSnapshot],
+  );
+
+  const handleResetNodeSize = useCallback(
+    (nodeId: string) => {
+      const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (!target || (target.width === undefined && target.height === undefined)) return;
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) => {
+          if (n.id !== nodeId) return n;
+          const { width: _w, height: _h, ...rest } = n;
+          return rest;
+        }),
+      }));
+      showToast('已恢復節點自動大小');
+    },
+    [commitWithUndo, showToast],
+  );
+
   // Delegated 1:1 canvas pan when dragging an unselected node or image frame
   const handleDelegatedPanStart = useCallback((startClientX: number, startClientY: number) => {
     delegatedPanRef.current = {
@@ -1922,6 +1967,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 onDragStart={handleNodeDragStart}
                 onDragMove={handleNodeDragMove}
                 onDragEnd={handleNodeDragEnd}
+                onResizeStart={handleNodeResizeStart}
+                onResize={handleNodeResize}
+                onResizeEnd={handleNodeResizeEnd}
+                onResetSize={handleResetNodeSize}
                 onCanvasPanStart={handleDelegatedPanStart}
                 onCanvasPanMove={handleDelegatedPanMove}
                 onCanvasPanEnd={handleDelegatedPanEnd}
@@ -1984,7 +2033,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         style={{ bottom: 'calc(0.875rem + env(safe-area-inset-bottom, 0px))' }}
         className="pointer-events-none fixed left-4 z-20 hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface/90 dark:bg-night-slate/90 backdrop-blur-sm border border-line dark:border-night-line text-[11px] text-muted dark:text-ink-mist shadow-nodes-pill"
       >
-        <span>懸停「＋」新增分支 · 關聯線可連圖片</span>
+        <span>懸停「＋」新增分支 · 拖曳邊角調長寬</span>
         <span aria-hidden="true">·</span>
         <span>Shift+點擊或拉框複選</span>
         <span aria-hidden="true">·</span>

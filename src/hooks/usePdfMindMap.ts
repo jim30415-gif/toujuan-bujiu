@@ -12,6 +12,7 @@ import {
   type AiPdfOutline,
 } from '../services/collabClient';
 import {
+  estimateNodeBounds,
   getBranchBezierPath,
   getRelationCurveGeometry,
   layoutOutlineToMindMap,
@@ -374,10 +375,13 @@ export function usePdfMindMap() {
         let maxY = 300;
 
         mindMap.nodes.forEach((n) => {
-          minX = Math.min(minX, n.x - 160);
-          maxX = Math.max(maxX, n.x + 160);
-          minY = Math.min(minY, n.y - 80);
-          maxY = Math.max(maxY, n.y + 80);
+          const bounds = estimateNodeBounds(n);
+          const halfW = Math.max(160, bounds.width / 2 + 24);
+          const halfH = Math.max(80, bounds.height / 2 + 24);
+          minX = Math.min(minX, n.x - halfW);
+          maxX = Math.max(maxX, n.x + halfW);
+          minY = Math.min(minY, n.y - halfH);
+          maxY = Math.max(maxY, n.y + halfH);
         });
 
         mindMap.images.forEach((img) => {
@@ -513,11 +517,34 @@ export function usePdfMindMap() {
 
         mindMap.nodes.forEach((node) => {
           const fontSize = node.fontSize || 18;
+          const label = node.text || '請輸入文本';
           ctx.save();
           ctx.font = `${node.isRoot ? 'bold ' : ''}${fontSize}px ${pdfFontStack}`;
-          const textMetrics = ctx.measureText(node.text || '請輸入文本');
-          const boxW = Math.max(124, textMetrics.width + 44);
-          const boxH = Math.max(46, fontSize + 28);
+          const textMetrics = ctx.measureText(label);
+          const hasCustomW = typeof node.width === 'number' && node.width > 0;
+          const hasCustomH = typeof node.height === 'number' && node.height > 0;
+          const boxW = hasCustomW ? node.width! : Math.max(124, Math.min(280, textMetrics.width + 44));
+          const innerMaxW = Math.max(48, boxW - 28);
+
+          // Wrap text by explicit newlines and card inner width
+          const wrappedLines: string[] = [];
+          label.split('\n').forEach((paragraph) => {
+            let line = '';
+            for (const ch of Array.from(paragraph)) {
+              const candidate = line + ch;
+              if (line && ctx.measureText(candidate).width > innerMaxW) {
+                wrappedLines.push(line);
+                line = ch;
+              } else {
+                line = candidate;
+              }
+            }
+            wrappedLines.push(line || '');
+          });
+
+          const lineHeight = Math.round(fontSize * 1.38);
+          const autoBoxH = Math.max(46, wrappedLines.length * lineHeight + 24);
+          const boxH = hasCustomH ? node.height! : autoBoxH;
 
           const customFill = normalizeHexColor(node.nodeColor);
           ctx.fillStyle = customFill ?? (node.isRoot ? '#FCF0CE' : '#FFFFFF');
@@ -541,7 +568,11 @@ export function usePdfMindMap() {
               : node.textColor || LIGHT_SURFACE_INK;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(node.text || '請輸入文本', node.x, node.y + 1);
+          const totalTextH = wrappedLines.length * lineHeight;
+          const firstLineY = node.y - totalTextH / 2 + lineHeight / 2;
+          wrappedLines.forEach((line, idx) => {
+            ctx.fillText(line, node.x, firstLineY + idx * lineHeight);
+          });
           ctx.restore();
         });
 

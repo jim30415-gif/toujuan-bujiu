@@ -33,6 +33,16 @@ export interface MindMapNodeCardProps {
   readonly onDragStart: (nodeId: string) => void;
   readonly onDragMove: (nodeId: string, nextX: number, nextY: number) => void;
   readonly onDragEnd: (nodeId: string, moved: boolean) => void;
+  readonly onResizeStart?: (nodeId: string) => void;
+  readonly onResize?: (
+    nodeId: string,
+    nextX: number,
+    nextY: number,
+    nextWidth: number,
+    nextHeight: number,
+  ) => void;
+  readonly onResizeEnd?: (nodeId: string, resized: boolean) => void;
+  readonly onResetSize?: (nodeId: string) => void;
   readonly onCanvasPanStart: (startClientX: number, startClientY: number) => void;
   readonly onCanvasPanMove: (clientX: number, clientY: number) => void;
   readonly onCanvasPanEnd: () => void;
@@ -40,9 +50,19 @@ export interface MindMapNodeCardProps {
 }
 
 type CardPointerMode = 'pending-select-or-pan' | 'panning-canvas' | 'selected-drag-or-edit';
+type ResizeCorner = 'se' | 'sw' | 'nw' | 'ne';
 
 const DEFAULT_INK_HEX = INK_TEXT_COLORS[0].hex;
 const LEGACY_INK_HEX = '#1E1D1B';
+
+const MIN_NODE_WIDTH = 96;
+const MAX_NODE_WIDTH = 640;
+const MIN_NODE_HEIGHT = 40;
+const MAX_NODE_HEIGHT = 480;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
 
 const DIRECTION_BUTTONS: readonly {
   readonly dir: BranchDirection;
@@ -92,6 +112,10 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   onDragStart,
   onDragMove,
   onDragEnd,
+  onResizeStart,
+  onResize,
+  onResizeEnd,
+  onResetSize,
   onCanvasPanStart,
   onCanvasPanMove,
   onCanvasPanEnd,
@@ -100,7 +124,9 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const [draftText, setDraftText] = useState(node.text);
   const [isHovered, setIsHovered] = useState(false);
   const [isPanningFromNode, setIsPanningFromNode] = useState(false);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [isResizing, setIsResizing] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const editorRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
   const prevEditingRef = useRef(false);
   const draftTextRef = useRef(node.text);
   const committedRef = useRef(false);
@@ -118,9 +144,28 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     moved: boolean;
   } | null>(null);
 
+  const resizeStateRef = useRef<{
+    corner: ResizeCorner;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    originX: number;
+    originY: number;
+    originW: number;
+    originH: number;
+    resized: boolean;
+  } | null>(null);
+
   const isPlaceholderText =
     node.text === APP_COPY.defaultRootNodeText || node.text === APP_COPY.defaultChildNodeText;
   const resolvedCanDelete = canDelete ?? !node.isRoot;
+  const hasCustomWidth = typeof node.width === 'number' && node.width > 0;
+  const hasCustomHeight = typeof node.height === 'number' && node.height > 0;
+  const hasCustomSize = hasCustomWidth || hasCustomHeight;
+  const useMultilineEditor =
+    (hasCustomHeight && (node.height ?? 0) >= 72) ||
+    node.text.includes('\n') ||
+    (hasCustomWidth && (node.text.length * node.fontSize > (node.width ?? 200) - 36));
 
   useEffect(() => {
     if (isEditing && !prevEditingRef.current) {
@@ -131,7 +176,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       setDraftText(initial);
       prevEditingRef.current = true;
       const focusNow = () => {
-        const el = inputRef.current;
+        const el = editorRef.current;
         if (!el) return;
         el.focus({ preventScroll: true });
         if (initial) {
@@ -140,7 +185,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       };
       focusNow();
       const frameId = window.requestAnimationFrame(() => {
-        if (document.activeElement !== inputRef.current) {
+        if (document.activeElement !== editorRef.current) {
           focusNow();
         }
       });
@@ -175,7 +220,15 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
 
   const isInteractive = activeTool === 'select' || activeTool === 'connect';
   const showDirectionButtons =
-    activeTool === 'select' && !isEditing && !isDragging && !isMultiSelected;
+    activeTool === 'select' && !isEditing && !isDragging && !isResizing && !isMultiSelected;
+  const showResizeHandles =
+    Boolean(onResize) &&
+    activeTool === 'select' &&
+    isSelected &&
+    !isMultiSelected &&
+    !isEditing &&
+    !isDragging;
+
   const normalizedColor = node.textColor.toUpperCase();
   const useThemeInk =
     normalizedColor === DEFAULT_INK_HEX.toUpperCase() || normalizedColor === LEGACY_INK_HEX;
@@ -183,7 +236,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const commitEditing = () => {
     if (committedRef.current || canceledByEscapeRef.current) return;
     committedRef.current = true;
-    const latestValue = inputRef.current?.value ?? draftTextRef.current;
+    const latestValue = editorRef.current?.value ?? draftTextRef.current;
     draftTextRef.current = latestValue;
     const trimmed = latestValue.trim();
     onCommitText(node.id, trimmed || APP_COPY.defaultRootNodeText);
@@ -290,6 +343,112 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     }
   };
 
+  const handleResizePointerDown = (
+    corner: ResizeCorner,
+    e: React.PointerEvent<HTMLButtonElement>,
+  ) => {
+    if (!onResize || activeTool !== 'select' || isEditing) return;
+    if (!e.isPrimary) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+    e.stopPropagation();
+    e.preventDefault();
+
+    const cardEl = cardRef.current;
+    const measuredW =
+      node.width && node.width > 0
+        ? node.width
+        : cardEl
+          ? Math.round(cardEl.offsetWidth || cardEl.getBoundingClientRect().width / Math.max(0.2, zoom))
+          : node.isRoot
+            ? 184
+            : 156;
+    const measuredH =
+      node.height && node.height > 0
+        ? node.height
+        : cardEl
+          ? Math.round(cardEl.offsetHeight || cardEl.getBoundingClientRect().height / Math.max(0.2, zoom))
+          : 54;
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic event capture errors
+    }
+
+    resizeStateRef.current = {
+      corner,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      originX: node.x,
+      originY: node.y,
+      originW: clamp(measuredW, MIN_NODE_WIDTH, MAX_NODE_WIDTH),
+      originH: clamp(measuredH, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT),
+      resized: false,
+    };
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const res = resizeStateRef.current;
+    if (!res || res.pointerId !== e.pointerId || !onResize) return;
+    e.stopPropagation();
+
+    const safeZoom = Math.max(0.2, zoom || 1);
+    const dx = (e.clientX - res.startClientX) / safeZoom;
+    const dy = (e.clientY - res.startClientY) / safeZoom;
+
+    if (!res.resized && Math.hypot(dx, dy) > 2) {
+      res.resized = true;
+      setIsResizing(true);
+      onResizeStart?.(node.id);
+    }
+
+    if (!res.resized) return;
+
+    const signX = res.corner === 'se' || res.corner === 'ne' ? 1 : -1;
+    const signY = res.corner === 'se' || res.corner === 'sw' ? 1 : -1;
+
+    if (e.altKey) {
+      // Hold Alt to scale symmetrically around the node center
+      const nextW = clamp(Math.round(res.originW + signX * dx * 2), MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+      const nextH = clamp(
+        Math.round(res.originH + signY * dy * 2),
+        MIN_NODE_HEIGHT,
+        MAX_NODE_HEIGHT,
+      );
+      onResize(node.id, res.originX, res.originY, nextW, nextH);
+      return;
+    }
+
+    // Standard opposite-corner pinned resize so the anchored edge stays rock-solid
+    const nextW = clamp(Math.round(res.originW + signX * dx), MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+    const nextH = clamp(Math.round(res.originH + signY * dy), MIN_NODE_HEIGHT, MAX_NODE_HEIGHT);
+    const nextX = Math.round(res.originX + (signX * (nextW - res.originW)) / 2);
+    const nextY = Math.round(res.originY + (signY * (nextH - res.originH)) / 2);
+    onResize(node.id, nextX, nextY, nextW, nextH);
+  };
+
+  const handleResizePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const res = resizeStateRef.current;
+    if (!res || res.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+
+    resizeStateRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic event release errors
+    }
+
+    if (res.resized) {
+      setIsResizing(false);
+      onResizeEnd?.(node.id, true);
+    }
+  };
+
   const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (activeTool !== 'select') return;
     e.stopPropagation();
@@ -324,17 +483,25 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       : undefined
     : node.textColor;
 
+  const paddingClasses = hasCustomSize
+    ? (node.height ?? 60) < 52
+      ? 'px-3.5 py-1.5'
+      : 'px-4 py-2.5'
+    : node.isRoot
+      ? 'px-6 py-3 min-w-[172px]'
+      : 'px-5 py-2.5 min-w-[148px]';
+
   const cardSurfaceClasses = customNodeBg
     ? node.isRoot
-      ? 'border-[1.5px] shadow-nodes-card px-6 py-3 min-w-[172px]'
-      : 'border-[1.5px] shadow-xuan-whisper px-5 py-2.5 min-w-[148px]'
+      ? `border-[1.5px] shadow-nodes-card ${paddingClasses}`
+      : `border-[1.5px] shadow-xuan-whisper ${paddingClasses}`
     : node.isRoot
-      ? 'bg-rootFill dark:bg-rootStroke/25 border-[1.5px] border-rootStroke shadow-nodes-card px-6 py-3 min-w-[172px]'
-      : 'bg-surface dark:bg-night-slate border-[1.5px] border-line dark:border-night-border shadow-xuan-whisper px-5 py-2.5 min-w-[148px]';
+      ? `bg-rootFill dark:bg-rootStroke/25 border-[1.5px] border-rootStroke shadow-nodes-card ${paddingClasses}`
+      : `bg-surface dark:bg-night-slate border-[1.5px] border-line dark:border-night-border shadow-xuan-whisper ${paddingClasses}`;
 
   const selectionClasses = isConnectSource
     ? 'ring-4 ring-blueStroke/40 border-blueStroke dark:border-mineral-cyan-soft shadow-nodes-card'
-    : isSelected
+    : isSelected || isResizing
       ? 'ring-2 ring-rootStroke/80 border-rootStroke shadow-nodes-card'
       : isConnectMode
         ? 'hover:border-blueStroke hover:ring-2 hover:ring-blueStroke/30'
@@ -353,19 +520,51 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const handlesVisible = isSelected || isHovered;
 
   const cardInlineStyle: React.CSSProperties | undefined =
-    (isInteractive && !isEditing) || customNodeBg
+    (isInteractive && !isEditing) || customNodeBg || hasCustomSize
       ? {
           ...(isInteractive && !isEditing ? { touchAction: 'none' as const } : {}),
           ...(customNodeBg ? { backgroundColor: customNodeBg } : {}),
           ...(customNodeBorder ? { borderColor: customNodeBorder } : {}),
+          ...(hasCustomWidth ? { width: `${node.width}px` } : {}),
+          ...(hasCustomHeight ? { height: `${node.height}px` } : {}),
         }
       : undefined;
+
+  const secondaryCorners: readonly {
+    readonly corner: ResizeCorner;
+    readonly positionClass: string;
+    readonly cursorClass: string;
+    readonly label: string;
+  }[] = [
+    {
+      corner: 'nw',
+      positionClass: '-top-3 -left-3',
+      cursorClass: 'cursor-nwse-resize',
+      label: '拖曳左上角調整節點長寬（雙擊恢復自動大小）',
+    },
+    {
+      corner: 'sw',
+      positionClass: '-bottom-3 -left-3',
+      cursorClass: 'cursor-nesw-resize',
+      label: '拖曳左下角調整節點長寬（雙擊恢復自動大小）',
+    },
+    ...(!resolvedCanDelete
+      ? [
+          {
+            corner: 'ne' as const,
+            positionClass: '-top-3 -right-3',
+            cursorClass: 'cursor-nesw-resize',
+            label: '拖曳右上角調整節點長寬（雙擊恢復自動大小）',
+          },
+        ]
+      : []),
+  ];
 
   return (
     <div
       style={{
         transform: `translate3d(${node.x}px, ${node.y}px, 0) translate(-50%, -50%)`,
-        transitionTimingFunction: isDragging ? undefined : 'var(--ease-out)',
+        transitionTimingFunction: isDragging || isResizing ? undefined : 'var(--ease-out)',
       }}
       onPointerEnter={() => {
         if (activeTool === 'select' && !isEditing) {
@@ -373,10 +572,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
         }
       }}
       onPointerLeave={() => {
-        setIsHovered(false);
+        if (!isResizing) {
+          setIsHovered(false);
+        }
       }}
       className={`group absolute left-0 top-0 p-10 select-none pointer-events-none ${
-        isDragging
+        isDragging || isResizing
           ? 'z-[34]'
           : isEditing
             ? 'z-[32]'
@@ -385,7 +586,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               : isSelected
                 ? 'z-[26]'
                 : 'z-[20]'
-      } ${isDragging ? '' : 'transition-transform duration-200'}`}
+      } ${isDragging || isResizing ? '' : 'transition-transform duration-200'}`}
     >
       {/* Seamless invisible hover bridge covering the card and all 4 '+' handles */}
       {showDirectionButtons && (
@@ -402,10 +603,13 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       <div className="relative z-10">
         {/* Main Nodes Mind-Map Card */}
         <div
+          ref={cardRef}
           role="button"
           tabIndex={isInteractive ? 0 : -1}
           data-node-id={node.id}
           data-node-color={customNodeBg ?? ''}
+          data-node-width={hasCustomWidth ? String(node.width) : ''}
+          data-node-height={hasCustomHeight ? String(node.height) : ''}
           aria-label={`心智圖節點：${node.text}`}
           aria-selected={isSelected}
           style={cardInlineStyle}
@@ -421,60 +625,124 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               onStartEdit(node.id);
             }
           }}
-          className={`relative rounded-node max-w-[280px] transition-[background-color,border-color,box-shadow] duration-150 ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
+          className={`relative rounded-node transition-[background-color,border-color,box-shadow] duration-150 ${
+            hasCustomWidth ? '' : 'max-w-[280px]'
+          } ${
+            hasCustomHeight ? 'flex items-center justify-center overflow-hidden' : ''
+          } ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
             isInteractive ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
         >
           {isEditing ? (
-            <input
-              ref={inputRef}
-              type="text"
-              data-node-editor="true"
-              enterKeyHint="done"
-              value={draftText}
-              placeholder={APP_COPY.defaultRootNodeText}
-              onPointerDown={(e) => e.stopPropagation()}
-              onChange={(e) => {
-                const next = e.target.value;
-                draftTextRef.current = next;
-                setDraftText(next);
-                onTypingActivity?.(node.id);
-              }}
-              onCompositionUpdate={(e) => {
-                draftTextRef.current = e.currentTarget.value;
-                onTypingActivity?.(node.id);
-              }}
-              onCompositionEnd={(e) => {
-                const next = e.currentTarget.value;
-                draftTextRef.current = next;
-                setDraftText(next);
-                onTypingActivity?.(node.id);
-              }}
-              onBlur={commitEditing}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (e.key === 'Enter') {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  e.preventDefault();
-                  commitEditing();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  canceledByEscapeRef.current = true;
-                  committedRef.current = true;
-                  onCancelEdit();
-                }
-              }}
-              style={{
-                fontSize: `${Math.max(16, node.fontSize)}px`,
-                color: resolvedInputTextColor,
-              }}
-              className={`bg-transparent outline-none text-center w-full min-w-[110px] leading-snug tracking-tight ${
-                customBgIsDark ? 'placeholder:text-ink-paper-light/60' : 'placeholder:text-muted-soft'
-              } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
-                useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
-              }`}
-              aria-label="編輯節點文字"
-            />
+            useMultilineEditor ? (
+              <textarea
+                ref={(el) => {
+                  editorRef.current = el;
+                }}
+                data-node-editor="true"
+                enterKeyHint="done"
+                value={draftText}
+                placeholder={APP_COPY.defaultRootNodeText}
+                rows={Math.max(2, Math.min(8, draftText.split('\n').length))}
+                onPointerDown={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  draftTextRef.current = next;
+                  setDraftText(next);
+                  onTypingActivity?.(node.id);
+                }}
+                onCompositionUpdate={(e) => {
+                  draftTextRef.current = e.currentTarget.value;
+                  onTypingActivity?.(node.id);
+                }}
+                onCompositionEnd={(e) => {
+                  const next = e.currentTarget.value;
+                  draftTextRef.current = next;
+                  setDraftText(next);
+                  onTypingActivity?.(node.id);
+                }}
+                onBlur={commitEditing}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    e.preventDefault();
+                    commitEditing();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    canceledByEscapeRef.current = true;
+                    committedRef.current = true;
+                    onCancelEdit();
+                  }
+                }}
+                style={{
+                  fontSize: `${Math.max(16, node.fontSize)}px`,
+                  color: resolvedInputTextColor,
+                }}
+                className={`bg-transparent outline-none resize-none text-center w-full h-full leading-snug tracking-tight ${
+                  customBgIsDark
+                    ? 'placeholder:text-ink-paper-light/60'
+                    : 'placeholder:text-muted-soft'
+                } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
+                  useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
+                }`}
+                aria-label="編輯節點文字"
+              />
+            ) : (
+              <input
+                ref={(el) => {
+                  editorRef.current = el;
+                }}
+                type="text"
+                data-node-editor="true"
+                enterKeyHint="done"
+                value={draftText}
+                placeholder={APP_COPY.defaultRootNodeText}
+                onPointerDown={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  draftTextRef.current = next;
+                  setDraftText(next);
+                  onTypingActivity?.(node.id);
+                }}
+                onCompositionUpdate={(e) => {
+                  draftTextRef.current = e.currentTarget.value;
+                  onTypingActivity?.(node.id);
+                }}
+                onCompositionEnd={(e) => {
+                  const next = e.currentTarget.value;
+                  draftTextRef.current = next;
+                  setDraftText(next);
+                  onTypingActivity?.(node.id);
+                }}
+                onBlur={commitEditing}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    e.preventDefault();
+                    commitEditing();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    canceledByEscapeRef.current = true;
+                    committedRef.current = true;
+                    onCancelEdit();
+                  }
+                }}
+                style={{
+                  fontSize: `${Math.max(16, node.fontSize)}px`,
+                  color: resolvedInputTextColor,
+                }}
+                className={`bg-transparent outline-none text-center w-full min-w-[72px] leading-snug tracking-tight ${
+                  customBgIsDark
+                    ? 'placeholder:text-ink-paper-light/60'
+                    : 'placeholder:text-muted-soft'
+                } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
+                  useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
+                }`}
+                aria-label="編輯節點文字"
+              />
+            )
           ) : (
             <div
               data-node-text="true"
@@ -483,9 +751,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                 color: resolvedDisplayTextColor,
               }}
               className={`text-center leading-snug tracking-tight ${
-                (node.text || APP_COPY.defaultRootNodeText).length <= 10
-                  ? 'whitespace-nowrap'
-                  : 'break-words whitespace-pre-wrap'
+                hasCustomWidth
+                  ? 'w-full break-words whitespace-pre-wrap'
+                  : (node.text || APP_COPY.defaultRootNodeText).length <= 10 &&
+                      !(node.text || '').includes('\n')
+                    ? 'whitespace-nowrap'
+                    : 'break-words whitespace-pre-wrap'
               } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
                 useThemeInk && !customNodeBg
                   ? isPlaceholderText
@@ -506,11 +777,22 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           )}
         </div>
 
+        {/* Live Dimension Pill while actively resizing */}
+        {isResizing && hasCustomWidth && hasCustomHeight && (
+          <span
+            data-node-size-badge="true"
+            className="pointer-events-none absolute -bottom-8 left-1/2 -translate-x-1/2 z-40 px-2.5 py-0.5 rounded-full bg-ink/90 dark:bg-surface/95 text-surface dark:text-ink font-mono text-[11px] tabular-nums whitespace-nowrap shadow-nodes-pill"
+          >
+            {node.width} × {node.height}
+          </span>
+        )}
+
         {/* Discreet Delete Button for deletable nodes when singly selected */}
         {resolvedCanDelete &&
           isSelected &&
           !isMultiSelected &&
           !isEditing &&
+          !isResizing &&
           activeTool === 'select' && (
           <button
             type="button"
@@ -527,6 +809,70 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
               <Trash2 className="w-3 h-3" />
             </span>
           </button>
+        )}
+
+        {/* Corner Resize Handles when singly selected (drag to resize freely, Alt for center scale, double-click to reset) */}
+        {showResizeHandles && (
+          <>
+            {/* Primary Bottom-Right Corner Resize Grip */}
+            <button
+              type="button"
+              data-node-resize-handle="se"
+              style={{ touchAction: 'none' }}
+              onPointerDown={(e) => handleResizePointerDown('se', e)}
+              onPointerMove={handleResizePointerMove}
+              onPointerUp={handleResizePointerUp}
+              onPointerCancel={handleResizePointerUp}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onResetSize?.(node.id);
+              }}
+              aria-label="拖曳調整節點長寬"
+              title="拖曳調整長寬（按住 Alt 置中縮放 · 雙擊恢復自動大小）"
+              className="pointer-events-auto absolute -bottom-3.5 -right-3.5 z-30 w-8 h-8 flex items-center justify-center cursor-nwse-resize"
+            >
+              <span
+                className={`w-[22px] h-[22px] rounded-full border shadow-nodes-pill flex items-center justify-center transition-colors duration-150 ${
+                  isResizing
+                    ? 'bg-ink dark:bg-rootStroke border-ink dark:border-rootStroke text-surface dark:text-night-ink'
+                    : 'bg-surface/95 dark:bg-night-elevated/95 border-rootStroke text-ink dark:text-ink-paper-light hover:bg-ink hover:text-surface hover:border-ink dark:hover:bg-rootStroke dark:hover:text-night-ink'
+                }`}
+              >
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="w-3 h-3">
+                  <path
+                    d="M3.5 7.5V3.5H7.5M12.5 8.5V12.5H8.5M3.8 3.8L12.2 12.2"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </span>
+            </button>
+
+            {/* Secondary Corner Anchors (NW, SW, and NE when node isn't deletable) */}
+            {secondaryCorners.map(({ corner, positionClass, cursorClass: cornerCursor, label }) => (
+              <button
+                key={corner}
+                type="button"
+                data-node-resize-handle={corner}
+                style={{ touchAction: 'none' }}
+                onPointerDown={(e) => handleResizePointerDown(corner, e)}
+                onPointerMove={handleResizePointerMove}
+                onPointerUp={handleResizePointerUp}
+                onPointerCancel={handleResizePointerUp}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onResetSize?.(node.id);
+                }}
+                aria-label={label}
+                title={label}
+                className={`pointer-events-auto absolute ${positionClass} z-30 w-6 h-6 flex items-center justify-center ${cornerCursor}`}
+              >
+                <span className="w-3 h-3 rounded-full bg-surface dark:bg-night-elevated border-2 border-rootStroke shadow-sm hover:scale-125 transition-transform duration-150" />
+              </button>
+            ))}
+          </>
         )}
 
         {/* 4-Directional Circular '+' Fan Expansion Buttons (36x36 hitbox, 26x26 visible badge) */}

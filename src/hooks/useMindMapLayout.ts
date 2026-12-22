@@ -48,31 +48,40 @@ function oppositeDirection(dir: BranchDirection): BranchDirection {
 
 /**
  * Conservatively estimates a MindMapNodeCard's rendered bounding box from text,
- * font size, root styling, and line-wrapping inside the card max-width.
+ * font size, root styling, explicit user-resized width/height, and line-wrapping.
  */
 export function estimateNodeBounds(node: MindMapNode): NodeBounds {
   const rawText = (node.text || APP_COPY.defaultRootNodeText).trim() || APP_COPY.defaultRootNodeText;
   const fontSize = Math.max(14, node.fontSize || 18);
-  const textLen = Array.from(rawText).length;
+  const hasCustomW = typeof node.width === 'number' && node.width > 0;
+  const hasCustomH = typeof node.height === 'number' && node.height > 0;
   const minW = node.isRoot ? 184 : 156;
   const maxW = 280;
-  const padX = node.isRoot ? 64 : 56;
+  const padX = node.isRoot ? 48 : 40;
 
-  const rawTextWidth = textLen * fontSize;
+  const lines = rawText.split('\n');
+  const longestLineLen = lines.reduce((m, line) => Math.max(m, Array.from(line).length), 1);
+  const rawTextWidth = longestLineLen * fontSize;
   const rawW = rawTextWidth + padX;
-  const estW = Math.max(minW, Math.min(maxW, Math.ceil(rawW)));
-  const innerMaxWidth = Math.max(84, maxW - padX);
-  const estimatedLines =
-    rawW <= maxW ? 1 : Math.max(2, Math.ceil((rawTextWidth * 1.06) / innerMaxWidth));
+  const estW = hasCustomW
+    ? Math.max(96, Math.round(node.width!))
+    : Math.max(minW, Math.min(maxW, Math.ceil(rawW)));
+
+  const innerMaxWidth = Math.max(56, estW - padX);
+  const estimatedLines = lines.reduce((sum, line) => {
+    const len = Math.max(1, Array.from(line).length);
+    const lineWidth = len * fontSize;
+    return sum + Math.max(1, Math.ceil((lineWidth * 1.06) / innerMaxWidth));
+  }, 0);
   const singleLineH = Math.max(54, Math.ceil(fontSize * 1.5 + 32));
   const estH =
     estimatedLines > 1
-      ? Math.max(singleLineH, Math.ceil(estimatedLines * fontSize * 1.48 + 32))
+      ? Math.max(singleLineH, Math.ceil(estimatedLines * fontSize * 1.48 + 28))
       : singleLineH;
 
   return {
-    width: Math.max(estW, node.width ?? 0),
-    height: Math.max(estH, node.height ?? 0),
+    width: estW,
+    height: hasCustomH ? Math.max(40, Math.round(node.height!)) : estH,
   };
 }
 
