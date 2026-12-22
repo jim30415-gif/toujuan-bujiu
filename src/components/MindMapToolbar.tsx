@@ -1,10 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BoxSelect,
   Brush,
+  Check,
   ClipboardPaste,
+  CloudUpload,
   Copy,
+  Crosshair,
   Eraser,
   FileDown,
   Highlighter,
@@ -15,9 +18,13 @@ import {
   MousePointer2,
   PaintBucket,
   PlusCircle,
+  RefreshCw,
   Sparkles,
   Trash2,
   Undo2,
+  Users,
+  Wifi,
+  WifiOff,
   X,
   ZoomIn,
   ZoomOut,
@@ -35,6 +42,8 @@ import type {
   CollaboratorPresence,
   MindMapNode,
   MindMapTool,
+  PeerActionKind,
+  RemoteCursor,
 } from '../types';
 import {
   COLOR_WHEEL_GRADIENT,
@@ -46,9 +55,15 @@ import {
 
 export interface MindMapToolbarProps {
   readonly subjectName: string;
+  readonly currentSubjectId?: string;
   readonly groupName: string;
+  readonly groupCode?: string;
+  readonly isRoomSyncedToCollab?: boolean;
+  readonly selfClientId?: string;
   readonly cloud: CloudSyncState;
   readonly members: readonly CollaboratorPresence[];
+  readonly onlineMembers?: readonly CollaboratorPresence[];
+  readonly remoteCursors?: readonly RemoteCursor[];
   readonly activeTool: MindMapTool;
   readonly selectedNode: MindMapNode | null;
   readonly selectedCount?: number;
@@ -86,6 +101,9 @@ export interface MindMapToolbarProps {
   readonly onZoomOut: () => void;
   readonly onResetView: () => void;
   readonly onCancelConnect?: () => void;
+  readonly onManualSync?: () => Promise<{ readonly ok: boolean; readonly message: string }>;
+  readonly onPublishRoomToCollab?: () => Promise<{ readonly ok: boolean; readonly message: string }>;
+  readonly onFocusPeerCursor?: (cursor: RemoteCursor) => void;
 }
 
 interface ColorWheelPickerPillProps {
@@ -169,11 +187,48 @@ function getSealAccentClass(token: CollaboratorPresence['accentToken']): string 
   }
 }
 
+function formatPeerActionText(action?: PeerActionKind): string {
+  switch (action) {
+    case 'editing':
+      return '編輯文字中';
+    case 'dragging':
+      return '拖曳節點中';
+    case 'resizing':
+      return '調整大小中';
+    case 'drawing':
+      return '手繪標記中';
+    case 'selecting':
+      return '已選取節點';
+    default:
+      return '瀏覽中';
+  }
+}
+
+function formatSyncClock(timestamp: number): string {
+  if (!timestamp) return '尚未同步';
+  try {
+    return new Intl.DateTimeFormat('zh-Hant', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(new Date(timestamp));
+  } catch {
+    return '--:--:--';
+  }
+}
+
 export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   subjectName,
+  currentSubjectId,
   groupName,
+  groupCode,
+  isRoomSyncedToCollab = false,
+  selfClientId,
   cloud,
   members,
+  onlineMembers = [],
+  remoteCursors = [],
   activeTool,
   selectedNode,
   selectedCount = 0,
@@ -211,8 +266,53 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onZoomOut,
   onResetView,
   onCancelConnect,
+  onManualSync,
+  onPublishRoomToCollab,
+  onFocusPeerCursor,
 }) => {
   const [activeColorTray, setActiveColorTray] = useState<'none' | 'text' | 'node'>('none');
+  const [showCollabPopover, setShowCollabPopover] = useState(false);
+  const [manualSyncing, setManualSyncing] = useState(false);
+  const [publishingRoom, setPublishingRoom] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState<{
+    readonly ok: boolean;
+    readonly text: string;
+  } | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const collabTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const collabPopoverRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showCollabPopover) return undefined;
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        collabPopoverRef.current?.contains(target) ||
+        collabTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setShowCollabPopover(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowCollabPopover(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutsidePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showCollabPopover]);
 
   const activeFontSize = selectedNode?.fontSize ?? defaultFontSize;
   const activeTextColor = selectedNode?.textColor ?? defaultTextColor;
@@ -303,12 +403,142 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
     !connectStatusText &&
     selectedCount >= 2;
 
+  const isCollabSignedIn = Boolean(
+    cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'),
+  );
+  const realtimeLive = isCollabSignedIn && isRoomSyncedToCollab && cloud.realtimeStatus === 'connected';
+  const realtimeConnecting =
+    isCollabSignedIn && isRoomSyncedToCollab && cloud.realtimeStatus === 'connecting';
+
+  // Build deduplicated live online roster (self + remote online peers) and offline roster
+  const { resolvedOnlineMembers, offlineMembers, avatarStackMembers } = useMemo(() => {
+    const liveList: CollaboratorPresence[] = [];
+    const seenOnlineKeys = new Set<string>();
+    const onlineUserIds = new Set<string>();
+
+    for (const m of onlineMembers) {
+      const key = m.clientId || m.id;
+      if (seenOnlineKeys.has(key)) continue;
+      seenOnlineKeys.add(key);
+      onlineUserIds.add(m.id);
+      liveList.push({ ...m, isOnline: true });
+    }
+
+    // Ensure current signed-in user appears in online list even before first Presence sync frame
+    if (cloud.user && !onlineUserIds.has(cloud.user.id)) {
+      onlineUserIds.add(cloud.user.id);
+      liveList.unshift({
+        id: cloud.user.id,
+        clientId: selfClientId,
+        name: cloud.user.displayName,
+        sealChar: cloud.user.sealChar,
+        accentToken: cloud.user.accentToken,
+        avatarUrl: cloud.user.avatarUrl,
+        isOnline: true,
+        activeSubjectId: currentSubjectId,
+        activeSubjectName: subjectName,
+        activeAction: 'viewing',
+        lastSeen: Date.now(),
+      });
+    }
+
+    // Sort: current user first, then peers in this subject, then peers in other subjects
+    liveList.sort((a, b) => {
+      const aIsSelf = selfClientId ? a.clientId === selfClientId : a.id === cloud.user?.id;
+      const bIsSelf = selfClientId ? b.clientId === selfClientId : b.id === cloud.user?.id;
+      if (aIsSelf !== bIsSelf) return aIsSelf ? -1 : 1;
+      const aHere = a.activeSubjectId === currentSubjectId ? 1 : 0;
+      const bHere = b.activeSubjectId === currentSubjectId ? 1 : 0;
+      return bHere - aHere;
+    });
+
+    const offline = members.filter((m) => !onlineUserIds.has(m.id));
+    const stackSource = liveList.length > 0 ? liveList : members;
+    const dedupedStack: CollaboratorPresence[] = [];
+    const seenStackUsers = new Set<string>();
+    for (const m of stackSource) {
+      if (seenStackUsers.has(m.id)) continue;
+      seenStackUsers.add(m.id);
+      dedupedStack.push(m);
+      if (dedupedStack.length >= 3) break;
+    }
+
+    return {
+      resolvedOnlineMembers: liveList,
+      offlineMembers: offline,
+      avatarStackMembers: dedupedStack,
+    };
+  }, [cloud.user, currentSubjectId, members, onlineMembers, selfClientId, subjectName]);
+
+  const handleManualSyncClick = async () => {
+    if (!onManualSync || manualSyncing) return;
+    setManualSyncing(true);
+    setSyncFeedback(null);
+    try {
+      const res = await onManualSync();
+      setSyncFeedback({ ok: res.ok, text: res.message });
+    } finally {
+      setManualSyncing(false);
+    }
+  };
+
+  const handlePublishRoomClick = async () => {
+    if (!onPublishRoomToCollab || publishingRoom) return;
+    setPublishingRoom(true);
+    setSyncFeedback(null);
+    try {
+      const res = await onPublishRoomToCollab();
+      setSyncFeedback({ ok: res.ok, text: res.message });
+    } finally {
+      setPublishingRoom(false);
+    }
+  };
+
+  const handleCopyGroupCode = async () => {
+    if (!groupCode) return;
+    try {
+      await navigator.clipboard.writeText(groupCode);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = groupCode;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    setCopiedCode(true);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedCode(false);
+      copyTimerRef.current = null;
+    }, 1800);
+  };
+
   const syncDotClass =
-    cloud.syncStatus === 'syncing'
-      ? 'bg-gold-radiant'
-      : cloud.connected
+    manualSyncing || cloud.syncStatus === 'syncing' || realtimeConnecting
+      ? 'bg-gold-radiant animate-pulse'
+      : realtimeLive || (cloud.mode === 'personal-drive' && cloud.personalDrive.connected)
         ? 'bg-pine-jade'
-        : 'bg-ink-mist';
+        : isCollabSignedIn && !isRoomSyncedToCollab
+          ? 'bg-gold-deep dark:bg-gold-radiant'
+          : cloud.syncStatus === 'error' || cloud.realtimeStatus === 'error'
+            ? 'bg-cinnabar'
+            : 'bg-ink-mist';
+
+  const shortStatusLabel =
+    isCollabSignedIn && !isRoomSyncedToCollab
+      ? '未上傳共編'
+      : realtimeLive
+        ? `${resolvedOnlineMembers.length} 人在線`
+        : realtimeConnecting
+          ? '連線中⋯'
+          : cloud.mode === 'personal-drive' && cloud.personalDrive.connected
+            ? '個人雲端'
+            : isCollabSignedIn
+              ? '重連中'
+              : '本機模式';
 
   return (
     <header
@@ -598,45 +828,69 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
 
           <span
             aria-hidden="true"
-            className="hidden lg:block w-px h-6 bg-line dark:bg-night-line shrink-0"
+            className="hidden sm:block w-px h-6 bg-line dark:bg-night-line shrink-0"
           />
 
-          {/* 6. Live Collaborators & Cloud Sync Indicator Pill */}
-          <div
+          {/* 6. Interactive Live Collaborators & Sync Status Trigger Button */}
+          <button
+            ref={collabTriggerRef}
+            type="button"
             data-toolbar-collaborators="true"
-            title={
-              cloud.connected
-                ? `${cloud.providerName} · ${APP_COPY.cloudModal.connectedBadge}`
-                : APP_COPY.cloudModal.disconnectedBadge
-            }
-            className="hidden lg:flex items-center gap-1.5 px-2 py-1 rounded-full bg-paper dark:bg-night-elevated/90 border border-line dark:border-night-border shrink-0"
+            aria-haspopup="dialog"
+            aria-expanded={showCollabPopover}
+            aria-label={`檢視在線協作者與同步狀態（${shortStatusLabel}）`}
+            title="點擊查看在線成員、活動位置與手動同步"
+            onClick={() => {
+              setSyncFeedback(null);
+              setShowCollabPopover((prev) => !prev);
+            }}
+            className={`flex items-center gap-1.5 px-2 py-1 rounded-full border shrink-0 transition-colors duration-150 cursor-pointer tactile-press ${
+              showCollabPopover
+                ? 'bg-rootFill/75 dark:bg-night-border border-rootStroke text-ink dark:text-ink-paper-light'
+                : 'bg-paper dark:bg-night-elevated/90 border-line dark:border-night-border hover:border-borderStrong text-ink dark:text-ink-paper-light'
+            }`}
           >
             <div className="flex items-center -space-x-1.5">
-              {members.slice(0, 3).map((member) => (
-                <span
-                  key={member.id}
-                  title={member.name}
-                  className={`w-5 h-5 rounded-full text-[10px] font-semibold flex items-center justify-center ring-2 ring-surface dark:ring-night-slate ${getSealAccentClass(
-                    member.accentToken,
-                  )}`}
-                >
-                  {member.sealChar}
+              {avatarStackMembers.length > 0 ? (
+                avatarStackMembers.map((member) => (
+                  <span
+                    key={member.clientId || member.id}
+                    className={`w-5 h-5 rounded-full text-[10px] font-semibold flex items-center justify-center overflow-hidden ring-2 ${
+                      member.isOnline
+                        ? 'ring-pine-jade/85 dark:ring-highlight-celadon/80'
+                        : 'ring-surface dark:ring-night-slate opacity-75'
+                    } ${getSealAccentClass(member.accentToken)}`}
+                  >
+                    {member.avatarUrl ? (
+                      <img
+                        src={member.avatarUrl}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      member.sealChar
+                    )}
+                  </span>
+                ))
+              ) : (
+                <span className="w-5 h-5 rounded-full bg-surface dark:bg-night-slate border border-line dark:border-night-border flex items-center justify-center text-muted dark:text-ink-mist">
+                  <Users className="w-3 h-3" />
                 </span>
-              ))}
+              )}
             </div>
-            <div className="flex items-center gap-1 text-[11px] text-muted dark:text-ink-mist whitespace-nowrap">
-              <span className={`w-2 h-2 rounded-full ${syncDotClass}`} />
-              <span className="hidden 2xl:inline">
-                {cloud.mode === 'personal-drive' && cloud.personalDrive.connected
-                  ? '個人雲端硬碟'
-                  : cloud.connected
-                    ? cloud.activeTabCount > 1
-                      ? `${cloud.activeTabCount} 分頁同步`
-                      : APP_COPY.cloudModal.connectedBadge
-                    : APP_COPY.cloudModal.disconnectedBadge}
+            <div className="flex items-center gap-1 text-[11px] font-medium text-muted dark:text-ink-mist whitespace-nowrap">
+              <span className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`} />
+              {resolvedOnlineMembers.length > 0 && realtimeLive && (
+                <span className="font-mono tabular-nums text-ink dark:text-ink-paper-light 2xl:hidden">
+                  {resolvedOnlineMembers.length}
+                </span>
+              )}
+              <span className="hidden 2xl:inline text-ink dark:text-ink-paper-light">
+                {shortStatusLabel}
               </span>
             </div>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -1007,6 +1261,250 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           )}
+        </div>
+      )}
+
+      {/* Interactive Online Collaborators & Live Sync Popover (unclipped, works on desktop & iPad) */}
+      {showCollabPopover && (
+        <div
+          ref={collabPopoverRef}
+          role="dialog"
+          aria-label="在線協作者與即時同步"
+          data-collab-popover="true"
+          className="pointer-events-auto fixed top-[68px] right-3 sm:right-5 z-50 w-[312px] max-w-[calc(100vw-24px)] rounded-2xl bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-modal p-3.5 space-y-3 text-left"
+          style={{ top: 'calc(4.15rem + env(safe-area-inset-top, 0px))' }}
+        >
+          {/* Connection Status Header */}
+          <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-line dark:border-night-line">
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-1.5">
+                {realtimeLive ? (
+                  <Wifi className="w-3.5 h-3.5 text-pine-jade dark:text-highlight-celadon shrink-0" />
+                ) : (
+                  <WifiOff className="w-3.5 h-3.5 text-muted dark:text-ink-mist shrink-0" />
+                )}
+                <span
+                  data-popover-realtime-status="true"
+                  className="text-xs font-semibold text-ink dark:text-ink-paper-light truncate"
+                >
+                  {isCollabSignedIn && !isRoomSyncedToCollab
+                    ? '此房間尚未上傳至即時共編'
+                    : realtimeLive
+                      ? '即時共編連線中'
+                      : realtimeConnecting
+                        ? '正在建立即時連線⋯'
+                        : isCollabSignedIn
+                          ? '即時連線中斷 · 自動重連中'
+                          : cloud.mode === 'personal-drive' && cloud.personalDrive.connected
+                            ? '個人 Google 雲端硬碟備份'
+                            : '本機單人模式'}
+                </span>
+              </div>
+              <p className="text-[11px] text-muted dark:text-ink-mist font-mono tabular-nums">
+                最近同步：{formatSyncClock(cloud.lastSyncedAt)}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowCollabPopover(false)}
+              aria-label="關閉在線面板"
+              className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-muted hover:text-ink dark:text-ink-mist dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Unsynced Room Quick Publish Banner */}
+          {isCollabSignedIn && !isRoomSyncedToCollab && onPublishRoomToCollab && (
+            <div className="rounded-xl bg-rootFill/60 dark:bg-rootStroke/15 border border-rootStroke/45 p-2.5 space-y-2">
+              <p className="text-[11px] text-ink dark:text-ink-paper-light leading-relaxed">
+                此房間目前僅存個人空間，上傳後即可與夥伴即時看到彼此游標與編輯動作。
+              </p>
+              <button
+                type="button"
+                data-popover-publish-room="true"
+                disabled={publishingRoom}
+                onClick={() => void handlePublishRoomClick()}
+                className="w-full inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-lg bg-mineral-cyan text-xuan-elevated text-xs font-semibold hover:opacity-90 disabled:opacity-55 transition-opacity tactile-press"
+              >
+                <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                <span>{publishingRoom ? '上傳至共編中⋯' : '立即上傳此房間至即時共編'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Live Online Collaborators List */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] font-medium text-muted dark:text-ink-mist">
+              <span data-popover-online-count="true">
+                目前在線（{resolvedOnlineMembers.length}）
+              </span>
+              {remoteCursors.length > 0 && (
+                <span className="text-pine-jade dark:text-highlight-celadon">
+                  {remoteCursors.length} 位在此白板活動
+                </span>
+              )}
+            </div>
+
+            {resolvedOnlineMembers.length === 0 ? (
+              <p className="text-xs text-muted dark:text-ink-mist bg-paper dark:bg-night-elevated/70 rounded-xl px-3 py-2.5">
+                目前尚無線上協作者（登入 Supabase 共編並開啟同一房間即可即時互動）。
+              </p>
+            ) : (
+              <div className="max-h-44 overflow-y-auto nodes-custom-scroll space-y-1 pr-0.5">
+                {resolvedOnlineMembers.map((member) => {
+                  const isSelf = selfClientId
+                    ? member.clientId === selfClientId
+                    : member.id === cloud.user?.id;
+                  const matchingCursor = !isSelf
+                    ? remoteCursors.find(
+                        (c) =>
+                          (member.clientId && c.clientId === member.clientId) ||
+                          c.userId === member.id,
+                      )
+                    : undefined;
+                  const inSameSubject =
+                    !member.activeSubjectId || member.activeSubjectId === currentSubjectId;
+                  const activityText = isSelf
+                    ? '正在此白板（你）'
+                    : inSameSubject
+                      ? `此白板 · ${formatPeerActionText(matchingCursor?.action ?? member.activeAction)}`
+                      : `在「${member.activeSubjectName || '其他科目'}」`;
+
+                  return (
+                    <div
+                      key={member.clientId || member.id}
+                      data-online-member-row={member.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-paper/85 dark:bg-night-elevated/75 border border-line/80 dark:border-night-border"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="relative shrink-0">
+                          <span
+                            className={`w-7 h-7 rounded-full text-xs font-semibold flex items-center justify-center overflow-hidden ${getSealAccentClass(
+                              member.accentToken,
+                            )}`}
+                          >
+                            {member.avatarUrl ? (
+                              <img
+                                src={member.avatarUrl}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              member.sealChar
+                            )}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            className="absolute -right-0.5 -bottom-0.5 w-2.5 h-2.5 rounded-full bg-pine-jade ring-2 ring-paper dark:ring-night-elevated"
+                          />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-ink dark:text-ink-paper-light truncate">
+                            {member.name}
+                          </p>
+                          <p className="text-[11px] text-muted dark:text-ink-mist truncate">
+                            {activityText}
+                          </p>
+                        </div>
+                      </div>
+
+                      {matchingCursor && onFocusPeerCursor && (
+                        <button
+                          type="button"
+                          data-focus-peer-btn={member.id}
+                          onClick={() => {
+                            onFocusPeerCursor(matchingCursor);
+                            setShowCollabPopover(false);
+                          }}
+                          title={`跳至 ${member.name} 目前位置`}
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface dark:bg-night-slate border border-line dark:border-night-border text-[11px] font-medium text-ink dark:text-ink-paper-light hover:border-rootStroke transition-colors tactile-press"
+                        >
+                          <Crosshair className="w-3 h-3 text-mineral-cyan dark:text-mineral-cyan-soft" />
+                          <span>定位</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Offline Room Members (if any) */}
+          {offlineMembers.length > 0 && (
+            <div className="space-y-1 pt-1 border-t border-line/70 dark:border-night-line/70">
+              <p className="text-[11px] font-medium text-muted dark:text-ink-mist">
+                其他房間成員（{offlineMembers.length}）
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {offlineMembers.slice(0, 8).map((member) => (
+                  <span
+                    key={member.id}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-paper dark:bg-night-elevated text-[11px] text-muted dark:text-ink-mist border border-line/70 dark:border-night-border"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-ink-mist/60" />
+                    <span className="max-w-[92px] truncate">{member.name}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Sync Feedback Banner */}
+          {syncFeedback && (
+            <p
+              role="status"
+              data-popover-sync-feedback="true"
+              className={`text-[11px] rounded-lg px-2.5 py-1.5 border leading-relaxed ${
+                syncFeedback.ok
+                  ? 'bg-pine-jade/10 border-pine-jade/25 text-pine-jade dark:text-highlight-celadon'
+                  : 'bg-cinnabar/10 border-cinnabar/25 text-cinnabar dark:text-cinnabar-soft'
+              }`}
+            >
+              {syncFeedback.text}
+            </p>
+          )}
+
+          {/* Manual Sync & Room Code Footer Buttons */}
+          <div className="flex items-center gap-2 pt-1 border-t border-line dark:border-night-line">
+            {onManualSync && (
+              <button
+                type="button"
+                data-popover-sync-btn="true"
+                disabled={manualSyncing}
+                onClick={() => void handleManualSyncClick()}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl bg-ink dark:bg-rootStroke text-surface dark:text-night-ink text-xs font-semibold hover:opacity-90 disabled:opacity-55 transition-opacity tactile-press"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${manualSyncing ? 'animate-spin' : ''}`} />
+                <span>{manualSyncing ? '同步中⋯' : '立即同步'}</span>
+              </button>
+            )}
+
+            {groupCode && (
+              <button
+                type="button"
+                data-popover-copy-code="true"
+                onClick={() => void handleCopyGroupCode()}
+                title="複製房間碼邀請夥伴即時共編"
+                className="shrink-0 inline-flex items-center justify-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-xl border border-line dark:border-night-border bg-paper dark:bg-night-elevated text-xs font-mono font-medium text-ink dark:text-ink-paper-light hover:border-borderStrong transition-colors tactile-press"
+              >
+                {copiedCode ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-pine-jade" />
+                    <span>已複製</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5 text-muted dark:text-ink-mist" />
+                    <span>#{groupCode}</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </header>

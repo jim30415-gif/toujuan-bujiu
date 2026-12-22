@@ -34,10 +34,13 @@ import type {
   CollaboratorPresence,
   DriveAssetArchiveResult,
   FreehandStroke,
+  MindMapLiveDelta,
   MindMapNode,
   MindMapRelation,
   MindMapTool,
+  PeerActionKind,
   RemoteCursor,
+  RemoteLiveStroke,
   StrokePoint,
   StudyGroup,
   SubjectIsland,
@@ -49,8 +52,24 @@ export interface SubjectMindMapPageProps {
   readonly group: StudyGroup;
   readonly subject: SubjectIsland;
   readonly cloud: CloudSyncState;
+  readonly onlineMembers?: readonly CollaboratorPresence[];
   readonly remoteCursors?: readonly RemoteCursor[];
-  readonly onCursorMove?: (subjectId: string, x: number, y: number) => void;
+  readonly remoteLiveStrokes?: readonly RemoteLiveStroke[];
+  readonly selfClientId?: string;
+  readonly onCursorMove?: (
+    subjectId: string,
+    x: number,
+    y: number,
+    activity?: { readonly activeNodeId?: string | null; readonly action?: PeerActionKind },
+  ) => void;
+  readonly onLiveDelta?: (delta: MindMapLiveDelta) => void;
+  readonly onPeerActivityChange?: (activity: {
+    readonly activeNodeId?: string | null;
+    readonly action?: PeerActionKind;
+  }) => void;
+  readonly onLocalEditingNodeChange?: (nodeId: string | null) => void;
+  readonly onManualSync?: () => Promise<{ readonly ok: boolean; readonly message: string }>;
+  readonly onPublishRoomToCollab?: () => Promise<{ readonly ok: boolean; readonly message: string }>;
   readonly onSaveCloudConfig?: (patch: CloudConfigPatch) => void;
   readonly onArchiveAssetToDrive?: (
     subfolder: 'assets' | 'exports',
@@ -58,7 +77,10 @@ export interface SubjectMindMapPageProps {
     blobOrDataUrl: Blob | string,
   ) => Promise<DriveAssetArchiveResult>;
   readonly onBackToGroup: () => void;
-  readonly onUpdateMindMap: (updater: (prev: SubjectMindMap) => SubjectMindMap) => void;
+  readonly onUpdateMindMap: (
+    updater: (prev: SubjectMindMap) => SubjectMindMap,
+    options?: { readonly transient?: boolean },
+  ) => void;
 }
 
 interface CameraState {
@@ -85,7 +107,9 @@ const MAX_UNDO_HISTORY = 30;
 const MIN_ZOOM = 0.35;
 const MAX_ZOOM = 2.2;
 const INITIAL_CAMERA: CameraState = { panX: 0, panY: 28, zoom: 1 };
-const CURSOR_THROTTLE_MS = 60;
+const CURSOR_THROTTLE_MS = 45;
+const LIVE_DELTA_THROTTLE_MS = 45;
+const LIVE_STROKE_THROTTLE_MS = 55;
 const CLIPBOARD_STORAGE_KEY = 'toujuan_mindmap_clipboard_v1';
 
 let memoryMindMapClipboard: CopiedMindMapPayload | null = null;
@@ -140,12 +164,37 @@ function getCursorAccentClasses(token: CollaboratorPresence['accentToken']): {
   }
 }
 
+function formatCursorActionTag(action?: PeerActionKind): string | null {
+  switch (action) {
+    case 'editing':
+      return '編輯中';
+    case 'dragging':
+      return '拖曳中';
+    case 'resizing':
+      return '調整大小';
+    case 'drawing':
+      return '繪圖中';
+    case 'selecting':
+      return '選取中';
+    default:
+      return null;
+  }
+}
+
 export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   group,
   subject,
   cloud,
+  onlineMembers = [],
   remoteCursors = [],
+  remoteLiveStrokes = [],
+  selfClientId,
   onCursorMove,
+  onLiveDelta,
+  onPeerActivityChange,
+  onLocalEditingNodeChange,
+  onManualSync,
+  onPublishRoomToCollab,
   onSaveCloudConfig,
   onArchiveAssetToDrive,
   onBackToGroup,
@@ -167,6 +216,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const [selectedNodeIds, setSelectedNodeIds] = useState<readonly string[]>([]);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [resizingNodeId, setResizingNodeId] = useState<string | null>(null);
   const [selectedRelationId, setSelectedRelationId] = useState<string | null>(null);
   const [editingRelationId, setEditingRelationId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
@@ -216,6 +266,19 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   cameraRef.current = camera;
 
   const lastCursorEmitRef = useRef<number>(0);
+  const lastDragDeltaRef = useRef<number>(0);
+  const lastResizeDeltaRef = useRef<number>(0);
+  const lastStrokeDeltaRef = useRef<number>(0);
+  const editTextSnapshotRef = useRef<{
+    readonly nodeId: string;
+    readonly snapshot: SubjectMindMap;
+    readonly initialText: string;
+    readonly streamedLive: boolean;
+  } | null>(null);
+  const currentActivityRef = useRef<{
+    readonly activeNodeId: string | null;
+    readonly action: PeerActionKind;
+  }>({ activeNodeId: null, action: 'viewing' });
   const dragSnapshotRef = useRef<SubjectMindMap | null>(null);
   const multiDragRef = useRef<{
     readonly anchorId: string;
@@ -544,9 +607,149 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [zoomAtPoint]);
 
+  const isRoomSyncedToCollab = useMemo(
+    () =>
+      Boolean(
+        cloud.user &&
+          ((cloud.mode === 'supabase' && group.syncOrigin === 'supabase') ||
+            (cloud.mode === 'backend' && group.syncOrigin === 'backend')),
+      ),
+    [cloud.mode, cloud.user, group.syncOrigin],
+  );
+
   const subjectRemoteCursors = useMemo(
-    () => remoteCursors.filter((cursor) => cursor.subjectId === subject.id),
-    [remoteCursors, subject.id],
+    () =>
+      remoteCursors.filter(
+        (cursor) =>
+          cursor.subjectId === subject.id &&
+          (!selfClientId || cursor.clientId !== selfClientId),
+      ),
+    [remoteCursors, selfClientId, subject.id],
+  );
+
+  const subjectRemoteLiveStrokes = useMemo(
+    () =>
+      remoteLiveStrokes.filter(
+        (item) =>
+          item.subjectId === subject.id &&
+          (!selfClientId || item.clientId !== selfClientId),
+      ),
+    [remoteLiveStrokes, selfClientId, subject.id],
+  );
+
+  // Merge remote peer cursors + Presence activeNodeId so even touch/iPad peers without hover cursors
+  // display live focus rings & action pills above the node they are editing/dragging/selecting.
+  const remotePeersByNodeId = useMemo(() => {
+    const byNode = new Map<string, RemoteCursor[]>();
+    const seenKeys = new Set<string>();
+
+    for (const cursor of subjectRemoteCursors) {
+      if (!cursor.activeNodeId) continue;
+      const peerKey = `${cursor.activeNodeId}::${cursor.clientId || cursor.userId}`;
+      if (seenKeys.has(peerKey)) continue;
+      seenKeys.add(peerKey);
+      const list = byNode.get(cursor.activeNodeId) ?? [];
+      list.push(cursor);
+      byNode.set(cursor.activeNodeId, list);
+    }
+
+    for (const member of onlineMembers) {
+      if (!member.activeNodeId || member.activeSubjectId !== subject.id) continue;
+      if (selfClientId && member.clientId === selfClientId) continue;
+      const peerKey = `${member.activeNodeId}::${member.clientId || member.id}`;
+      if (seenKeys.has(peerKey)) continue;
+      seenKeys.add(peerKey);
+      const list = byNode.get(member.activeNodeId) ?? [];
+      list.push({
+        clientId: member.clientId,
+        userId: member.id,
+        name: member.name,
+        sealChar: member.sealChar,
+        accentToken: member.accentToken,
+        avatarUrl: member.avatarUrl,
+        groupId: group.id,
+        subjectId: subject.id,
+        x: member.cursor?.x ?? 0,
+        y: member.cursor?.y ?? 0,
+        activeNodeId: member.activeNodeId,
+        action: member.activeAction ?? 'selecting',
+        updatedAt: member.lastSeen,
+      });
+      byNode.set(member.activeNodeId, list);
+    }
+
+    return byNode;
+  }, [group.id, onlineMembers, selfClientId, subject.id, subjectRemoteCursors]);
+
+  // Protect the locally-edited node from incoming remote patches overwriting active IME keystrokes
+  useEffect(() => {
+    onLocalEditingNodeChange?.(editingNodeId);
+    return () => {
+      onLocalEditingNodeChange?.(null);
+    };
+  }, [editingNodeId, onLocalEditingNodeChange]);
+
+  // Broadcast live Presence activity (editing / dragging / resizing / drawing / selecting / viewing)
+  const isDrawingLive = Boolean(activeStroke);
+  useEffect(() => {
+    let action: PeerActionKind = 'viewing';
+    let activeNodeId: string | null = null;
+    if (editingNodeId) {
+      action = 'editing';
+      activeNodeId = editingNodeId;
+    } else if (draggingNodeId) {
+      action = 'dragging';
+      activeNodeId = draggingNodeId;
+    } else if (resizingNodeId) {
+      action = 'resizing';
+      activeNodeId = resizingNodeId;
+    } else if (isDrawingLive) {
+      action = 'drawing';
+      activeNodeId = null;
+    } else if (selectedNodeId) {
+      action = 'selecting';
+      activeNodeId = selectedNodeId;
+    }
+    currentActivityRef.current = { activeNodeId, action };
+    onPeerActivityChange?.({ activeNodeId, action });
+  }, [
+    draggingNodeId,
+    editingNodeId,
+    isDrawingLive,
+    onPeerActivityChange,
+    resizingNodeId,
+    selectedNodeId,
+  ]);
+
+  // Smoothly pan whiteboard camera straight to a collaborator's live cursor or active node
+  const handleFocusPeerCursor = useCallback(
+    (cursor: RemoteCursor) => {
+      const cam = cameraRef.current;
+      let targetX = cursor.x;
+      let targetY = cursor.y;
+      if (cursor.activeNodeId) {
+        const targetNode = mindMapRef.current.nodes.find((n) => n.id === cursor.activeNodeId);
+        if (targetNode) {
+          targetX = targetNode.x;
+          targetY = targetNode.y;
+        }
+      }
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+      }
+      setIsAutoFocusingCamera(true);
+      setCamera((prev) => ({
+        ...prev,
+        panX: Math.round(-targetX * cam.zoom),
+        panY: Math.round(-targetY * cam.zoom),
+      }));
+      autoFocusTimerRef.current = window.setTimeout(() => {
+        setIsAutoFocusingCamera(false);
+        autoFocusTimerRef.current = null;
+      }, 280);
+      showToast(`已定位至 ${cursor.name} 目前位置`);
+    },
+    [showToast],
   );
 
   // Copy & Paste selected nodes (supports single or multi-select, subtree links & cross-subject paste)
@@ -857,18 +1060,98 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [editingNodeId, editingRelationId, flushActiveInlineEditor],
   );
 
+  const handleStartEditNode = useCallback(
+    (nodeId: string) => {
+      if (editingNodeId && editingNodeId !== nodeId) flushActiveInlineEditor();
+      if (editingRelationId) flushActiveInlineEditor();
+      const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (target) {
+        editTextSnapshotRef.current = {
+          nodeId,
+          snapshot: mindMapRef.current,
+          initialText: target.text,
+          streamedLive: false,
+        };
+      }
+      setEditingRelationId(null);
+      setSelectedNodeIds([nodeId]);
+      setEditingNodeId(nodeId);
+    },
+    [editingNodeId, editingRelationId, flushActiveInlineEditor],
+  );
+
+  const handleLiveNodeTextChange = useCallback(
+    (nodeId: string, nextText: string) => {
+      const existing = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (!existing) return;
+      if (!editTextSnapshotRef.current || editTextSnapshotRef.current.nodeId !== nodeId) {
+        editTextSnapshotRef.current = {
+          nodeId,
+          snapshot: mindMapRef.current,
+          initialText: existing.text,
+          streamedLive: true,
+        };
+      } else if (!editTextSnapshotRef.current.streamedLive) {
+        editTextSnapshotRef.current = {
+          ...editTextSnapshotRef.current,
+          streamedLive: true,
+        };
+      }
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, text: nextText } : n)),
+        }),
+        { transient: true },
+      );
+      onLiveDelta?.({ kind: 'node-text', id: nodeId, text: nextText });
+      onPeerActivityChange?.({ activeNodeId: nodeId, action: 'editing' });
+    },
+    [onLiveDelta, onPeerActivityChange, onUpdateMindMap],
+  );
+
   const handleCommitNodeText = useCallback(
     (nodeId: string, nextText: string) => {
       const existing = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      const editSnap =
+        editTextSnapshotRef.current?.nodeId === nodeId ? editTextSnapshotRef.current : null;
+      if (editSnap) {
+        editTextSnapshotRef.current = null;
+      }
       setEditingNodeId((prev) => (prev === nodeId ? null : prev));
-      if (!existing || existing.text === nextText) return;
-      commitWithUndo((prev) => ({
+      if (!existing) return;
+
+      const baselineText = editSnap ? editSnap.initialText : existing.text;
+      if (baselineText === nextText && !editSnap?.streamedLive) return;
+
+      if (baselineText !== nextText) {
+        pushUndoSnapshot(editSnap ? editSnap.snapshot : mindMapRef.current);
+      }
+      onUpdateMindMap((prev) => ({
         ...prev,
         nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, text: nextText } : n)),
       }));
     },
-    [commitWithUndo],
+    [onUpdateMindMap, pushUndoSnapshot],
   );
+
+  const handleCancelEditNode = useCallback(() => {
+    const editSnap = editTextSnapshotRef.current;
+    editTextSnapshotRef.current = null;
+    setEditingNodeId(null);
+    if (editSnap && editSnap.streamedLive) {
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            n.id === editSnap.nodeId ? { ...n, text: editSnap.initialText } : n,
+          ),
+        }),
+        { transient: true },
+      );
+      onLiveDelta?.({ kind: 'node-text', id: editSnap.nodeId, text: editSnap.initialText });
+    }
+  }, [onLiveDelta, onUpdateMindMap]);
 
   const handleAddBranch = useCallback(
     (parentId: string, direction: BranchDirection) => {
@@ -933,66 +1216,140 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const handleNodeDragMove = useCallback(
     (nodeId: string, nextX: number, nextY: number) => {
       const multi = multiDragRef.current;
+      const now = performance.now();
+      const shouldEmitLive = now - lastDragDeltaRef.current >= LIVE_DELTA_THROTTLE_MS;
+
       if (multi && multi.anchorId === nodeId && multi.origins.size > 1) {
         const dx = nextX - multi.anchorOriginX;
         const dy = nextY - multi.anchorOriginY;
-        onUpdateMindMap((prev) => ({
-          ...prev,
-          nodes: prev.nodes.map((n) => {
-            const origin = multi.origins.get(n.id);
-            if (!origin) return n;
-            return { ...n, x: Math.round(origin.x + dx), y: Math.round(origin.y + dy) };
+        const updates: { readonly id: string; readonly x: number; readonly y: number }[] = [];
+        multi.origins.forEach((origin, id) => {
+          updates.push({
+            id,
+            x: Math.round(origin.x + dx),
+            y: Math.round(origin.y + dy),
+          });
+        });
+        onUpdateMindMap(
+          (prev) => ({
+            ...prev,
+            nodes: prev.nodes.map((n) => {
+              const origin = multi.origins.get(n.id);
+              if (!origin) return n;
+              return { ...n, x: Math.round(origin.x + dx), y: Math.round(origin.y + dy) };
+            }),
           }),
-        }));
+          { transient: true },
+        );
+        if (shouldEmitLive) {
+          lastDragDeltaRef.current = now;
+          onLiveDelta?.({ kind: 'node-move', updates });
+          onCursorMove?.(subject.id, nextX, nextY, { activeNodeId: nodeId, action: 'dragging' });
+        }
         return;
       }
 
-      onUpdateMindMap((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x: nextX, y: nextY } : n)),
-      }));
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x: nextX, y: nextY } : n)),
+        }),
+        { transient: true },
+      );
+      if (shouldEmitLive) {
+        lastDragDeltaRef.current = now;
+        onLiveDelta?.({ kind: 'node-move', updates: [{ id: nodeId, x: nextX, y: nextY }] });
+        onCursorMove?.(subject.id, nextX, nextY, { activeNodeId: nodeId, action: 'dragging' });
+      }
     },
-    [onUpdateMindMap],
+    [onCursorMove, onLiveDelta, onUpdateMindMap, subject.id],
   );
 
   const handleNodeDragEnd = useCallback(
-    (_nodeId: string, moved: boolean) => {
+    (nodeId: string, moved: boolean) => {
+      const multi = multiDragRef.current;
       setDraggingNodeId(null);
       multiDragRef.current = null;
       if (moved && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
+        // Broadcast exact final resting coordinates + commit structural patch & REST save
+        const currentNodes = mindMapRef.current.nodes;
+        const finalUpdates: { readonly id: string; readonly x: number; readonly y: number }[] = [];
+        if (multi && multi.anchorId === nodeId && multi.origins.size > 1) {
+          multi.origins.forEach((_o, id) => {
+            const found = currentNodes.find((n) => n.id === id);
+            if (found) finalUpdates.push({ id: found.id, x: found.x, y: found.y });
+          });
+        } else {
+          const found = currentNodes.find((n) => n.id === nodeId);
+          if (found) finalUpdates.push({ id: found.id, x: found.x, y: found.y });
+        }
+        if (finalUpdates.length > 0) {
+          onLiveDelta?.({ kind: 'node-move', updates: finalUpdates });
+        }
+        onUpdateMindMap((prev) => prev);
       }
       dragSnapshotRef.current = null;
     },
-    [pushUndoSnapshot],
+    [onLiveDelta, onUpdateMindMap, pushUndoSnapshot],
   );
 
-  const handleNodeResizeStart = useCallback((_nodeId: string) => {
+  const handleNodeResizeStart = useCallback((nodeId: string) => {
     dragSnapshotRef.current = mindMapRef.current;
+    setResizingNodeId(nodeId);
   }, []);
 
   const handleNodeResize = useCallback(
     (nodeId: string, nextX: number, nextY: number, nextWidth: number, nextHeight: number) => {
-      onUpdateMindMap((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) =>
-          n.id === nodeId
-            ? { ...n, x: nextX, y: nextY, width: nextWidth, height: nextHeight }
-            : n,
-        ),
-      }));
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            n.id === nodeId
+              ? { ...n, x: nextX, y: nextY, width: nextWidth, height: nextHeight }
+              : n,
+          ),
+        }),
+        { transient: true },
+      );
+      const now = performance.now();
+      if (now - lastResizeDeltaRef.current >= LIVE_DELTA_THROTTLE_MS) {
+        lastResizeDeltaRef.current = now;
+        onLiveDelta?.({
+          kind: 'node-resize',
+          id: nodeId,
+          x: nextX,
+          y: nextY,
+          width: nextWidth,
+          height: nextHeight,
+        });
+        onCursorMove?.(subject.id, nextX, nextY, { activeNodeId: nodeId, action: 'resizing' });
+      }
     },
-    [onUpdateMindMap],
+    [onCursorMove, onLiveDelta, onUpdateMindMap, subject.id],
   );
 
   const handleNodeResizeEnd = useCallback(
-    (_nodeId: string, resized: boolean) => {
+    (nodeId: string, resized: boolean) => {
+      setResizingNodeId(null);
       if (resized && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
+        const found = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+        if (found && found.width !== undefined && found.height !== undefined) {
+          onLiveDelta?.({
+            kind: 'node-resize',
+            id: found.id,
+            x: found.x,
+            y: found.y,
+            width: found.width,
+            height: found.height,
+          });
+        }
+        onUpdateMindMap((prev) => prev);
       }
       dragSnapshotRef.current = null;
     },
-    [pushUndoSnapshot],
+    [onLiveDelta, onUpdateMindMap, pushUndoSnapshot],
   );
 
   const handleResetNodeSize = useCallback(
@@ -1104,12 +1461,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleUpdateRelationControl = useCallback(
     (relationId: string, controlOffsetX: number, controlOffsetY: number) => {
-      onUpdateMindMap((prev) => ({
-        ...prev,
-        relations: prev.relations.map((r) =>
-          r.id === relationId ? { ...r, controlOffsetX, controlOffsetY } : r,
-        ),
-      }));
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          relations: prev.relations.map((r) =>
+            r.id === relationId ? { ...r, controlOffsetX, controlOffsetY } : r,
+          ),
+        }),
+        { transient: true },
+      );
     },
     [onUpdateMindMap],
   );
@@ -1136,12 +1496,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleUpdateRelationLabelOffset = useCallback(
     (relationId: string, labelOffsetX: number, labelOffsetY: number) => {
-      onUpdateMindMap((prev) => ({
-        ...prev,
-        relations: prev.relations.map((r) =>
-          r.id === relationId ? { ...r, labelOffsetX, labelOffsetY } : r,
-        ),
-      }));
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          relations: prev.relations.map((r) =>
+            r.id === relationId ? { ...r, labelOffsetX, labelOffsetY } : r,
+          ),
+        }),
+        { transient: true },
+      );
     },
     [onUpdateMindMap],
   );
@@ -1150,10 +1513,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     (changed: boolean) => {
       if (changed && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
+        onUpdateMindMap((prev) => prev);
       }
       dragSnapshotRef.current = null;
     },
-    [pushUndoSnapshot],
+    [onUpdateMindMap, pushUndoSnapshot],
   );
 
   const handleDeleteRelation = useCallback(
@@ -1329,24 +1693,30 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleImageMove = useCallback(
     (id: string, nextX: number, nextY: number) => {
-      onUpdateMindMap((prev) => ({
-        ...prev,
-        images: prev.images.map((img) =>
-          img.id === id ? { ...img, x: nextX, y: nextY } : img,
-        ),
-      }));
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          images: prev.images.map((img) =>
+            img.id === id ? { ...img, x: nextX, y: nextY } : img,
+          ),
+        }),
+        { transient: true },
+      );
     },
     [onUpdateMindMap],
   );
 
   const handleImageResize = useCallback(
     (id: string, nextWidth: number, nextHeight: number) => {
-      onUpdateMindMap((prev) => ({
-        ...prev,
-        images: prev.images.map((img) =>
-          img.id === id ? { ...img, width: nextWidth, height: nextHeight } : img,
-        ),
-      }));
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          images: prev.images.map((img) =>
+            img.id === id ? { ...img, width: nextWidth, height: nextHeight } : img,
+          ),
+        }),
+        { transient: true },
+      );
     },
     [onUpdateMindMap],
   );
@@ -1355,10 +1725,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     (changed: boolean) => {
       if (changed && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
+        onUpdateMindMap((prev) => prev);
       }
       dragSnapshotRef.current = null;
     },
-    [pushUndoSnapshot],
+    [onUpdateMindMap, pushUndoSnapshot],
   );
 
   const handleUpdateImageCaption = useCallback(
@@ -1499,6 +1870,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       marqueeGestureRef.current = null;
       setMarqueeRect(null);
       setIsPanning(false);
+      if (activeStrokeRef.current) {
+        onLiveDelta?.({ kind: 'stroke-live', stroke: null });
+      }
       activeStrokeRef.current = null;
       setActiveStroke(null);
       pinchStateRef.current = {
@@ -1526,7 +1900,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         points: [pt],
       };
       activeStrokeRef.current = stroke;
+      lastStrokeDeltaRef.current = performance.now();
       setActiveStroke(stroke);
+      onLiveDelta?.({ kind: 'stroke-live', stroke });
+      onCursorMove?.(subject.id, pt.x, pt.y, { activeNodeId: null, action: 'drawing' });
       return;
     }
 
@@ -1598,7 +1975,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       if (now - lastCursorEmitRef.current >= CURSOR_THROTTLE_MS) {
         lastCursorEmitRef.current = now;
         const worldPt = clientToWorld(e.clientX, e.clientY);
-        onCursorMove(subject.id, worldPt.x, worldPt.y);
+        const activity = activeStrokeRef.current
+          ? { activeNodeId: null, action: 'drawing' as const }
+          : currentActivityRef.current;
+        onCursorMove(subject.id, worldPt.x, worldPt.y, activity);
       }
     }
 
@@ -1664,7 +2044,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Brush / Highlighter live stroke tracking
+    // Brush / Highlighter live stroke tracking (streamed live to peers!)
     if (activeStrokeRef.current) {
       const pt = clientToWorld(e.clientX, e.clientY);
       const prevPts = activeStrokeRef.current.points;
@@ -1677,6 +2057,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         };
         activeStrokeRef.current = nextStroke;
         setActiveStroke(nextStroke);
+
+        const now = performance.now();
+        if (now - lastStrokeDeltaRef.current >= LIVE_STROKE_THROTTLE_MS) {
+          lastStrokeDeltaRef.current = now;
+          onLiveDelta?.({ kind: 'stroke-live', stroke: nextStroke });
+        }
       }
       return;
     }
@@ -1724,11 +2110,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Commit drawn ink stroke
+    // Commit drawn ink stroke & clear peer live stroke overlay
     if (activeStrokeRef.current) {
       const finished = activeStrokeRef.current;
       activeStrokeRef.current = null;
       setActiveStroke(null);
+      onLiveDelta?.({ kind: 'stroke-live', stroke: null });
       commitWithUndo((prev) => ({
         ...prev,
         strokes: [...prev.strokes, finished],
@@ -1773,9 +2160,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       {/* Top Floating Nodes Toolbar */}
       <MindMapToolbar
         subjectName={subject.name}
+        currentSubjectId={subject.id}
         groupName={group.name}
+        groupCode={group.code}
+        isRoomSyncedToCollab={isRoomSyncedToCollab}
+        selfClientId={selfClientId}
         cloud={cloud}
         members={group.members}
+        onlineMembers={onlineMembers}
+        remoteCursors={remoteCursors}
         activeTool={activeTool}
         selectedNode={selectedNode}
         selectedCount={selectedNodeIds.length}
@@ -1819,6 +2212,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onZoomOut={() => zoomAtPoint(camera.zoom - 0.15)}
         onResetView={() => setCamera(INITIAL_CAMERA)}
         onCancelConnect={() => handleChangeTool('select')}
+        onManualSync={onManualSync}
+        onPublishRoomToCollab={onPublishRoomToCollab}
+        onFocusPeerCursor={handleFocusPeerCursor}
       />
 
       {/* Infinite Nodes Warm-Paper Dot-Grid Whiteboard Surface */}
@@ -1854,10 +2250,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             isAutoFocusingCamera ? 'transition-transform duration-200 ease-out' : ''
           }`}
         >
-          {/* 1. Highlighter strokes BELOW nodes & frames */}
+          {/* 1. Highlighter strokes BELOW nodes & frames (including peers' live strokes) */}
           <FreehandInkLayer
             strokes={mindMap.strokes}
             activeStroke={activeStroke}
+            remoteLiveStrokes={subjectRemoteLiveStrokes}
             layer="highlighter"
           />
 
@@ -1930,7 +2327,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             onRelationTransformEnd={handleRelationTransformEnd}
           />
 
-          {/* 4. Nodes Mind-Map Cards with 4-Directional '+' Expansion & Multi-Select */}
+          {/* 4. Nodes Mind-Map Cards with 4-Directional '+' Expansion, Multi-Select & Live Peer Focus */}
           {mindMap.nodes.map((node) => {
             const nodeIsSelected = selectedNodeSet.has(node.id);
             const nodeIsDragging =
@@ -1938,6 +2335,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               (draggingNodeId === node.id ||
                 (selectedNodeSet.has(draggingNodeId) && nodeIsSelected));
             const canDeleteNode = !(node.isRoot || node.parentId === null) || rootNodeCount > 1;
+            const nodeRemotePeers = remotePeersByNodeId.get(node.id);
             return (
               <MindMapNodeCard
                 key={node.id}
@@ -1951,16 +2349,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 isConnectSource={connectSourceId === node.id}
                 isDragging={nodeIsDragging}
                 activeTool={activeTool}
+                remotePeers={nodeRemotePeers}
                 onSelect={handleSelectNode}
-                onStartEdit={(id) => {
-                  if (editingNodeId && editingNodeId !== id) flushActiveInlineEditor();
-                  if (editingRelationId) flushActiveInlineEditor();
-                  setEditingRelationId(null);
-                  setSelectedNodeIds([id]);
-                  setEditingNodeId(id);
-                }}
+                onStartEdit={handleStartEditNode}
                 onCommitText={handleCommitNodeText}
-                onCancelEdit={() => setEditingNodeId(null)}
+                onLiveTextChange={handleLiveNodeTextChange}
+                onCancelEdit={handleCancelEditNode}
                 onTypingActivity={(id) => ensureNodeInTypingZone(id, false)}
                 onAddBranch={handleAddBranch}
                 onDeleteNode={handleDeleteNode}
@@ -1993,34 +2387,44 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             />
           )}
 
-          {/* 5. Brush annotations ABOVE nodes + Eraser ring */}
+          {/* 5. Brush annotations ABOVE nodes (including peers' live strokes) + Eraser ring */}
           <FreehandInkLayer
             strokes={mindMap.strokes}
             activeStroke={activeStroke}
+            remoteLiveStrokes={subjectRemoteLiveStrokes}
             layer="brush"
             eraserPreview={activeTool === 'eraser' ? eraserPreview : null}
           />
 
-          {/* 6. Real Multiplayer Remote Peer Cursors (WebSocket / Supabase Realtime) */}
+          {/* 6. Real Multiplayer Remote Peer Cursors (Supabase Realtime / WebSocket) */}
           {subjectRemoteCursors.map((cursor) => {
             const accent = getCursorAccentClasses(cursor.accentToken);
+            const actionTag = formatCursorActionTag(cursor.action);
+            const peerKey = cursor.clientId || cursor.userId;
             return (
               <div
-                key={cursor.userId}
+                key={peerKey}
+                data-remote-cursor={cursor.userId}
+                data-remote-cursor-client={peerKey}
                 aria-hidden="true"
                 style={{
                   transform: `translate3d(${cursor.x.toFixed(1)}px, ${cursor.y.toFixed(1)}px, 0)`,
                 }}
-                className="pointer-events-none absolute left-0 top-0 z-[38] flex items-start gap-1 transition-transform duration-100 ease-out will-change-transform"
+                className="pointer-events-none absolute left-0 top-0 z-[38] flex items-start gap-0.5 transition-transform duration-75 ease-out will-change-transform"
               >
-                <MousePointer2 className={`w-4 h-4 drop-shadow-sm -rotate-12 ${accent.icon}`} />
+                <MousePointer2
+                  className={`w-4 h-4 -rotate-12 drop-shadow-sm shrink-0 ${accent.icon}`}
+                />
                 <span
-                  className={`mt-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium shadow-nodes-pill whitespace-nowrap ${accent.pill}`}
+                  className={`mt-2.5 inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full text-[11px] font-semibold shadow-nodes-pill whitespace-nowrap ring-1 ring-surface/40 ${accent.pill}`}
                 >
-                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-surface/20 text-[10px] font-semibold">
+                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-surface/25 text-[10px] font-bold">
                     {cursor.sealChar}
                   </span>
                   <span>{cursor.name}</span>
+                  {actionTag && (
+                    <span className="opacity-85 text-[10px] font-medium">· {actionTag}</span>
+                  )}
                 </span>
               </div>
             );

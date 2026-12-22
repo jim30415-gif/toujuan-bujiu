@@ -4,12 +4,32 @@ export type BranchDirection = 'top' | 'right' | 'bottom' | 'left';
 
 export type MindMapTool = 'select' | 'marquee' | 'brush' | 'highlighter' | 'eraser' | 'connect';
 
+export type PeerActionKind =
+  | 'viewing'
+  | 'selecting'
+  | 'dragging'
+  | 'editing'
+  | 'resizing'
+  | 'drawing';
+
+export type RealtimeConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'error';
+
 export interface CollaboratorPresence {
   readonly id: string;
+  readonly clientId?: string;
   readonly name: string;
   readonly sealChar: string;
   readonly accentToken: 'cinnabar' | 'mineral-cyan' | 'pine-jade' | 'gold-radiant';
+  readonly avatarUrl?: string;
+  readonly isOnline?: boolean;
   readonly activeSubjectId?: string;
+  readonly activeSubjectName?: string;
+  readonly activeNodeId?: string | null;
+  readonly activeAction?: PeerActionKind;
   readonly cursor?: {
     readonly x: number;
     readonly y: number;
@@ -144,14 +164,51 @@ export interface AuthUser {
 }
 
 export interface RemoteCursor {
+  readonly clientId?: string;
   readonly userId: string;
   readonly name: string;
   readonly sealChar: string;
   readonly accentToken: CollaboratorPresence['accentToken'];
+  readonly avatarUrl?: string;
   readonly groupId: string;
   readonly subjectId: string;
   readonly x: number;
   readonly y: number;
+  readonly activeNodeId?: string | null;
+  readonly action?: PeerActionKind;
+  readonly updatedAt: number;
+}
+
+export type MindMapLiveDelta =
+  | {
+      readonly kind: 'node-move';
+      readonly updates: readonly { readonly id: string; readonly x: number; readonly y: number }[];
+    }
+  | {
+      readonly kind: 'node-resize';
+      readonly id: string;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly kind: 'node-text';
+      readonly id: string;
+      readonly text: string;
+    }
+  | {
+      readonly kind: 'stroke-live';
+      readonly stroke: FreehandStroke | null;
+    };
+
+export interface RemoteLiveStroke {
+  readonly clientId: string;
+  readonly userId: string;
+  readonly name: string;
+  readonly accentToken: CollaboratorPresence['accentToken'];
+  readonly subjectId: string;
+  readonly stroke: FreehandStroke;
   readonly updatedAt: number;
 }
 
@@ -201,6 +258,7 @@ export interface CloudSyncState {
   readonly aiBackendConfigured: boolean;
   readonly lastSyncedAt: number;
   readonly syncStatus: 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+  readonly realtimeStatus?: RealtimeConnectionStatus;
   readonly activeTabCount: number;
   readonly onlinePeerCount: number;
   readonly demoCollabEnabled: boolean;

@@ -1,6 +1,13 @@
+import {
+  RealtimeClient,
+  type RealtimeChannel,
+  REALTIME_SUBSCRIBE_STATES,
+} from '@supabase/realtime-js';
 import type {
   AuthUser,
   CollaboratorPresence,
+  MindMapLiveDelta,
+  PeerActionKind,
   RemoteCursor,
   StudyGroup,
   SubjectIsland,
@@ -9,6 +16,8 @@ import type {
 } from '../types';
 import { createBlankSubjectMindMap, ISLAND_SLOTS } from '../data/mockData';
 import { compressImageDataUrlForSupabase } from './cloudDriveService';
+
+export const SUPABASE_KEEP_LOCAL_IMAGE_SENTINEL = '__KEEP_LOCAL_IMG__';
 
 export interface AiOutlineSection {
   readonly heading: string;
@@ -55,8 +64,10 @@ export interface AuthSessionPayload {
 }
 
 export type CollabRealtimeEvent =
+  | { readonly type: 'CONNECTING' }
   | { readonly type: 'CONNECTED' }
   | { readonly type: 'DISCONNECTED' }
+  | { readonly type: 'ERROR'; readonly message?: string }
   | {
       readonly type: 'ROOM_PRESENCE';
       readonly groupId: string;
@@ -67,14 +78,28 @@ export type CollabRealtimeEvent =
   | {
       readonly type: 'CURSOR_LEAVE';
       readonly userId: string;
+      readonly clientId?: string;
       readonly groupId?: string;
       readonly subjectId?: string;
     }
   | {
+      readonly type: 'MINDMAP_DELTA';
+      readonly senderClientId: string;
+      readonly senderUserId: string;
+      readonly senderName: string;
+      readonly senderAccentToken: CollaboratorPresence['accentToken'];
+      readonly groupId: string;
+      readonly subjectId: string;
+      readonly delta: MindMapLiveDelta;
+      readonly updatedAt: number;
+    }
+  | {
       readonly type: 'MINDMAP_UPDATED';
+      readonly senderClientId?: string;
       readonly groupId: string;
       readonly subjectId: string;
       readonly mindMap: SubjectMindMap;
+      readonly strippedImageIds?: readonly string[];
       readonly updatedAt: number;
       readonly updatedBy?: {
         readonly id: string;
@@ -83,9 +108,21 @@ export type CollabRealtimeEvent =
       };
     }
   | {
+      readonly type: 'MINDMAP_SYNC_HINT';
+      readonly senderClientId: string;
+      readonly groupId: string;
+      readonly subjectId: string;
+      readonly updatedAt: number;
+    }
+  | {
       readonly type: 'SUBJECT_ADDED';
       readonly groupId: string;
       readonly subject: SubjectIsland;
+    }
+  | {
+      readonly type: 'SUBJECT_DELETED';
+      readonly groupId: string;
+      readonly subjectId: string;
     }
   | { readonly type: 'GROUP_UPDATED'; readonly group: StudyGroup }
   | {
@@ -96,9 +133,49 @@ export type CollabRealtimeEvent =
     };
 
 export interface RealtimeConnectionHandle {
-  readonly joinRoom: (groupId: string | null, subjectId: string | null) => void;
-  readonly sendCursor: (groupId: string, subjectId: string, x: number, y: number) => void;
-  readonly sendMindMapPatch: (groupId: string, subjectId: string, mindMap: SubjectMindMap) => void;
+  readonly joinRoom: (
+    groupId: string | null,
+    subjectId: string | null,
+    subjectName?: string | null,
+  ) => void;
+  readonly sendCursor: (
+    groupId: string,
+    subjectId: string,
+    x: number,
+    y: number,
+    activity?: { readonly activeNodeId?: string | null; readonly action?: PeerActionKind },
+  ) => void;
+  readonly sendPeerActivity: (
+    groupId: string,
+    subjectId: string | null,
+    activity: {
+      readonly subjectName?: string | null;
+      readonly activeNodeId?: string | null;
+      readonly action?: PeerActionKind;
+    },
+  ) => void;
+  readonly sendLiveDelta: (
+    groupId: string,
+    subjectId: string,
+    delta: MindMapLiveDelta,
+  ) => void;
+  readonly sendMindMapPatch: (
+    groupId: string,
+    subjectId: string,
+    mindMap: SubjectMindMap,
+  ) => void;
+  readonly sendMindMapSyncHint?: (
+    groupId: string,
+    subjectId: string,
+    updatedAt: number,
+  ) => void;
+  readonly sendSubjectChange?: (
+    groupId: string,
+    action: 'upsert' | 'delete',
+    payload: { readonly subject?: SubjectIsland; readonly subjectId?: string },
+  ) => void;
+  readonly updateAuth?: (nextToken: string) => void;
+  readonly reconnect?: () => void;
   readonly close: () => void;
 }
 
@@ -1225,11 +1302,42 @@ export function createBackendRealtimeConnection(
       currentSubjectId = subjectId;
       sendRaw({ type: 'JOIN_ROOM', groupId, subjectId });
     },
-    sendCursor(groupId, subjectId, x, y) {
-      sendRaw({ type: 'CURSOR_MOVE', groupId, subjectId, x, y });
+    sendCursor(groupId, subjectId, x, y, activity) {
+      sendRaw({
+        type: 'CURSOR_MOVE',
+        groupId,
+        subjectId,
+        x,
+        y,
+        activeNodeId: activity?.activeNodeId ?? null,
+        action: activity?.action ?? 'viewing',
+      });
+    },
+    sendPeerActivity(groupId, subjectId, activity) {
+      sendRaw({
+        type: 'PEER_ACTIVITY',
+        groupId,
+        subjectId,
+        activeNodeId: activity.activeNodeId ?? null,
+        action: activity.action ?? 'viewing',
+      });
+    },
+    sendLiveDelta(groupId, subjectId, delta) {
+      sendRaw({ type: 'MINDMAP_DELTA', groupId, subjectId, delta });
     },
     sendMindMapPatch(groupId, subjectId, mindMap) {
       sendRaw({ type: 'MINDMAP_PATCH', groupId, subjectId, mindMap });
+    },
+    reconnect() {
+      if (ws) {
+        try {
+          ws.close(1000, 'Manual reconnect');
+        } catch {
+          // ignore
+        }
+      } else if (!closed) {
+        connect();
+      }
     },
     close() {
       closed = true;
@@ -2529,294 +2637,689 @@ export async function supabaseUpsertGroupWithSubjects(
 }
 
 /**
- * Native Phoenix WebSocket Realtime connection for Supabase Broadcast, Presence, and Postgres Changes.
+ * Checks if a Supabase JWT access token is expired or within `bufferSec` seconds of expiring.
+ */
+export function isJwtExpiringSoon(token: string, bufferSec = 300): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(base64);
+    const payload = JSON.parse(json) as { exp?: number };
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp * 1000 <= Date.now() + bufferSec * 1000;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Refreshes a Supabase Auth access token using the stored refresh token without requiring full reload.
+ */
+export async function supabaseRefreshAccessToken(
+  supabaseUrl: string,
+  anonKey: string,
+  refreshToken: string,
+): Promise<AuthUser | null> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!base || !anonKey.trim() || !refreshToken.trim()) return null;
+  try {
+    const res = await fetch(`${base}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: supabaseHeaders(anonKey),
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      user?: Record<string, unknown>;
+    };
+    if (!data.access_token || !data.user) return null;
+    return mapSupabaseUser(
+      data.user,
+      data.access_token,
+      data.refresh_token ?? refreshToken,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches a single subject row (including full mind_map_json and images) from Supabase PostgREST.
+ */
+export async function supabaseFetchSubject(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+  subjectId: string,
+): Promise<SubjectIsland | null> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!base || !anonKey.trim() || !token || !subjectId) return null;
+  try {
+    const res = await fetch(
+      `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}&select=*&limit=1`,
+      {
+        method: 'GET',
+        headers: supabaseHeaders(anonKey, token),
+      },
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as SupabaseSubjectRow[];
+    const row = rows[0];
+    if (!row || !row.id) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      variantIndex: Number(row.variant_index || 0),
+      position: { x: Number(row.pos_x || 50), y: Number(row.pos_y || 46) },
+      createdAt: Number(row.created_at || Date.now()),
+      updatedAt: Number(row.updated_at || Date.now()),
+      mindMap: row.mind_map_json || createBlankSubjectMindMap(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prepares a SubjectMindMap for low-latency WebSocket broadcast under Supabase Realtime's 256 KB
+ * frame limit by replacing large inline base64 images with a lightweight sentinel.
+ */
+function stripHeavyImagesForBroadcast(mindMap: SubjectMindMap): {
+  readonly mindMap: SubjectMindMap;
+  readonly strippedImageIds: readonly string[];
+  readonly tooLarge: boolean;
+} {
+  const strippedImageIds: string[] = [];
+  const slimImages = (mindMap.images ?? []).map((img) => {
+    if (img.src && img.src.startsWith('data:image/') && img.src.length > 24000) {
+      strippedImageIds.push(img.id);
+      return { ...img, src: SUPABASE_KEEP_LOCAL_IMAGE_SENTINEL };
+    }
+    return img;
+  });
+
+  const slimMap: SubjectMindMap =
+    strippedImageIds.length > 0 ? { ...mindMap, images: slimImages } : mindMap;
+
+  let tooLarge = false;
+  try {
+    if (JSON.stringify(slimMap).length > 180000) {
+      tooLarge = true;
+    }
+  } catch {
+    tooLarge = true;
+  }
+
+  return { mindMap: slimMap, strippedImageIds, tooLarge };
+}
+
+/**
+ * Official @supabase/realtime-js dual-channel Realtime connection:
+ *  - Channel 1 (`toujuan-room-<groupId>`): Ultra-low-latency Broadcast (cursors, live dragging,
+ *    live resizing, live typing, live drawing strokes, structural patches) + Presence CRDT sync.
+ *  - Channel 2 (`toujuan-db-<groupId>`): Independent Postgres Changes listener on `study_subjects`
+ *    so Broadcast & Presence ALWAYS work even if database replication isn't enabled yet.
  */
 export function createSupabaseRealtimeConnection(
   supabaseUrl: string,
   anonKey: string,
   user: AuthUser,
+  clientId: string,
   onEvent: (event: CollabRealtimeEvent) => void,
+  getFreshToken?: () => Promise<string | null>,
 ): RealtimeConnectionHandle {
   const base = normalizeSupabaseUrl(supabaseUrl);
-  const wsUrl = `${base.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')}/realtime/v1/websocket?apikey=${encodeURIComponent(
-    anonKey.trim(),
-  )}&vsn=1.0.0`;
+  const wsEndpoint = `${base.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')}/realtime/v1`;
+  const presenceKey = `${user.id}:${clientId}`;
 
-  let ws: WebSocket | null = null;
   let closed = false;
-  let refCounter = 1;
-  let heartbeatTimer: number | null = null;
-  let reconnectTimer: number | null = null;
+  let currentToken = user.token;
   let currentGroupId: string | null = null;
   let currentSubjectId: string | null = null;
-  let joinedTopic: string | null = null;
-  const presenceByKey = new Map<string, CollaboratorPresence>();
+  let currentSubjectName: string | null = null;
+  let currentActiveNodeId: string | null = null;
+  let currentAction: PeerActionKind = 'viewing';
+  let roomChannel: RealtimeChannel | null = null;
+  let dbChannel: RealtimeChannel | null = null;
+  let roomSubscribed = false;
+  let retryJoinTimer: number | null = null;
+  let trackThrottleTimer: number | null = null;
+  let lastTrackAt = 0;
 
-  const nextRef = () => String(refCounter++);
+  onEvent({ type: 'CONNECTING' });
 
-  const sendPhoenix = (topic: string, event: string, payload: Record<string, unknown>) => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ topic, event, payload, ref: nextRef() }));
+  const client = new RealtimeClient(wsEndpoint, {
+    params: {
+      apikey: anonKey.trim(),
+      eventsPerSecond: 25,
+    },
+    heartbeatIntervalMs: 20000,
+    timeout: 12000,
+    accessToken: async () => {
+      if (getFreshToken) {
+        const fresh = await getFreshToken().catch(() => null);
+        if (fresh) {
+          currentToken = fresh;
+          return fresh;
+        }
+      }
+      return currentToken;
+    },
+  });
+
+  if (currentToken) {
+    void client.setAuth(currentToken);
+  }
+  client.connect();
+
+  const buildPresencePayload = () => ({
+    id: user.id,
+    clientId,
+    name: user.displayName,
+    sealChar: user.sealChar,
+    accentToken: user.accentToken,
+    avatarUrl: user.avatarUrl || undefined,
+    activeSubjectId: currentSubjectId ?? undefined,
+    activeSubjectName: currentSubjectName ?? undefined,
+    activeNodeId: currentActiveNodeId ?? null,
+    activeAction: currentAction,
+    onlineAt: Date.now(),
+  });
+
+  const flushTrackSelfPresence = () => {
+    if (closed || !roomChannel || !roomSubscribed || !currentGroupId) return;
+    lastTrackAt = Date.now();
+    void roomChannel.track(buildPresencePayload()).catch(() => undefined);
+  };
+
+  const scheduleTrackSelfPresence = (immediate = false) => {
+    if (closed || !roomChannel || !roomSubscribed || !currentGroupId) return;
+    const elapsed = Date.now() - lastTrackAt;
+    if (immediate || elapsed >= 180) {
+      if (trackThrottleTimer !== null) {
+        window.clearTimeout(trackThrottleTimer);
+        trackThrottleTimer = null;
+      }
+      flushTrackSelfPresence();
+      return;
+    }
+    if (trackThrottleTimer === null) {
+      trackThrottleTimer = window.setTimeout(() => {
+        trackThrottleTimer = null;
+        flushTrackSelfPresence();
+      }, Math.max(40, 180 - elapsed));
     }
   };
 
-  const emitPresence = () => {
-    if (!currentGroupId) return;
-    const members = Array.from(presenceByKey.values());
+  const emitPresenceFromChannel = (channel: RealtimeChannel, groupId: string) => {
+    const rawState = channel.presenceState<Record<string, unknown>>();
+    const members: CollaboratorPresence[] = [];
+    const seenClients = new Set<string>();
+
+    for (const [key, metas] of Object.entries(rawState)) {
+      if (!Array.isArray(metas) || metas.length === 0) continue;
+      // Pick the latest meta for this presence key
+      const meta = metas[metas.length - 1];
+      if (!meta || typeof meta !== 'object') continue;
+      const metaClientId = typeof meta.clientId === 'string' ? meta.clientId : key;
+      if (seenClients.has(metaClientId)) continue;
+      seenClients.add(metaClientId);
+
+      members.push({
+        id: String(meta.id || key.split(':')[0] || key),
+        clientId: metaClientId,
+        name: String(meta.name || '共讀書友'),
+        sealChar: String(meta.sealChar || '墨'),
+        accentToken:
+          (meta.accentToken as CollaboratorPresence['accentToken']) || 'mineral-cyan',
+        avatarUrl: typeof meta.avatarUrl === 'string' ? meta.avatarUrl : undefined,
+        isOnline: true,
+        activeSubjectId:
+          typeof meta.activeSubjectId === 'string' ? meta.activeSubjectId : undefined,
+        activeSubjectName:
+          typeof meta.activeSubjectName === 'string' ? meta.activeSubjectName : undefined,
+        activeNodeId:
+          typeof meta.activeNodeId === 'string' ? meta.activeNodeId : null,
+        activeAction: (meta.activeAction as PeerActionKind) || 'viewing',
+        lastSeen: Number(meta.onlineAt || Date.now()),
+      });
+    }
+
     onEvent({
       type: 'ROOM_PRESENCE',
-      groupId: currentGroupId,
+      groupId,
       members,
       onlineCount: members.length,
     });
   };
 
-  const extractPresenceMeta = (
-    key: string,
-    entry: { metas?: Array<Record<string, unknown>> },
-  ): CollaboratorPresence | null => {
-    const meta = entry?.metas?.[0];
-    if (!meta) return null;
-    return {
-      id: String(meta.id || key),
-      name: String(meta.name || '共讀書友'),
-      sealChar: String(meta.sealChar || '墨'),
-      accentToken: (meta.accentToken as CollaboratorPresence['accentToken']) || 'mineral-cyan',
-      activeSubjectId:
-        typeof meta.activeSubjectId === 'string' ? meta.activeSubjectId : undefined,
-      lastSeen: Number(meta.onlineAt || Date.now()),
-    };
-  };
-
-  const trackSelfPresence = () => {
-    if (!joinedTopic || !currentGroupId) return;
-    sendPhoenix(joinedTopic, 'presence', {
-      type: 'presence',
-      event: 'track',
-      payload: {
-        id: user.id,
-        name: user.displayName,
-        sealChar: user.sealChar,
-        accentToken: user.accentToken,
-        activeSubjectId: currentSubjectId ?? undefined,
-        onlineAt: Date.now(),
-      },
-    });
-  };
-
-  const subscribeGroupTopic = (groupId: string | null) => {
-    if (joinedTopic && joinedTopic !== (groupId ? `realtime:toujuan:${groupId}` : null)) {
-      sendPhoenix(joinedTopic, 'phx_leave', {});
-      joinedTopic = null;
-      presenceByKey.clear();
+  const teardownChannels = () => {
+    roomSubscribed = false;
+    if (retryJoinTimer !== null) {
+      window.clearTimeout(retryJoinTimer);
+      retryJoinTimer = null;
     }
-    if (!groupId || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const topic = `realtime:toujuan:${groupId}`;
-    if (joinedTopic === topic) {
-      trackSelfPresence();
-      return;
+    if (trackThrottleTimer !== null) {
+      window.clearTimeout(trackThrottleTimer);
+      trackThrottleTimer = null;
     }
-    joinedTopic = topic;
-    presenceByKey.clear();
-    sendPhoenix(topic, 'phx_join', {
-      config: {
-        broadcast: { self: false },
-        presence: { key: user.id },
-        postgres_changes: [
-          {
-            event: '*',
-            schema: 'public',
-            table: 'study_subjects',
-            filter: `group_id=eq.${groupId}`,
-          },
-        ],
-      },
-      access_token: user.token,
-    });
+    if (roomChannel) {
+      const ch = roomChannel;
+      roomChannel = null;
+      void client.removeChannel(ch).catch(() => undefined);
+    }
+    if (dbChannel) {
+      const ch = dbChannel;
+      dbChannel = null;
+      void client.removeChannel(ch).catch(() => undefined);
+    }
   };
 
-  const connect = () => {
+  const subscribeToGroup = (groupId: string) => {
     if (closed) return;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      return;
-    }
+    teardownChannels();
+    onEvent({ type: 'CONNECTING' });
 
-    ws.onopen = () => {
-      onEvent({ type: 'CONNECTED' });
-      if (currentGroupId) {
-        subscribeGroupTopic(currentGroupId);
-      }
-      if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
-      heartbeatTimer = window.setInterval(() => {
-        sendPhoenix('phoenix', 'heartbeat', {});
-      }, 25000);
-    };
+    // Channel 1: Broadcast + Presence (guaranteed low-latency live co-editing)
+    const nextRoomChannel = client.channel(`toujuan-room-${groupId}`, {
+      config: {
+        broadcast: { self: false, ack: false },
+        presence: { key: presenceKey, enabled: true },
+      },
+    });
 
-    ws.onmessage = (ev) => {
-      let frame: { topic?: string; event?: string; payload?: Record<string, unknown> };
-      try {
-        frame = JSON.parse(String(ev.data)) as typeof frame;
-      } catch {
-        return;
-      }
-
-      if (frame.event === 'phx_reply' && frame.topic === joinedTopic && frame.payload?.status === 'ok') {
-        trackSelfPresence();
-        return;
-      }
-
-      if (frame.event === 'presence_state' && frame.payload) {
-        presenceByKey.clear();
-        for (const [key, value] of Object.entries(frame.payload)) {
-          const parsed = extractPresenceMeta(
-            key,
-            value as { metas?: Array<Record<string, unknown>> },
-          );
-          if (parsed) presenceByKey.set(key, parsed);
-        }
-        emitPresence();
-        return;
-      }
-
-      if (frame.event === 'presence_diff' && frame.payload) {
-        const joins = (frame.payload.joins as Record<string, { metas?: Array<Record<string, unknown>> }>) ?? {};
-        const leaves = (frame.payload.leaves as Record<string, { metas?: Array<Record<string, unknown>> }>) ?? {};
-        for (const key of Object.keys(leaves)) {
-          presenceByKey.delete(key);
-          onEvent({ type: 'CURSOR_LEAVE', userId: key });
-        }
-        for (const [key, value] of Object.entries(joins)) {
-          const parsed = extractPresenceMeta(key, value);
-          if (parsed) presenceByKey.set(key, parsed);
-        }
-        emitPresence();
-        return;
-      }
-
-      if (frame.event === 'broadcast' && frame.payload) {
-        const innerEvent = frame.payload.event;
-        const innerPayload = frame.payload.payload as Record<string, unknown> | undefined;
-        if (innerEvent === 'cursor_move' && innerPayload && typeof innerPayload.userId === 'string') {
+    nextRoomChannel
+      .on('presence', { event: 'sync' }, () => {
+        if (roomChannel !== nextRoomChannel) return;
+        emitPresenceFromChannel(nextRoomChannel, groupId);
+      })
+      .on('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+        if (roomChannel !== nextRoomChannel) return;
+        const leftList = Array.isArray(leftPresences) ? leftPresences : [];
+        if (leftList.length === 0) {
           onEvent({
-            type: 'REMOTE_CURSOR',
-            cursor: {
-              userId: innerPayload.userId,
-              name: String(innerPayload.name || '共讀書友'),
-              sealChar: String(innerPayload.sealChar || '墨'),
-              accentToken: (innerPayload.accentToken as RemoteCursor['accentToken']) || 'mineral-cyan',
-              groupId: String(innerPayload.groupId || ''),
-              subjectId: String(innerPayload.subjectId || ''),
-              x: Number(innerPayload.x || 0),
-              y: Number(innerPayload.y || 0),
-              updatedAt: Number(innerPayload.updatedAt || Date.now()),
-            },
+            type: 'CURSOR_LEAVE',
+            userId: key.split(':')[0] || key,
+            clientId: key,
+            groupId,
           });
-        } else if (innerEvent === 'mindmap_patch' && innerPayload && innerPayload.mindMap) {
-          onEvent({
-            type: 'MINDMAP_UPDATED',
-            groupId: String(innerPayload.groupId || ''),
-            subjectId: String(innerPayload.subjectId || ''),
-            mindMap: innerPayload.mindMap as SubjectMindMap,
-            updatedAt: Number(innerPayload.updatedAt || Date.now()),
-          });
-        }
-      } else if (frame.event === 'postgres_changes' && frame.payload) {
-        const data = (frame.payload.data as Record<string, unknown> | undefined) ?? {};
-        const record = data.record as SupabaseSubjectRow | undefined;
-        if (record && record.id && record.group_id) {
-          if (data.type === 'INSERT') {
+        } else {
+          for (const meta of leftList) {
+            const rec = meta as Record<string, unknown>;
             onEvent({
-              type: 'SUBJECT_ADDED',
-              groupId: record.group_id,
-              subject: {
-                id: record.id,
-                name: record.name,
-                variantIndex: Number(record.variant_index || 0),
-                position: { x: Number(record.pos_x || 50), y: Number(record.pos_y || 46) },
-                createdAt: Number(record.created_at || Date.now()),
-                updatedAt: Number(record.updated_at || Date.now()),
-                mindMap: record.mind_map_json || createBlankSubjectMindMap(),
-              },
-            });
-          } else if (data.type === 'UPDATE' && record.mind_map_json) {
-            onEvent({
-              type: 'MINDMAP_UPDATED',
-              groupId: record.group_id,
-              subjectId: record.id,
-              mindMap: record.mind_map_json,
-              updatedAt: Number(record.updated_at || Date.now()),
+              type: 'CURSOR_LEAVE',
+              userId: String(rec.id || key.split(':')[0] || key),
+              clientId: typeof rec.clientId === 'string' ? rec.clientId : key,
+              groupId,
             });
           }
         }
-      }
-    };
+        emitPresenceFromChannel(nextRoomChannel, groupId);
+      })
+      .on('broadcast', { event: 'cursor_move' }, (msg) => {
+        const payload = (msg?.payload ?? msg) as Record<string, unknown> | undefined;
+        if (!payload || typeof payload.userId !== 'string') return;
+        const senderClientId =
+          typeof payload.clientId === 'string' ? payload.clientId : payload.userId;
+        if (senderClientId === clientId) return;
 
-    ws.onclose = () => {
-      if (heartbeatTimer !== null) {
-        window.clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
+        onEvent({
+          type: 'REMOTE_CURSOR',
+          cursor: {
+            clientId: senderClientId,
+            userId: payload.userId,
+            name: String(payload.name || '共讀書友'),
+            sealChar: String(payload.sealChar || '墨'),
+            accentToken:
+              (payload.accentToken as RemoteCursor['accentToken']) || 'mineral-cyan',
+            avatarUrl: typeof payload.avatarUrl === 'string' ? payload.avatarUrl : undefined,
+            groupId: String(payload.groupId || groupId),
+            subjectId: String(payload.subjectId || ''),
+            x: Number(payload.x || 0),
+            y: Number(payload.y || 0),
+            activeNodeId:
+              typeof payload.activeNodeId === 'string' ? payload.activeNodeId : null,
+            action: (payload.action as PeerActionKind) || 'viewing',
+            updatedAt: Number(payload.updatedAt || Date.now()),
+          },
+        });
+      })
+      .on('broadcast', { event: 'mindmap_delta' }, (msg) => {
+        const payload = (msg?.payload ?? msg) as Record<string, unknown> | undefined;
+        if (!payload || !payload.delta || typeof payload.subjectId !== 'string') return;
+        const senderClientId =
+          typeof payload.clientId === 'string' ? payload.clientId : String(payload.userId || '');
+        if (senderClientId === clientId) return;
+
+        onEvent({
+          type: 'MINDMAP_DELTA',
+          senderClientId,
+          senderUserId: String(payload.userId || senderClientId),
+          senderName: String(payload.name || '共讀書友'),
+          senderAccentToken:
+            (payload.accentToken as CollaboratorPresence['accentToken']) || 'mineral-cyan',
+          groupId: String(payload.groupId || groupId),
+          subjectId: payload.subjectId,
+          delta: payload.delta as MindMapLiveDelta,
+          updatedAt: Number(payload.updatedAt || Date.now()),
+        });
+      })
+      .on('broadcast', { event: 'mindmap_patch' }, (msg) => {
+        const payload = (msg?.payload ?? msg) as Record<string, unknown> | undefined;
+        if (!payload || !payload.mindMap || typeof payload.subjectId !== 'string') return;
+        const senderClientId =
+          typeof payload.clientId === 'string' ? payload.clientId : undefined;
+        if (senderClientId && senderClientId === clientId) return;
+
+        onEvent({
+          type: 'MINDMAP_UPDATED',
+          senderClientId,
+          groupId: String(payload.groupId || groupId),
+          subjectId: payload.subjectId,
+          mindMap: payload.mindMap as SubjectMindMap,
+          strippedImageIds: Array.isArray(payload.strippedImageIds)
+            ? (payload.strippedImageIds as string[])
+            : undefined,
+          updatedAt: Number(payload.updatedAt || Date.now()),
+          updatedBy:
+            typeof payload.userId === 'string'
+              ? {
+                  id: payload.userId,
+                  name: String(payload.name || '共讀書友'),
+                  sealChar: String(payload.sealChar || '墨'),
+                }
+              : undefined,
+        });
+      })
+      .on('broadcast', { event: 'mindmap_sync_hint' }, (msg) => {
+        const payload = (msg?.payload ?? msg) as Record<string, unknown> | undefined;
+        if (!payload || typeof payload.subjectId !== 'string') return;
+        const senderClientId =
+          typeof payload.clientId === 'string' ? payload.clientId : '';
+        if (senderClientId === clientId) return;
+
+        onEvent({
+          type: 'MINDMAP_SYNC_HINT',
+          senderClientId,
+          groupId: String(payload.groupId || groupId),
+          subjectId: payload.subjectId,
+          updatedAt: Number(payload.updatedAt || Date.now()),
+        });
+      })
+      .on('broadcast', { event: 'subject_changed' }, (msg) => {
+        const payload = (msg?.payload ?? msg) as Record<string, unknown> | undefined;
+        if (!payload) return;
+        const senderClientId =
+          typeof payload.clientId === 'string' ? payload.clientId : '';
+        if (senderClientId === clientId) return;
+
+        if (payload.action === 'delete' && typeof payload.subjectId === 'string') {
+          onEvent({
+            type: 'SUBJECT_DELETED',
+            groupId: String(payload.groupId || groupId),
+            subjectId: payload.subjectId,
+          });
+        } else if (payload.action === 'upsert' && payload.subject) {
+          onEvent({
+            type: 'SUBJECT_ADDED',
+            groupId: String(payload.groupId || groupId),
+            subject: payload.subject as SubjectIsland,
+          });
+        }
+      });
+
+    roomChannel = nextRoomChannel;
+    nextRoomChannel.subscribe((status, err) => {
+      if (closed || roomChannel !== nextRoomChannel) return;
+      if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+        roomSubscribed = true;
+        onEvent({ type: 'CONNECTED' });
+        scheduleTrackSelfPresence(true);
+      } else if (
+        status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR ||
+        status === REALTIME_SUBSCRIBE_STATES.TIMED_OUT
+      ) {
+        roomSubscribed = false;
+        onEvent({ type: 'ERROR', message: err?.message });
+        if (!closed && retryJoinTimer === null && currentGroupId === groupId) {
+          retryJoinTimer = window.setTimeout(() => {
+            retryJoinTimer = null;
+            if (!closed && currentGroupId === groupId) {
+              void (async () => {
+                if (getFreshToken) {
+                  const fresh = await getFreshToken().catch(() => null);
+                  if (fresh) {
+                    currentToken = fresh;
+                    await client.setAuth(fresh);
+                  }
+                }
+                if (!closed && currentGroupId === groupId) {
+                  subscribeToGroup(groupId);
+                }
+              })();
+            }
+          }, 3000);
+        }
+      } else if (status === REALTIME_SUBSCRIBE_STATES.CLOSED) {
+        roomSubscribed = false;
+        onEvent({ type: 'DISCONNECTED' });
       }
-      presenceByKey.clear();
-      onEvent({ type: 'DISCONNECTED' });
-      if (!closed) {
-        reconnectTimer = window.setTimeout(connect, 3500);
-      }
-    };
+    });
+
+    // Channel 2: Companion Postgres Changes listener (independent so Broadcast/Presence never fail)
+    const nextDbChannel = client.channel(`toujuan-db-${groupId}`);
+    nextDbChannel.on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'study_subjects',
+        filter: `group_id=eq.${groupId}`,
+      },
+      (payload) => {
+        if (closed || dbChannel !== nextDbChannel) return;
+        const evType = payload.eventType;
+        if (evType === 'DELETE') {
+          const oldRec = payload.old as Partial<SupabaseSubjectRow> | undefined;
+          if (oldRec?.id) {
+            onEvent({
+              type: 'SUBJECT_DELETED',
+              groupId,
+              subjectId: oldRec.id,
+            });
+          }
+          return;
+        }
+        const record = payload.new as Partial<SupabaseSubjectRow> | undefined;
+        if (!record?.id || !record.group_id) return;
+        if (evType === 'INSERT') {
+          onEvent({
+            type: 'SUBJECT_ADDED',
+            groupId: record.group_id,
+            subject: {
+              id: record.id,
+              name: record.name || '未命名科目',
+              variantIndex: Number(record.variant_index || 0),
+              position: { x: Number(record.pos_x || 50), y: Number(record.pos_y || 46) },
+              createdAt: Number(record.created_at || Date.now()),
+              updatedAt: Number(record.updated_at || Date.now()),
+              mindMap: record.mind_map_json || createBlankSubjectMindMap(),
+            },
+          });
+        } else if (evType === 'UPDATE' && record.mind_map_json) {
+          onEvent({
+            type: 'MINDMAP_UPDATED',
+            groupId: record.group_id,
+            subjectId: record.id,
+            mindMap: record.mind_map_json,
+            updatedAt: Number(record.updated_at || Date.now()),
+          });
+        }
+      },
+    );
+    dbChannel = nextDbChannel;
+    nextDbChannel.subscribe();
   };
 
-  connect();
-
   return {
-    joinRoom(groupId, subjectId) {
+    joinRoom(groupId, subjectId, subjectName) {
+      const groupChanged = currentGroupId !== groupId;
       currentGroupId = groupId;
       currentSubjectId = subjectId;
-      subscribeGroupTopic(groupId);
+      currentSubjectName = subjectName ?? null;
+      if (groupChanged) {
+        currentActiveNodeId = null;
+        currentAction = 'viewing';
+        if (!groupId) {
+          teardownChannels();
+          onEvent({ type: 'CONNECTED' });
+        } else {
+          subscribeToGroup(groupId);
+        }
+      } else if (groupId) {
+        currentActiveNodeId = null;
+        currentAction = 'viewing';
+        scheduleTrackSelfPresence(true);
+      }
     },
-    sendCursor(groupId, subjectId, x, y) {
-      if (!joinedTopic || currentGroupId !== groupId) return;
-      sendPhoenix(joinedTopic, 'broadcast', {
+    sendCursor(groupId, subjectId, x, y, activity) {
+      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      if (activity?.activeNodeId !== undefined) {
+        currentActiveNodeId = activity.activeNodeId;
+      }
+      if (activity?.action !== undefined) {
+        currentAction = activity.action;
+      }
+      void roomChannel.send({
         type: 'broadcast',
         event: 'cursor_move',
         payload: {
+          clientId,
           userId: user.id,
           name: user.displayName,
           sealChar: user.sealChar,
           accentToken: user.accentToken,
+          avatarUrl: user.avatarUrl || undefined,
           groupId,
           subjectId: subjectId || currentSubjectId,
-          x,
-          y,
+          x: Number(x.toFixed(1)),
+          y: Number(y.toFixed(1)),
+          activeNodeId: currentActiveNodeId,
+          action: currentAction,
+          updatedAt: Date.now(),
+        },
+      });
+    },
+    sendPeerActivity(groupId, subjectId, activity) {
+      if (currentGroupId !== groupId) return;
+      if (subjectId !== undefined) currentSubjectId = subjectId;
+      if (activity.subjectName !== undefined) currentSubjectName = activity.subjectName;
+      if (activity.activeNodeId !== undefined) currentActiveNodeId = activity.activeNodeId;
+      if (activity.action !== undefined) currentAction = activity.action;
+      scheduleTrackSelfPresence(false);
+    },
+    sendLiveDelta(groupId, subjectId, delta) {
+      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      void roomChannel.send({
+        type: 'broadcast',
+        event: 'mindmap_delta',
+        payload: {
+          clientId,
+          userId: user.id,
+          name: user.displayName,
+          accentToken: user.accentToken,
+          groupId,
+          subjectId,
+          delta,
           updatedAt: Date.now(),
         },
       });
     },
     sendMindMapPatch(groupId, subjectId, mindMap) {
-      if (!joinedTopic || currentGroupId !== groupId) return;
-      sendPhoenix(joinedTopic, 'broadcast', {
+      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      const prepared = stripHeavyImagesForBroadcast(mindMap);
+      if (prepared.tooLarge) {
+        void roomChannel.send({
+          type: 'broadcast',
+          event: 'mindmap_sync_hint',
+          payload: {
+            clientId,
+            groupId,
+            subjectId,
+            updatedAt: Date.now(),
+          },
+        });
+        return;
+      }
+      void roomChannel.send({
         type: 'broadcast',
         event: 'mindmap_patch',
         payload: {
+          clientId,
+          userId: user.id,
+          name: user.displayName,
+          sealChar: user.sealChar,
           groupId,
           subjectId,
-          mindMap,
+          mindMap: prepared.mindMap,
+          strippedImageIds: prepared.strippedImageIds,
           updatedAt: Date.now(),
         },
       });
     },
+    sendMindMapSyncHint(groupId, subjectId, updatedAt) {
+      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      void roomChannel.send({
+        type: 'broadcast',
+        event: 'mindmap_sync_hint',
+        payload: {
+          clientId,
+          groupId,
+          subjectId,
+          updatedAt,
+        },
+      });
+    },
+    sendSubjectChange(groupId, action, payload) {
+      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      void roomChannel.send({
+        type: 'broadcast',
+        event: 'subject_changed',
+        payload: {
+          clientId,
+          groupId,
+          action,
+          subject: payload.subject,
+          subjectId: payload.subjectId,
+          updatedAt: Date.now(),
+        },
+      });
+    },
+    updateAuth(nextToken) {
+      if (!nextToken || nextToken === currentToken) return;
+      currentToken = nextToken;
+      void client.setAuth(nextToken);
+    },
+    reconnect() {
+      if (closed) return;
+      const gid = currentGroupId;
+      teardownChannels();
+      onEvent({ type: 'CONNECTING' });
+      void client.disconnect().finally(() => {
+        if (closed) return;
+        client.connect();
+        if (gid) {
+          subscribeToGroup(gid);
+        }
+      });
+    },
     close() {
       closed = true;
-      if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        ws = null;
-      }
+      teardownChannels();
+      void client.disconnect().catch(() => undefined);
     },
   };
 }

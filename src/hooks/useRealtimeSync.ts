@@ -40,15 +40,19 @@ import {
   createBackendRealtimeConnection,
   createSupabaseRealtimeConnection,
   getBuildInjectedSupabaseConfig,
+  isJwtExpiringSoon,
   startSupabaseGoogleOAuth,
+  SUPABASE_KEEP_LOCAL_IMAGE_SENTINEL,
   supabaseAddSubject,
   supabaseCreateGroup,
   supabaseDeleteGroup,
   supabaseDeleteSubject,
+  supabaseFetchSubject,
   supabaseGetMe,
   supabaseJoinGroup,
   supabaseLogin,
   supabaseLogout,
+  supabaseRefreshAccessToken,
   supabaseRegister,
   supabaseSaveMindMap,
   supabaseSaveSubjectPosition,
@@ -71,8 +75,11 @@ import type {
   CollabUploadResult,
   CollaboratorPresence,
   DriveAssetArchiveResult,
+  MindMapLiveDelta,
+  PeerActionKind,
   PersonalDriveState,
   RemoteCursor,
+  RemoteLiveStroke,
   RoomIconKey,
   StudyGroup,
   SubjectBlobColorKey,
@@ -305,6 +312,8 @@ function persistLocalWorkspace(state: AppWorkspaceState) {
 export function useRealtimeSync() {
   const [workspace, setWorkspace] = useState<AppWorkspaceState>(loadInitialState);
   const [remoteCursors, setRemoteCursors] = useState<readonly RemoteCursor[]>([]);
+  const [remoteLiveStrokes, setRemoteLiveStrokes] = useState<readonly RemoteLiveStroke[]>([]);
+  const [onlineMembers, setOnlineMembers] = useState<readonly CollaboratorPresence[]>([]);
 
   const workspaceRef = useRef<AppWorkspaceState>(workspace);
   workspaceRef.current = workspace;
@@ -313,11 +322,23 @@ export function useRealtimeSync() {
   const peerTabsRef = useRef<Set<string>>(new Set());
   const channelRef = useRef<BroadcastChannel | null>(null);
   const realtimeConnRef = useRef<RealtimeConnectionHandle | null>(null);
-  const activeRoomRef = useRef<{ groupId: string | null; subjectId: string | null }>({
+  const activeRoomRef = useRef<{
+    groupId: string | null;
+    subjectId: string | null;
+    subjectName: string | null;
+  }>({
     groupId: null,
     subjectId: null,
+    subjectName: null,
   });
   const remoteCursorMapRef = useRef<Map<string, RemoteCursor>>(new Map());
+  const remoteLiveStrokeMapRef = useRef<Map<string, RemoteLiveStroke>>(new Map());
+  const localEditingNodeRef = useRef<{
+    readonly groupId: string;
+    readonly subjectId: string;
+    readonly nodeId: string;
+  } | null>(null);
+  const tokenRefreshPromiseRef = useRef<Promise<string | null> | null>(null);
   const wsPatchTimersRef = useRef<Map<string, number>>(new Map());
   const restSaveTimersRef = useRef<Map<string, number>>(new Map());
   const islandPosTimersRef = useRef<Map<string, number>>(new Map());
@@ -358,6 +379,51 @@ export function useRealtimeSync() {
     [],
   );
 
+  // Proactively refreshes Supabase JWT before expiry so long co-editing sessions never silently drop
+  const getFreshSupabaseToken = useCallback(
+    async (forceRefresh = false): Promise<string | null> => {
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode !== 'supabase' || !cloud.user) return null;
+      const currentToken = cloud.user.token;
+      if (!forceRefresh && currentToken && !isJwtExpiringSoon(currentToken, 300)) {
+        return currentToken;
+      }
+      if (!cloud.user.refreshToken) {
+        return currentToken || null;
+      }
+      if (tokenRefreshPromiseRef.current) {
+        return tokenRefreshPromiseRef.current;
+      }
+      const refreshTask = (async () => {
+        const refreshed = await supabaseRefreshAccessToken(
+          cloud.supabaseUrl,
+          cloud.supabaseAnonKey,
+          cloud.user!.refreshToken!,
+        );
+        if (!refreshed) return currentToken || null;
+        patchWorkspace((prev) => {
+          if (!prev.cloud.user || prev.cloud.user.id !== refreshed.id) return prev;
+          const nextState: AppWorkspaceState = {
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              user: refreshed,
+            },
+          };
+          persistLocalWorkspace(nextState);
+          return nextState;
+        });
+        realtimeConnRef.current?.updateAuth?.(refreshed.token);
+        return refreshed.token;
+      })().finally(() => {
+        tokenRefreshPromiseRef.current = null;
+      });
+      tokenRefreshPromiseRef.current = refreshTask;
+      return refreshTask;
+    },
+    [patchWorkspace],
+  );
+
   // Detect previously authorized local cloud folder handle in IndexedDB for 1-click reconnect
   useEffect(() => {
     let cancelled = false;
@@ -384,12 +450,12 @@ export function useRealtimeSync() {
     const now = Date.now();
     const room = activeRoomRef.current;
     let changed = false;
-    for (const [uid, cursor] of remoteCursorMapRef.current.entries()) {
+    for (const [key, cursor] of remoteCursorMapRef.current.entries()) {
       if (
-        now - cursor.updatedAt > 12000 ||
+        now - cursor.updatedAt > 15000 ||
         (room.subjectId && cursor.subjectId !== room.subjectId)
       ) {
-        remoteCursorMapRef.current.delete(uid);
+        remoteCursorMapRef.current.delete(key);
         changed = true;
       }
     }
@@ -398,10 +464,12 @@ export function useRealtimeSync() {
       if (!changed && prev.length === nextList.length) {
         const same = prev.every(
           (p, i) =>
-            p.userId === nextList[i].userId &&
+            (p.clientId ?? p.userId) === (nextList[i].clientId ?? nextList[i].userId) &&
             p.x === nextList[i].x &&
             p.y === nextList[i].y &&
-            p.subjectId === nextList[i].subjectId,
+            p.subjectId === nextList[i].subjectId &&
+            p.activeNodeId === nextList[i].activeNodeId &&
+            p.action === nextList[i].action,
         );
         if (same) return prev;
       }
@@ -409,11 +477,28 @@ export function useRealtimeSync() {
     });
   }, []);
 
-  // Periodic stale cursor cleanup
+  const flushLiveStrokesState = useCallback(() => {
+    const now = Date.now();
+    const room = activeRoomRef.current;
+    for (const [key, entry] of remoteLiveStrokeMapRef.current.entries()) {
+      if (
+        now - entry.updatedAt > 6000 ||
+        (room.subjectId && entry.subjectId !== room.subjectId)
+      ) {
+        remoteLiveStrokeMapRef.current.delete(key);
+      }
+    }
+    setRemoteLiveStrokes(Array.from(remoteLiveStrokeMapRef.current.values()));
+  }, []);
+
+  // Periodic stale cursor & live stroke cleanup
   useEffect(() => {
-    const timer = window.setInterval(flushCursorsState, 3000);
+    const timer = window.setInterval(() => {
+      flushCursorsState();
+      flushLiveStrokesState();
+    }, 3000);
     return () => window.clearInterval(timer);
-  }, [flushCursorsState]);
+  }, [flushCursorsState, flushLiveStrokesState]);
 
   const schedulePersonalDriveAutoSave = useCallback(() => {
     const cloud = workspaceRef.current.cloud;
@@ -619,10 +704,127 @@ export function useRealtimeSync() {
     };
   }, [commitState, patchWorkspace]);
 
+  const mergeIncomingMindMap = useCallback(
+    (
+      existingMap: SubjectMindMap,
+      incomingMap: SubjectMindMap,
+      groupId: string,
+      subjectId: string,
+    ): { readonly merged: SubjectMindMap; readonly needsImagePull: boolean } => {
+      let needsImagePull = false;
+      const existingImagesById = new Map((existingMap.images ?? []).map((img) => [img.id, img]));
+      const mergedImages = (incomingMap.images ?? []).map((img) => {
+        if (img.src !== SUPABASE_KEEP_LOCAL_IMAGE_SENTINEL) return img;
+        const localImg = existingImagesById.get(img.id);
+        if (localImg && localImg.src && localImg.src !== SUPABASE_KEEP_LOCAL_IMAGE_SENTINEL) {
+          return { ...img, src: localImg.src };
+        }
+        needsImagePull = true;
+        return img;
+      });
+
+      const localEdit = localEditingNodeRef.current;
+      let mergedNodes = incomingMap.nodes;
+      if (
+        localEdit &&
+        localEdit.groupId === groupId &&
+        localEdit.subjectId === subjectId
+      ) {
+        const localNode = existingMap.nodes.find((n) => n.id === localEdit.nodeId);
+        if (localNode) {
+          mergedNodes = incomingMap.nodes.map((n) =>
+            n.id === localNode.id ? { ...n, text: localNode.text } : n,
+          );
+        }
+      }
+
+      return {
+        merged: {
+          ...incomingMap,
+          nodes: mergedNodes,
+          images: mergedImages,
+        },
+        needsImagePull,
+      };
+    },
+    [],
+  );
+
+  const pullSingleSubjectFromSupabase = useCallback(
+    async (groupId: string, subjectId: string): Promise<boolean> => {
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode !== 'supabase' || !cloud.user) return false;
+      const token = (await getFreshSupabaseToken()) ?? cloud.user.token;
+      if (!token) return false;
+
+      const remoteSubj = await supabaseFetchSubject(
+        cloud.supabaseUrl,
+        cloud.supabaseAnonKey,
+        token,
+        subjectId,
+      );
+      if (!remoteSubj) return false;
+
+      commitState(
+        (prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            syncStatus: 'synced',
+            lastSyncedAt: Math.max(prev.cloud.lastSyncedAt, remoteSubj.updatedAt),
+          },
+          groups: prev.groups.map((g) => {
+            if (g.id !== groupId) return g;
+            const exists = g.subjects.some((s) => s.id === subjectId);
+            if (!exists) {
+              return { ...g, subjects: [...g.subjects, remoteSubj] };
+            }
+            return {
+              ...g,
+              subjects: g.subjects.map((subj) => {
+                if (subj.id !== subjectId) return subj;
+                const { merged } = mergeIncomingMindMap(
+                  subj.mindMap,
+                  remoteSubj.mindMap,
+                  groupId,
+                  subjectId,
+                );
+                return {
+                  ...subj,
+                  name: remoteSubj.name,
+                  variantIndex: remoteSubj.variantIndex,
+                  position: remoteSubj.position,
+                  updatedAt: remoteSubj.updatedAt,
+                  mindMap: merged,
+                };
+              }),
+            };
+          }),
+        }),
+        false,
+        true,
+      );
+      return true;
+    },
+    [commitState, getFreshSupabaseToken, mergeIncomingMindMap],
+  );
+
   // Handle incoming real-time server/Supabase WebSocket events
   const handleRealtimeEvent = useCallback(
     (event: CollabRealtimeEvent) => {
       const selfId = workspaceRef.current.cloud.user?.id;
+      const selfClientId = tabIdRef.current;
+
+      if (event.type === 'CONNECTING') {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            realtimeStatus: 'connecting',
+          },
+        }));
+        return;
+      }
 
       if (event.type === 'CONNECTED') {
         patchWorkspace((prev) => ({
@@ -631,6 +833,7 @@ export function useRealtimeSync() {
             ...prev.cloud,
             connected: true,
             backendOnline: prev.cloud.mode === 'backend' ? true : prev.cloud.backendOnline,
+            realtimeStatus: 'connected',
             syncStatus: 'synced',
             lastSyncedAt: Date.now(),
           },
@@ -638,13 +841,28 @@ export function useRealtimeSync() {
         return;
       }
 
-      if (event.type === 'DISCONNECTED') {
-        remoteCursorMapRef.current.clear();
-        setRemoteCursors([]);
+      if (event.type === 'ERROR') {
         patchWorkspace((prev) => ({
           ...prev,
           cloud: {
             ...prev.cloud,
+            realtimeStatus: 'error',
+          },
+        }));
+        return;
+      }
+
+      if (event.type === 'DISCONNECTED') {
+        remoteCursorMapRef.current.clear();
+        remoteLiveStrokeMapRef.current.clear();
+        setRemoteCursors([]);
+        setRemoteLiveStrokes([]);
+        setOnlineMembers([]);
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: {
+            ...prev.cloud,
+            realtimeStatus: 'disconnected',
             syncStatus: prev.cloud.connected ? 'offline' : prev.cloud.syncStatus,
             onlinePeerCount: 0,
           },
@@ -653,7 +871,10 @@ export function useRealtimeSync() {
       }
 
       if (event.type === 'ROOM_PRESENCE') {
-        const peersOnly = event.members.filter((m) => m.id !== selfId);
+        const peersOnly = event.members.filter((m) =>
+          m.clientId ? m.clientId !== selfClientId : m.id !== selfId,
+        );
+        setOnlineMembers(event.members);
         patchWorkspace((prev) => ({
           ...prev,
           cloud: {
@@ -662,16 +883,30 @@ export function useRealtimeSync() {
           },
           groups: prev.groups.map((g) => {
             if (g.id !== event.groupId) return g;
-            const onlineById = new Map(event.members.map((m) => [m.id, m]));
+            const onlineById = new Map<string, CollaboratorPresence>();
+            for (const m of event.members) {
+              onlineById.set(m.id, m);
+            }
             const mergedMembers: CollaboratorPresence[] = g.members.map((m) => {
               const live = onlineById.get(m.id);
               return live
-                ? { ...m, activeSubjectId: live.activeSubjectId, lastSeen: live.lastSeen }
-                : m;
+                ? {
+                    ...m,
+                    name: live.name || m.name,
+                    sealChar: live.sealChar || m.sealChar,
+                    avatarUrl: live.avatarUrl ?? m.avatarUrl,
+                    isOnline: true,
+                    activeSubjectId: live.activeSubjectId,
+                    activeSubjectName: live.activeSubjectName,
+                    activeNodeId: live.activeNodeId,
+                    activeAction: live.activeAction,
+                    lastSeen: live.lastSeen,
+                  }
+                : { ...m, isOnline: false };
             });
             for (const live of event.members) {
               if (!mergedMembers.some((m) => m.id === live.id)) {
-                mergedMembers.push(live);
+                mergedMembers.push({ ...live, isOnline: true });
               }
             }
             return { ...g, members: mergedMembers };
@@ -681,16 +916,38 @@ export function useRealtimeSync() {
       }
 
       if (event.type === 'REMOTE_CURSOR') {
-        if (event.cursor.userId === selfId) return;
-        remoteCursorMapRef.current.set(event.cursor.userId, event.cursor);
+        const cursorKey = event.cursor.clientId || event.cursor.userId;
+        if (event.cursor.clientId ? event.cursor.clientId === selfClientId : event.cursor.userId === selfId) {
+          return;
+        }
+        remoteCursorMapRef.current.set(cursorKey, event.cursor);
         flushCursorsState();
         return;
       }
 
       if (event.type === 'CURSOR_LEAVE') {
-        if (remoteCursorMapRef.current.delete(event.userId)) {
-          flushCursorsState();
+        let cursorChanged = false;
+        let strokeChanged = false;
+        for (const [key, cursor] of remoteCursorMapRef.current.entries()) {
+          if (
+            (event.clientId && (key === event.clientId || cursor.clientId === event.clientId)) ||
+            (!event.clientId && cursor.userId === event.userId)
+          ) {
+            remoteCursorMapRef.current.delete(key);
+            cursorChanged = true;
+          }
         }
+        for (const [key, stroke] of remoteLiveStrokeMapRef.current.entries()) {
+          if (
+            (event.clientId && (key === event.clientId || stroke.clientId === event.clientId)) ||
+            (!event.clientId && stroke.userId === event.userId)
+          ) {
+            remoteLiveStrokeMapRef.current.delete(key);
+            strokeChanged = true;
+          }
+        }
+        if (cursorChanged) flushCursorsState();
+        if (strokeChanged) flushLiveStrokesState();
         return;
       }
 
@@ -706,7 +963,106 @@ export function useRealtimeSync() {
         return;
       }
 
+      if (event.type === 'MINDMAP_DELTA') {
+        if (event.senderClientId === selfClientId) return;
+        const { delta } = event;
+        if (delta.kind === 'stroke-live') {
+          if (!delta.stroke) {
+            if (remoteLiveStrokeMapRef.current.delete(event.senderClientId)) {
+              flushLiveStrokesState();
+            }
+          } else {
+            remoteLiveStrokeMapRef.current.set(event.senderClientId, {
+              clientId: event.senderClientId,
+              userId: event.senderUserId,
+              name: event.senderName,
+              accentToken: event.senderAccentToken,
+              subjectId: event.subjectId,
+              stroke: delta.stroke,
+              updatedAt: event.updatedAt,
+            });
+            flushLiveStrokesState();
+          }
+          return;
+        }
+
+        patchWorkspace((prev) => ({
+          ...prev,
+          groups: prev.groups.map((g) => {
+            if (g.id !== event.groupId) return g;
+            return {
+              ...g,
+              subjects: g.subjects.map((subj) => {
+                if (subj.id !== event.subjectId) return subj;
+                if (delta.kind === 'node-move') {
+                  const posById = new Map(delta.updates.map((u) => [u.id, u]));
+                  return {
+                    ...subj,
+                    mindMap: {
+                      ...subj.mindMap,
+                      nodes: subj.mindMap.nodes.map((n) => {
+                        const nextPos = posById.get(n.id);
+                        return nextPos ? { ...n, x: nextPos.x, y: nextPos.y } : n;
+                      }),
+                    },
+                  };
+                }
+                if (delta.kind === 'node-resize') {
+                  return {
+                    ...subj,
+                    mindMap: {
+                      ...subj.mindMap,
+                      nodes: subj.mindMap.nodes.map((n) =>
+                        n.id === delta.id
+                          ? {
+                              ...n,
+                              x: delta.x,
+                              y: delta.y,
+                              width: delta.width,
+                              height: delta.height,
+                            }
+                          : n,
+                      ),
+                    },
+                  };
+                }
+                if (delta.kind === 'node-text') {
+                  const localEdit = localEditingNodeRef.current;
+                  if (
+                    localEdit &&
+                    localEdit.groupId === event.groupId &&
+                    localEdit.subjectId === event.subjectId &&
+                    localEdit.nodeId === delta.id
+                  ) {
+                    return subj;
+                  }
+                  return {
+                    ...subj,
+                    mindMap: {
+                      ...subj.mindMap,
+                      nodes: subj.mindMap.nodes.map((n) =>
+                        n.id === delta.id ? { ...n, text: delta.text } : n,
+                      ),
+                    },
+                  };
+                }
+                return subj;
+              }),
+            };
+          }),
+        }));
+        return;
+      }
+
+      if (event.type === 'MINDMAP_SYNC_HINT') {
+        if (event.senderClientId === selfClientId) return;
+        void pullSingleSubjectFromSupabase(event.groupId, event.subjectId);
+        return;
+      }
+
       if (event.type === 'MINDMAP_UPDATED') {
+        if (event.senderClientId && event.senderClientId === selfClientId) return;
+        let shouldPullMissingImages = false;
         commitState(
           (prev) => ({
             ...prev,
@@ -719,17 +1075,26 @@ export function useRealtimeSync() {
               if (g.id !== event.groupId) return g;
               return {
                 ...g,
-                subjects: g.subjects.map((subj) =>
-                  subj.id === event.subjectId
-                    ? { ...subj, updatedAt: event.updatedAt, mindMap: event.mindMap }
-                    : subj,
-                ),
+                subjects: g.subjects.map((subj) => {
+                  if (subj.id !== event.subjectId) return subj;
+                  const { merged, needsImagePull } = mergeIncomingMindMap(
+                    subj.mindMap,
+                    event.mindMap,
+                    event.groupId,
+                    event.subjectId,
+                  );
+                  if (needsImagePull) shouldPullMissingImages = true;
+                  return { ...subj, updatedAt: event.updatedAt, mindMap: merged };
+                }),
               };
             }),
           }),
           false,
           true,
         );
+        if (shouldPullMissingImages) {
+          void pullSingleSubjectFromSupabase(event.groupId, event.subjectId);
+        }
         return;
       }
 
@@ -748,12 +1113,33 @@ export function useRealtimeSync() {
               const nextSubjects = exists
                 ? g.subjects.map((s) =>
                     s.id === event.subject.id
-                      ? { ...event.subject, scale: event.subject.scale ?? s.scale }
+                      ? {
+                          ...event.subject,
+                          blobColor: event.subject.blobColor ?? s.blobColor,
+                          blobSize: event.subject.blobSize ?? s.blobSize,
+                          scale: event.subject.scale ?? s.scale,
+                        }
                       : s,
                   )
                 : [...g.subjects, event.subject];
               return { ...g, subjects: nextSubjects };
             }),
+          }),
+          false,
+          true,
+        );
+        return;
+      }
+
+      if (event.type === 'SUBJECT_DELETED') {
+        commitState(
+          (prev) => ({
+            ...prev,
+            groups: prev.groups.map((g) =>
+              g.id === event.groupId
+                ? { ...g, subjects: g.subjects.filter((s) => s.id !== event.subjectId) }
+                : g,
+            ),
           }),
           false,
           true,
@@ -783,7 +1169,14 @@ export function useRealtimeSync() {
         );
       }
     },
-    [commitState, flushCursorsState, patchWorkspace],
+    [
+      commitState,
+      flushCursorsState,
+      flushLiveStrokesState,
+      mergeIncomingMindMap,
+      patchWorkspace,
+      pullSingleSubjectFromSupabase,
+    ],
   );
 
   // Live WebSocket connection lifecycle (ONLY for Supabase or Backend modes)
@@ -802,7 +1195,10 @@ export function useRealtimeSync() {
         realtimeConnRef.current = null;
       }
       remoteCursorMapRef.current.clear();
+      remoteLiveStrokeMapRef.current.clear();
       setRemoteCursors([]);
+      setRemoteLiveStrokes([]);
+      setOnlineMembers([]);
       return undefined;
     }
 
@@ -813,7 +1209,9 @@ export function useRealtimeSync() {
           cloud.supabaseUrl,
           cloud.supabaseAnonKey,
           cloud.user,
+          tabIdRef.current,
           handleRealtimeEvent,
+          () => getFreshSupabaseToken(false),
         );
       }
     } else if (cloud.mode === 'backend') {
@@ -827,7 +1225,11 @@ export function useRealtimeSync() {
 
     realtimeConnRef.current = conn;
     if (conn && activeRoomRef.current.groupId) {
-      conn.joinRoom(activeRoomRef.current.groupId, activeRoomRef.current.subjectId);
+      conn.joinRoom(
+        activeRoomRef.current.groupId,
+        activeRoomRef.current.subjectId,
+        activeRoomRef.current.subjectName,
+      );
     }
 
     return () => {
@@ -837,15 +1239,46 @@ export function useRealtimeSync() {
       }
     };
   }, [
-    authToken,
     authUserId,
     workspace.cloud.connected,
     workspace.cloud.mode,
     workspace.cloud.serverUrl,
     workspace.cloud.supabaseUrl,
     workspace.cloud.supabaseAnonKey,
+    getFreshSupabaseToken,
     handleRealtimeEvent,
   ]);
+
+  // Push refreshed JWTs into the live Realtime socket seamlessly without reconnecting
+  useEffect(() => {
+    if (authToken) {
+      realtimeConnRef.current?.updateAuth?.(authToken);
+    }
+  }, [authToken]);
+
+  // Resilient fallback sync when WebSocket is degraded/blocked on restrictive Wi-Fi + proactive JWT refresh
+  useEffect(() => {
+    const pollTimer = window.setInterval(() => {
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode !== 'supabase' || !cloud.user) return;
+      if (isJwtExpiringSoon(cloud.user.token, 300)) {
+        void getFreshSupabaseToken(true);
+      }
+      const room = activeRoomRef.current;
+      if (
+        room.groupId &&
+        room.subjectId &&
+        cloud.realtimeStatus !== 'connected' &&
+        pendingMindMapsRef.current.size === 0
+      ) {
+        const group = workspaceRef.current.groups.find((g) => g.id === room.groupId);
+        if (group?.syncOrigin === 'supabase') {
+          void pullSingleSubjectFromSupabase(room.groupId, room.subjectId);
+        }
+      }
+    }, 6000);
+    return () => window.clearInterval(pollTimer);
+  }, [getFreshSupabaseToken, pullSingleSubjectFromSupabase]);
 
   // Flush pending mind-map edits on page hide / unload (both Backend and Supabase!)
   useEffect(() => {
@@ -1710,32 +2143,101 @@ export function useRealtimeSync() {
   );
 
   const setActiveRoom = useCallback(
-    (groupId: string | null, subjectId: string | null) => {
+    (groupId: string | null, subjectId: string | null, subjectName?: string | null) => {
+      const resolvedName =
+        subjectName !== undefined
+          ? subjectName
+          : groupId && subjectId
+            ? workspaceRef.current.groups
+                .find((g) => g.id === groupId)
+                ?.subjects.find((s) => s.id === subjectId)?.name ?? null
+            : null;
       const prev = activeRoomRef.current;
-      if (prev.groupId === groupId && prev.subjectId === subjectId) return;
-      activeRoomRef.current = { groupId, subjectId };
-      realtimeConnRef.current?.joinRoom(groupId, subjectId);
+      if (
+        prev.groupId === groupId &&
+        prev.subjectId === subjectId &&
+        prev.subjectName === resolvedName
+      ) {
+        return;
+      }
+      activeRoomRef.current = { groupId, subjectId, subjectName: resolvedName };
+      realtimeConnRef.current?.joinRoom(groupId, subjectId, resolvedName);
       if (!subjectId || prev.subjectId !== subjectId) {
         remoteCursorMapRef.current.clear();
+        remoteLiveStrokeMapRef.current.clear();
         setRemoteCursors([]);
+        setRemoteLiveStrokes([]);
+      }
+      if (!groupId || prev.groupId !== groupId) {
+        setOnlineMembers([]);
       }
     },
     [],
   );
 
-  const broadcastCursor = useCallback((subjectId: string, x: number, y: number) => {
-    const conn = realtimeConnRef.current;
-    if (!conn) return;
-    let groupId = activeRoomRef.current.groupId;
-    if (!groupId) {
-      const ownerGroup = workspaceRef.current.groups.find((g) =>
-        g.subjects.some((s) => s.id === subjectId),
-      );
-      groupId = ownerGroup?.id ?? null;
-    }
-    if (!groupId) return;
-    conn.sendCursor(groupId, subjectId, x, y);
-  }, []);
+  const broadcastCursor = useCallback(
+    (
+      subjectId: string,
+      x: number,
+      y: number,
+      activity?: { readonly activeNodeId?: string | null; readonly action?: PeerActionKind },
+    ) => {
+      const conn = realtimeConnRef.current;
+      if (!conn) return;
+      let groupId = activeRoomRef.current.groupId;
+      if (!groupId) {
+        const ownerGroup = workspaceRef.current.groups.find((g) =>
+          g.subjects.some((s) => s.id === subjectId),
+        );
+        groupId = ownerGroup?.id ?? null;
+      }
+      if (!groupId) return;
+      conn.sendCursor(groupId, subjectId, x, y, activity);
+    },
+    [],
+  );
+
+  const updatePeerActivity = useCallback(
+    (
+      groupId: string,
+      subjectId: string | null,
+      activity: {
+        readonly subjectName?: string | null;
+        readonly activeNodeId?: string | null;
+        readonly action?: PeerActionKind;
+      },
+    ) => {
+      const conn = realtimeConnRef.current;
+      if (!conn || !groupId) return;
+      conn.sendPeerActivity(groupId, subjectId, activity);
+    },
+    [],
+  );
+
+  const broadcastLiveDelta = useCallback(
+    (groupId: string, subjectId: string, delta: MindMapLiveDelta) => {
+      const conn = realtimeConnRef.current;
+      if (!conn) return;
+      const cloud = workspaceRef.current.cloud;
+      const group = workspaceRef.current.groups.find((g) => g.id === groupId);
+      if (!group || group.isEmpty || !cloud.user) return;
+      if (cloud.mode === 'supabase' && group.syncOrigin !== 'supabase') return;
+      if (cloud.mode === 'backend' && group.syncOrigin !== 'backend') return;
+      conn.sendLiveDelta(groupId, subjectId, delta);
+    },
+    [],
+  );
+
+  const setLocalEditingNode = useCallback(
+    (groupId: string | null, subjectId: string | null, nodeId: string | null) => {
+      if (!groupId || !subjectId || !nodeId) {
+        localEditingNodeRef.current = null;
+        return;
+      }
+      localEditingNodeRef.current = { groupId, subjectId, nodeId };
+    },
+    [],
+  );
 
   // ===========================================================================
   // WORKSPACE CRUD (PERSONAL DRIVE AUTO-SAVE OR SUPABASE/SQLITE PERSISTENCE)
@@ -2266,6 +2768,7 @@ export function useRealtimeSync() {
       }));
 
       if (shouldSyncRemote && cloud.user) {
+        realtimeConnRef.current?.sendSubjectChange?.(groupId, 'upsert', { subject: newIsland });
         const persistPromise =
           cloud.mode === 'supabase'
             ? supabaseAddSubject(
@@ -2399,6 +2902,7 @@ export function useRealtimeSync() {
 
       const cloud = workspaceRef.current.cloud;
       if (isGroupRemoteSynced(targetGroup, cloud) && cloud.mode === 'supabase' && cloud.user) {
+        realtimeConnRef.current?.sendSubjectChange?.(groupId, 'delete', { subjectId });
         void supabaseDeleteSubject(cloud.supabaseUrl, cloud.supabaseAnonKey, cloud.user, subjectId);
       }
 
@@ -2548,6 +3052,7 @@ export function useRealtimeSync() {
       groupId: string,
       subjectId: string,
       updater: (prevMap: SubjectMindMap) => SubjectMindMap,
+      options?: { readonly transient?: boolean },
     ) => {
       const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
       const targetSubject = targetGroup?.subjects.find((subj) => subj.id === subjectId);
@@ -2557,8 +3062,9 @@ export function useRealtimeSync() {
       const shouldSyncRemote = isGroupRemoteSynced(targetGroup, cloud);
       const nextMindMap = updater(targetSubject.mindMap);
       const updatedAtNow = Date.now();
+      const isTransient = Boolean(options?.transient);
 
-      commitState((prev) => ({
+      const applyStateUpdate = (prev: AppWorkspaceState): AppWorkspaceState => ({
         ...prev,
         groups: prev.groups.map((g) => {
           if (g.id !== groupId) return g;
@@ -2579,32 +3085,41 @@ export function useRealtimeSync() {
           ...prev.cloud,
           syncStatus: shouldSyncRemote ? 'syncing' : prev.cloud.syncStatus,
         },
-      }));
+      });
+
+      if (isTransient) {
+        patchWorkspace(applyStateUpdate);
+      } else {
+        commitState(applyStateUpdate);
+      }
 
       if (!shouldSyncRemote || !cloud.user) return;
 
       const key = `${groupId}:${subjectId}`;
       pendingMindMapsRef.current.set(key, { groupId, subjectId, mindMap: nextMindMap });
 
-      // 1. Low-latency WebSocket patch (160ms debounce) for instant multiplayer live co-editing
-      const existingWsTimer = wsPatchTimersRef.current.get(key);
-      if (existingWsTimer !== undefined) window.clearTimeout(existingWsTimer);
-      wsPatchTimersRef.current.set(
-        key,
-        window.setTimeout(() => {
-          wsPatchTimersRef.current.delete(key);
-          const latest = pendingMindMapsRef.current.get(key);
-          if (latest && realtimeConnRef.current) {
-            realtimeConnRef.current.sendMindMapPatch(
-              latest.groupId,
-              latest.subjectId,
-              latest.mindMap,
-            );
-          }
-        }, 160),
-      );
+      // 1. Instant WebSocket structural broadcast (16ms micro-coalesce) for non-transient commits.
+      //    Transient frames (60 FPS drag/resize/live-typing) stream via tiny broadcastLiveDelta calls instead.
+      if (!isTransient) {
+        const existingWsTimer = wsPatchTimersRef.current.get(key);
+        if (existingWsTimer !== undefined) window.clearTimeout(existingWsTimer);
+        wsPatchTimersRef.current.set(
+          key,
+          window.setTimeout(() => {
+            wsPatchTimersRef.current.delete(key);
+            const latest = pendingMindMapsRef.current.get(key);
+            if (latest && realtimeConnRef.current) {
+              realtimeConnRef.current.sendMindMapPatch(
+                latest.groupId,
+                latest.subjectId,
+                latest.mindMap,
+              );
+            }
+          }, 16),
+        );
+      }
 
-      // 2. Guaranteed REST persistence (420ms debounce) to Supabase Postgres / SQLite
+      // 2. Guaranteed REST persistence (420ms debounce) to Supabase Postgres / SQLite with JWT auto-refresh
       const existingRestTimer = restSaveTimersRef.current.get(key);
       if (existingRestTimer !== undefined) window.clearTimeout(existingRestTimer);
       restSaveTimersRef.current.set(
@@ -2620,41 +3135,66 @@ export function useRealtimeSync() {
             return;
           }
           pendingMindMapsRef.current.delete(key);
-          const authToken = latestCloud.user.token;
 
           const savePromise =
             latestCloud.mode === 'supabase'
               ? (async () => {
-                  const res = await supabaseSaveMindMap(
-                    latestCloud.supabaseUrl,
-                    latestCloud.supabaseAnonKey,
-                    authToken,
-                    latest.groupId,
-                    latest.subjectId,
-                    latest.mindMap,
-                  );
-                  if (res.matchedRows === 0) {
-                    const liveGroup = workspaceRef.current.groups.find(
-                      (g) => g.id === latest.groupId,
+                  const freshToken =
+                    (await getFreshSupabaseToken(false)) ?? latestCloud.user!.token;
+                  const runSave = async (tok: string) => {
+                    const res = await supabaseSaveMindMap(
+                      latestCloud.supabaseUrl,
+                      latestCloud.supabaseAnonKey,
+                      tok,
+                      latest.groupId,
+                      latest.subjectId,
+                      latest.mindMap,
                     );
-                    const liveSubject = liveGroup?.subjects.find(
-                      (s) => s.id === latest.subjectId,
-                    );
-                    if (liveSubject) {
-                      await supabaseAddSubject(
-                        latestCloud.supabaseUrl,
-                        latestCloud.supabaseAnonKey,
-                        authToken,
-                        latest.groupId,
-                        { ...liveSubject, mindMap: latest.mindMap },
+                    if (res.matchedRows === 0) {
+                      const liveGroup = workspaceRef.current.groups.find(
+                        (g) => g.id === latest.groupId,
                       );
+                      const liveSubject = liveGroup?.subjects.find(
+                        (s) => s.id === latest.subjectId,
+                      );
+                      if (liveSubject) {
+                        await supabaseAddSubject(
+                          latestCloud.supabaseUrl,
+                          latestCloud.supabaseAnonKey,
+                          tok,
+                          latest.groupId,
+                          { ...liveSubject, mindMap: latest.mindMap },
+                        );
+                      }
                     }
+                    return res;
+                  };
+
+                  let res: { readonly updatedAt: number; readonly matchedRows?: number };
+                  try {
+                    res = await runSave(freshToken);
+                  } catch {
+                    const retryToken = await getFreshSupabaseToken(true);
+                    if (!retryToken || retryToken === freshToken) throw new Error('save_failed');
+                    res = await runSave(retryToken);
+                  }
+
+                  // Notify peers to pull if mind map contains heavy inline images that were stripped from WS broadcast
+                  const hasHeavyImage = (latest.mindMap.images ?? []).some(
+                    (img) => img.src && img.src.startsWith('data:image/') && img.src.length > 24000,
+                  );
+                  if (hasHeavyImage) {
+                    realtimeConnRef.current?.sendMindMapSyncHint?.(
+                      latest.groupId,
+                      latest.subjectId,
+                      res.updatedAt,
+                    );
                   }
                   return { updatedAt: res.updatedAt };
                 })()
               : backendSaveMindMap(
                   latestCloud.serverUrl,
-                  authToken,
+                  latestCloud.user.token,
                   tabIdRef.current,
                   latest.groupId,
                   latest.subjectId,
@@ -2681,7 +3221,161 @@ export function useRealtimeSync() {
         }, 420),
       );
     },
-    [commitState, patchWorkspace],
+    [commitState, getFreshSupabaseToken, patchWorkspace],
+  );
+
+  const syncActiveSubjectNow = useCallback(
+    async (
+      groupId: string,
+      subjectId: string,
+    ): Promise<{ readonly ok: boolean; readonly message: string }> => {
+      const cloud = workspaceRef.current.cloud;
+      if (cloud.mode === 'personal-drive' && cloud.personalDrive.connected) {
+        const driveRes = await saveNowToCloudDrive();
+        return driveRes.ok
+          ? { ok: true, message: '已備份至個人 Google 雲端硬碟' }
+          : { ok: false, message: driveRes.error || '個人雲端備份失敗' };
+      }
+
+      if (!cloud.user || (cloud.mode !== 'supabase' && cloud.mode !== 'backend')) {
+        return { ok: false, message: '尚未登入共編帳號，目前僅存本機' };
+      }
+
+      const targetGroup = workspaceRef.current.groups.find((g) => g.id === groupId);
+      if (!isGroupRemoteSynced(targetGroup, cloud)) {
+        return {
+          ok: false,
+          message: '此房間尚未上傳至共編，請點「上傳至共編」開啟即時同步',
+        };
+      }
+
+      patchWorkspace((prev) => ({
+        ...prev,
+        cloud: { ...prev.cloud, syncStatus: 'syncing' },
+      }));
+
+      try {
+        // 1. Flush any pending local mind-map changes first so local edits aren't overwritten
+        const key = `${groupId}:${subjectId}`;
+        const pending = pendingMindMapsRef.current.get(key);
+        const existingRestTimer = restSaveTimersRef.current.get(key);
+        if (existingRestTimer !== undefined) {
+          window.clearTimeout(existingRestTimer);
+          restSaveTimersRef.current.delete(key);
+        }
+
+        if (cloud.mode === 'supabase') {
+          const token = (await getFreshSupabaseToken(false)) ?? cloud.user.token;
+          if (pending && token) {
+            pendingMindMapsRef.current.delete(key);
+            const saveRes = await supabaseSaveMindMap(
+              cloud.supabaseUrl,
+              cloud.supabaseAnonKey,
+              token,
+              pending.groupId,
+              pending.subjectId,
+              pending.mindMap,
+            );
+            if (saveRes.matchedRows === 0) {
+              const liveSubject = targetGroup?.subjects.find((s) => s.id === subjectId);
+              if (liveSubject) {
+                await supabaseAddSubject(
+                  cloud.supabaseUrl,
+                  cloud.supabaseAnonKey,
+                  token,
+                  groupId,
+                  { ...liveSubject, mindMap: pending.mindMap },
+                );
+              }
+            }
+            realtimeConnRef.current?.sendMindMapPatch(
+              pending.groupId,
+              pending.subjectId,
+              pending.mindMap,
+            );
+          }
+
+          // 2. Reconnect Realtime socket if degraded
+          if (cloud.realtimeStatus !== 'connected') {
+            realtimeConnRef.current?.reconnect?.();
+          }
+
+          // 3. Pull the freshest subject & group state from Supabase
+          const pulled = await pullSingleSubjectFromSupabase(groupId, subjectId);
+          if (!pulled) {
+            const me = await supabaseGetMe(
+              cloud.supabaseUrl,
+              cloud.supabaseAnonKey,
+              cloud.user.token,
+              cloud.user.refreshToken,
+            );
+            commitState(
+              (prev) => ({
+                ...prev,
+                groups: mergeRemoteAndLocalGroups(me.groups, prev.groups, 'supabase'),
+                cloud: {
+                  ...prev.cloud,
+                  connected: true,
+                  user: me.user,
+                  syncStatus: 'synced',
+                  lastSyncedAt: Date.now(),
+                },
+              }),
+              true,
+              true,
+            );
+          }
+          return { ok: true, message: '已與 Supabase 即時共編完成同步' };
+        }
+
+        // Backend sync
+        if (pending) {
+          pendingMindMapsRef.current.delete(key);
+          await backendSaveMindMap(
+            cloud.serverUrl,
+            cloud.user.token,
+            tabIdRef.current,
+            pending.groupId,
+            pending.subjectId,
+            pending.mindMap,
+          );
+        }
+        const me = await backendGetMe(cloud.serverUrl, cloud.user.token);
+        commitState(
+          (prev) => ({
+            ...prev,
+            groups: mergeRemoteAndLocalGroups(me.groups, prev.groups, 'backend'),
+            cloud: {
+              ...prev.cloud,
+              connected: true,
+              backendOnline: true,
+              user: me.user,
+              syncStatus: 'synced',
+              lastSyncedAt: Date.now(),
+            },
+          }),
+          true,
+          true,
+        );
+        return { ok: true, message: '已與共編伺服器完成同步' };
+      } catch (err) {
+        patchWorkspace((prev) => ({
+          ...prev,
+          cloud: { ...prev.cloud, syncStatus: 'error' },
+        }));
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : '同步失敗，請檢查網路連線後重試',
+        };
+      }
+    },
+    [
+      commitState,
+      getFreshSupabaseToken,
+      patchWorkspace,
+      pullSingleSubjectFromSupabase,
+      saveNowToCloudDrive,
+    ],
   );
 
   const toggleCloudConnection = useCallback(() => {
@@ -3155,7 +3849,14 @@ export function useRealtimeSync() {
     reloadFromCloudDrive,
     archiveAssetToCloudDrive,
     remoteCursors,
+    remoteLiveStrokes,
+    onlineMembers,
+    selfClientId: tabIdRef.current,
     broadcastCursor,
+    broadcastLiveDelta,
+    updatePeerActivity,
+    setLocalEditingNode,
+    syncActiveSubjectNow,
     setActiveRoom,
   };
 }

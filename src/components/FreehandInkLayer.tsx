@@ -1,10 +1,11 @@
 import React, { useMemo } from 'react';
 import { INK_TEXT_COLORS } from '../data/mockData';
-import type { FreehandStroke, StrokePoint } from '../types';
+import type { FreehandStroke, RemoteLiveStroke, StrokePoint } from '../types';
 
 export interface FreehandInkLayerProps {
   readonly strokes: readonly FreehandStroke[];
   readonly activeStroke: FreehandStroke | null;
+  readonly remoteLiveStrokes?: readonly RemoteLiveStroke[];
   readonly layer: 'highlighter' | 'brush';
   readonly eraserPreview?: {
     readonly x: number;
@@ -102,16 +103,26 @@ export function doesStrokeIntersectPoint(
 export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
   strokes,
   activeStroke,
+  remoteLiveStrokes = [],
   layer,
   eraserPreview = null,
 }) => {
   const renderedStrokes = useMemo(() => {
     const filtered = strokes.filter((s) => s.tool === layer);
-    if (activeStroke && activeStroke.tool === layer) {
-      return [...filtered, activeStroke];
+    const liveExtras: FreehandStroke[] = [];
+    for (const remote of remoteLiveStrokes) {
+      if (remote.stroke.tool === layer) {
+        liveExtras.push({
+          ...remote.stroke,
+          id: `remote-live-${remote.clientId}-${remote.stroke.id}`,
+        });
+      }
     }
-    return filtered;
-  }, [strokes, activeStroke, layer]);
+    if (activeStroke && activeStroke.tool === layer) {
+      liveExtras.push(activeStroke);
+    }
+    return liveExtras.length > 0 ? [...filtered, ...liveExtras] : filtered;
+  }, [strokes, activeStroke, remoteLiveStrokes, layer]);
 
   const isHighlighter = layer === 'highlighter';
   const showEraser = layer === 'brush' && eraserPreview !== null;
@@ -142,17 +153,19 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
         const pathData = pointsToSmoothSvgPath(stroke.points);
         if (!pathData) return null;
         const isDefaultDarkInk = !isHighlighter && stroke.color === DEFAULT_INK_HEX;
+        const isRemoteLive = stroke.id.startsWith('remote-live-');
 
         return (
           <path
             key={stroke.id}
+            data-remote-live-stroke={isRemoteLive ? 'true' : undefined}
             d={pathData}
             fill="none"
             stroke={isDefaultDarkInk ? 'currentColor' : stroke.color}
             strokeWidth={stroke.size}
             strokeLinecap="round"
             strokeLinejoin="round"
-            opacity={isHighlighter ? 0.85 : 0.94}
+            opacity={isHighlighter ? 0.85 : isRemoteLive ? 0.88 : 0.94}
             className={
               isDefaultDarkInk
                 ? 'text-ink-deep dark:text-ink-paper-light'

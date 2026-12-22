@@ -1,7 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, CornerDownLeft, Plus, Trash2 } from 'lucide-react';
 import { APP_COPY, INK_TEXT_COLORS } from '../data/mockData';
-import type { BranchDirection, MindMapNode, MindMapTool } from '../types';
+import type {
+  BranchDirection,
+  CollaboratorPresence,
+  MindMapNode,
+  MindMapTool,
+  PeerActionKind,
+  RemoteCursor,
+} from '../types';
 import {
   DARK_SURFACE_INK,
   DARK_SURFACE_PLACEHOLDER,
@@ -11,6 +18,51 @@ import {
   LIGHT_SURFACE_PLACEHOLDER,
   normalizeHexColor,
 } from '../utils/colorUtils';
+
+function getRemotePeerAccent(token: CollaboratorPresence['accentToken']): {
+  readonly ring: string;
+  readonly badge: string;
+} {
+  switch (token) {
+    case 'cinnabar':
+      return {
+        ring: 'ring-2 ring-cinnabar/85 ring-offset-2 ring-offset-paper dark:ring-offset-night-ink',
+        badge: 'bg-cinnabar text-xuan-elevated',
+      };
+    case 'mineral-cyan':
+      return {
+        ring: 'ring-2 ring-mineral-cyan/85 ring-offset-2 ring-offset-paper dark:ring-offset-night-ink',
+        badge: 'bg-mineral-cyan text-xuan-elevated',
+      };
+    case 'pine-jade':
+      return {
+        ring: 'ring-2 ring-pine-jade/85 ring-offset-2 ring-offset-paper dark:ring-offset-night-ink',
+        badge: 'bg-pine-jade text-xuan-elevated',
+      };
+    case 'gold-radiant':
+      return {
+        ring: 'ring-2 ring-gold-deep/85 dark:ring-gold-radiant/90 ring-offset-2 ring-offset-paper dark:ring-offset-night-ink',
+        badge: 'bg-gold-deep dark:bg-gold-radiant text-xuan-elevated dark:text-night-ink',
+      };
+  }
+}
+
+function formatPeerActionLabel(action?: PeerActionKind): string {
+  switch (action) {
+    case 'editing':
+      return '編輯中';
+    case 'dragging':
+      return '拖曳中';
+    case 'resizing':
+      return '調整大小';
+    case 'drawing':
+      return '繪圖中';
+    case 'selecting':
+      return '已選取';
+    default:
+      return '檢視中';
+  }
+}
 
 export interface MindMapNodeCardProps {
   readonly node: MindMapNode;
@@ -23,9 +75,11 @@ export interface MindMapNodeCardProps {
   readonly isConnectSource: boolean;
   readonly isDragging: boolean;
   readonly activeTool: MindMapTool;
+  readonly remotePeers?: readonly RemoteCursor[];
   readonly onSelect: (nodeId: string, additive?: boolean) => void;
   readonly onStartEdit: (nodeId: string) => void;
   readonly onCommitText: (nodeId: string, nextText: string) => void;
+  readonly onLiveTextChange?: (nodeId: string, nextText: string) => void;
   readonly onCancelEdit: () => void;
   readonly onTypingActivity?: (nodeId: string) => void;
   readonly onAddBranch: (nodeId: string, direction: BranchDirection) => void;
@@ -102,9 +156,11 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   isConnectSource,
   isDragging,
   activeTool,
+  remotePeers = [],
   onSelect,
   onStartEdit,
   onCommitText,
+  onLiveTextChange,
   onCancelEdit,
   onTypingActivity,
   onAddBranch,
@@ -131,9 +187,13 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const draftTextRef = useRef(node.text);
   const committedRef = useRef(false);
   const canceledByEscapeRef = useRef(false);
+  const isComposingRef = useRef(false);
+  const liveTextTimerRef = useRef<number | null>(null);
   const lastNewlinePointerAtRef = useRef<number>(0);
   const onCommitTextRef = useRef(onCommitText);
   onCommitTextRef.current = onCommitText;
+  const onLiveTextChangeRef = useRef(onLiveTextChange);
+  onLiveTextChangeRef.current = onLiveTextChange;
 
   const pointerStateRef = useRef<{
     mode: CardPointerMode;
@@ -216,6 +276,10 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
 
   useEffect(() => {
     return () => {
+      if (liveTextTimerRef.current !== null) {
+        window.clearTimeout(liveTextTimerRef.current);
+        liveTextTimerRef.current = null;
+      }
       if (prevEditingRef.current && !canceledByEscapeRef.current && !committedRef.current) {
         committedRef.current = true;
         const trimmed = draftTextRef.current.trim();
@@ -224,11 +288,33 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     };
   }, [node.id]);
 
+  const scheduleLiveTextBroadcast = (nextValue: string, immediate = false) => {
+    if (!onLiveTextChangeRef.current) return;
+    if (immediate) {
+      if (liveTextTimerRef.current !== null) {
+        window.clearTimeout(liveTextTimerRef.current);
+        liveTextTimerRef.current = null;
+      }
+      onLiveTextChangeRef.current(node.id, nextValue);
+      return;
+    }
+    if (liveTextTimerRef.current !== null) return;
+    liveTextTimerRef.current = window.setTimeout(() => {
+      liveTextTimerRef.current = null;
+      onLiveTextChangeRef.current?.(node.id, draftTextRef.current);
+    }, 75);
+  };
+
   useEffect(() => {
     if (activeTool !== 'select' || isEditing) {
       setIsHovered(false);
     }
   }, [activeTool, isEditing]);
+
+  const primaryRemotePeer = remotePeers.length > 0 ? remotePeers[0] : null;
+  const remotePeerAccent = primaryRemotePeer
+    ? getRemotePeerAccent(primaryRemotePeer.accentToken)
+    : null;
 
   const isInteractive = activeTool === 'select' || activeTool === 'connect';
   const showDirectionButtons =
@@ -635,6 +721,31 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       )}
 
       <div className="relative z-10">
+        {/* Remote Collaborator Live Activity Pill (matches Lobby demo presence) */}
+        {primaryRemotePeer && remotePeerAccent && !isConnectSource && (
+          <div
+            data-node-remote-peer="true"
+            data-remote-peer-user={primaryRemotePeer.userId}
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-7 left-0 z-30 flex items-center gap-1"
+          >
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium shadow-nodes-pill whitespace-nowrap ${remotePeerAccent.badge}`}
+            >
+              <span className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-surface/25 text-[9.5px] font-semibold">
+                {primaryRemotePeer.sealChar}
+              </span>
+              <span>{primaryRemotePeer.name}</span>
+              <span className="opacity-85">· {formatPeerActionLabel(primaryRemotePeer.action)}</span>
+            </span>
+            {remotePeers.length > 1 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-ink text-surface text-[10px] font-semibold shadow-sm">
+                +{remotePeers.length - 1}
+              </span>
+            )}
+          </div>
+        )}
+
         {/* Main Nodes Mind-Map Card */}
         <div
           ref={cardRef}
@@ -663,7 +774,9 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
             hasCustomWidth ? '' : 'w-max max-w-[280px]'
           } ${
             hasCustomHeight ? 'flex items-center justify-center overflow-hidden' : ''
-          } ${cardSurfaceClasses} ${selectionClasses} ${cursorClass} ${
+          } ${cardSurfaceClasses} ${selectionClasses} ${
+            !isSelected && remotePeerAccent ? remotePeerAccent.ring : ''
+          } ${cursorClass} ${
             isInteractive ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
         >
@@ -681,16 +794,24 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                   draftTextRef.current = next;
                   setDraftText(next);
                   onTypingActivity?.(node.id);
+                  if (!isComposingRef.current) {
+                    scheduleLiveTextBroadcast(next);
+                  }
+                }}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
                 }}
                 onCompositionUpdate={(e) => {
                   draftTextRef.current = e.currentTarget.value;
                   onTypingActivity?.(node.id);
                 }}
                 onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
                   const next = e.currentTarget.value;
                   draftTextRef.current = next;
                   setDraftText(next);
                   onTypingActivity?.(node.id);
+                  scheduleLiveTextBroadcast(next, true);
                 }}
                 onBlur={commitEditing}
                 onKeyDown={(e) => {
@@ -745,16 +866,24 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                     draftTextRef.current = next;
                     setDraftText(next);
                     onTypingActivity?.(node.id);
+                    if (!isComposingRef.current) {
+                      scheduleLiveTextBroadcast(next);
+                    }
+                  }}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
                   }}
                   onCompositionUpdate={(e) => {
                     draftTextRef.current = e.currentTarget.value;
                     onTypingActivity?.(node.id);
                   }}
                   onCompositionEnd={(e) => {
+                    isComposingRef.current = false;
                     const next = e.currentTarget.value;
                     draftTextRef.current = next;
                     setDraftText(next);
                     onTypingActivity?.(node.id);
+                    scheduleLiveTextBroadcast(next, true);
                   }}
                   onBlur={commitEditing}
                   onKeyDown={(e) => {
