@@ -349,6 +349,8 @@ export function useRealtimeSync() {
   const pendingMindMapsRef = useRef<
     Map<string, { readonly groupId: string; readonly subjectId: string; readonly mindMap: SubjectMindMap }>
   >(new Map());
+  const lastLocalEditAtRef = useRef<Map<string, number>>(new Map());
+  const lastSelfSavedUpdatedAtRef = useRef<Map<string, number>>(new Map());
 
   const pendingRedirectOAuthRef = useRef<ReturnType<typeof consumeSupabaseOAuthCallbackIfPresent>>(null);
 
@@ -1075,6 +1077,16 @@ export function useRealtimeSync() {
 
       if (event.type === 'MINDMAP_UPDATED') {
         if (event.senderClientId && event.senderClientId === selfClientId) return;
+        const subjectKey = `${event.groupId}:${event.subjectId}`;
+        if (!event.senderClientId) {
+          // postgres_changes DB echoes have no senderClientId — ignore if we have unsaved local
+          // edits in flight, just edited locally, or the DB timestamp matches/precedes our own save.
+          if (pendingMindMapsRef.current.has(subjectKey)) return;
+          const lastSavedAt = lastSelfSavedUpdatedAtRef.current.get(subjectKey) ?? 0;
+          if (event.updatedAt <= lastSavedAt) return;
+          const lastLocalAt = lastLocalEditAtRef.current.get(subjectKey) ?? 0;
+          if (Date.now() - lastLocalAt < 2500) return;
+        }
         let shouldPullMissingImages = false;
         commitState(
           (prev) => ({
@@ -1090,6 +1102,9 @@ export function useRealtimeSync() {
                 ...g,
                 subjects: g.subjects.map((subj) => {
                   if (subj.id !== event.subjectId) return subj;
+                  if (!event.senderClientId && event.updatedAt <= subj.updatedAt) {
+                    return subj;
+                  }
                   const { merged, needsImagePull } = mergeIncomingMindMap(
                     subj.mindMap,
                     event.mindMap,
@@ -3109,6 +3124,7 @@ export function useRealtimeSync() {
       if (!shouldSyncRemote || !cloud.user) return;
 
       const key = `${groupId}:${subjectId}`;
+      lastLocalEditAtRef.current.set(key, updatedAtNow);
       pendingMindMapsRef.current.set(key, { groupId, subjectId, mindMap: nextMindMap });
 
       // 1. Instant WebSocket structural broadcast (16ms micro-coalesce) for non-transient commits.
@@ -3216,6 +3232,10 @@ export function useRealtimeSync() {
 
           void savePromise
             .then(({ updatedAt }) => {
+              const prevSaved = lastSelfSavedUpdatedAtRef.current.get(key) ?? 0;
+              if (updatedAt > prevSaved) {
+                lastSelfSavedUpdatedAtRef.current.set(key, updatedAt);
+              }
               patchWorkspace((prev) => ({
                 ...prev,
                 cloud: {

@@ -478,8 +478,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     originPanY: number;
   } | null>(null);
 
-  // Two-finger pinch-to-zoom pointer tracker for touch devices
-  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  // Two-finger pinch-to-zoom pointer tracker for touch devices (with palm rejection & stale pruning)
+  const activePointersRef = useRef<
+    Map<number, { x: number; y: number; pointerType: string; ts: number }>
+  >(new Map());
+  const activeStrokePointerIdRef = useRef<number | null>(null);
+  const activeStrokeMetaRef = useRef<{ pointerType: string; startedAt: number } | null>(null);
   const pinchStateRef = useRef<{
     startDist: number;
     startZoom: number;
@@ -1865,23 +1869,69 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   // Canvas-level pointer handlers (Pan, Marquee Box Select, Pinch-to-Zoom, Brush, Highlighter, Eraser)
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const nowPerf = performance.now();
 
-    // Start 2-finger touch pinch-zoom if 2 pointers are active
-    if (activePointersRef.current.size === 2) {
-      const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      const midX = (pts[0].x + pts[1].x) / 2;
-      const midY = (pts[0].y + pts[1].y) / 2;
+    // Ignore accidental palm touches while actively drawing with Apple Pencil / stylus
+    if (
+      activeStrokeRef.current &&
+      activeStrokeMetaRef.current?.pointerType === 'pen' &&
+      e.pointerType === 'touch'
+    ) {
+      return;
+    }
+
+    // Prune ghost pointers whose pointerup was lost off-screen or interrupted by OS gestures
+    if (e.pointerType === 'mouse') {
+      activePointersRef.current.clear();
+    } else {
+      for (const [pid, info] of activePointersRef.current.entries()) {
+        if (nowPerf - info.ts > 8000) {
+          activePointersRef.current.delete(pid);
+        }
+      }
+    }
+
+    activePointersRef.current.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+      pointerType: e.pointerType,
+      ts: nowPerf,
+    });
+
+    // Start 2-finger touch pinch-zoom ONLY when 2 touch pointers are active
+    const touchPointers = Array.from(activePointersRef.current.values()).filter(
+      (p) => p.pointerType === 'touch',
+    );
+    if (touchPointers.length === 2) {
+      const dist =
+        Math.hypot(
+          touchPointers[1].x - touchPointers[0].x,
+          touchPointers[1].y - touchPointers[0].y,
+        ) || 1;
+      const midX = (touchPointers[0].x + touchPointers[1].x) / 2;
+      const midY = (touchPointers[0].y + touchPointers[1].y) / 2;
       panGestureRef.current = null;
       marqueeGestureRef.current = null;
       setMarqueeRect(null);
       setIsPanning(false);
       if (activeStrokeRef.current) {
+        const inProgress = activeStrokeRef.current;
+        const meta = activeStrokeMetaRef.current;
+        activeStrokeRef.current = null;
+        activeStrokePointerIdRef.current = null;
+        activeStrokeMetaRef.current = null;
+        setActiveStroke(null);
         onLiveDelta?.({ kind: 'stroke-live', stroke: null });
+        // Only discard tiny instant pinch taps (<5 pts and <140ms); preserve real strokes!
+        const isRealStroke =
+          inProgress.points.length >= 5 || (meta !== null && nowPerf - meta.startedAt >= 140);
+        if (isRealStroke) {
+          commitWithUndo((prev) => ({
+            ...prev,
+            strokes: [...prev.strokes, inProgress],
+          }));
+        }
       }
-      activeStrokeRef.current = null;
-      setActiveStroke(null);
       pinchStateRef.current = {
         startDist: dist,
         startZoom: cameraRef.current.zoom,
@@ -1897,7 +1947,19 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     // Drawing modes: brush / highlighter
     if (activeTool === 'brush' || activeTool === 'highlighter') {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      // If a stroke is already in progress from another pointer, ignore secondary noise
+      if (
+        activeStrokeRef.current &&
+        activeStrokePointerIdRef.current !== null &&
+        activeStrokePointerIdRef.current !== e.pointerId
+      ) {
+        return;
+      }
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Safari/iPadOS can throw on rapid pen taps; keep drawing cleanly without aborting
+      }
       const pt = clientToWorld(e.clientX, e.clientY);
       const stroke: FreehandStroke = {
         id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1907,7 +1969,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         points: [pt],
       };
       activeStrokeRef.current = stroke;
-      lastStrokeDeltaRef.current = performance.now();
+      activeStrokePointerIdRef.current = e.pointerId;
+      activeStrokeMetaRef.current = { pointerType: e.pointerType, startedAt: nowPerf };
+      lastStrokeDeltaRef.current = nowPerf;
       setActiveStroke(stroke);
       onLiveDelta?.({ kind: 'stroke-live', stroke });
       onCursorMove?.(subject.id, pt.x, pt.y, { activeNodeId: null, action: 'drawing' });
@@ -1916,7 +1980,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     // Eraser mode
     if (activeTool === 'eraser') {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture failure
+      }
       dragSnapshotRef.current = mindMapRef.current;
       isErasingRef.current = true;
       erasedDuringGestureRef.current = false;
@@ -1930,7 +1998,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     // Marquee box selection: dedicated 'marquee' tool OR Shift+Drag in 'select' mode
     if (activeTool === 'marquee' || (activeTool === 'select' && e.shiftKey)) {
       flushActiveInlineEditor();
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture failure
+      }
       const worldPt = clientToWorld(e.clientX, e.clientY);
       const baseIds = e.shiftKey ? selectedNodeIdsRef.current : [];
       marqueeGestureRef.current = {
@@ -1967,11 +2039,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     if (onCursorMove) {
       const tapPt = clientToWorld(e.clientX, e.clientY);
-      lastCursorEmitRef.current = performance.now();
+      lastCursorEmitRef.current = nowPerf;
       onCursorMove(subject.id, tapPt.x, tapPt.y, { activeNodeId: null, action: 'viewing' });
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture failure
+    }
     setIsPanning(true);
     panGestureRef.current = {
       pointerId: e.pointerId,
@@ -1983,10 +2059,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const nowPerf = performance.now();
     if (onCursorMove) {
-      const now = performance.now();
-      if (now - lastCursorEmitRef.current >= CURSOR_THROTTLE_MS) {
-        lastCursorEmitRef.current = now;
+      if (nowPerf - lastCursorEmitRef.current >= CURSOR_THROTTLE_MS) {
+        lastCursorEmitRef.current = nowPerf;
         const worldPt = clientToWorld(e.clientX, e.clientY);
         const activity = activeStrokeRef.current
           ? { activeNodeId: null, action: 'drawing' as const }
@@ -1996,15 +2072,26 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     }
 
     if (activePointersRef.current.has(e.pointerId)) {
-      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      activePointersRef.current.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY,
+        pointerType: e.pointerType,
+        ts: nowPerf,
+      });
     }
 
     // Two-finger touch pinch & pan
-    if (pinchStateRef.current && activePointersRef.current.size === 2) {
-      const pts = Array.from(activePointersRef.current.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-      const midX = (pts[0].x + pts[1].x) / 2;
-      const midY = (pts[0].y + pts[1].y) / 2;
+    const touchPointers = Array.from(activePointersRef.current.values()).filter(
+      (p) => p.pointerType === 'touch',
+    );
+    if (pinchStateRef.current && touchPointers.length === 2) {
+      const dist =
+        Math.hypot(
+          touchPointers[1].x - touchPointers[0].x,
+          touchPointers[1].y - touchPointers[0].y,
+        ) || 1;
+      const midX = (touchPointers[0].x + touchPointers[1].x) / 2;
+      const midY = (touchPointers[0].y + touchPointers[1].y) / 2;
       const pinch = pinchStateRef.current;
       const nextZoom = clampZoom(pinch.startZoom * (dist / pinch.startDist));
       const rect = canvasRef.current?.getBoundingClientRect();
@@ -2057,8 +2144,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Brush / Highlighter live stroke tracking (streamed live to peers!)
-    if (activeStrokeRef.current) {
+    // Brush / Highlighter live stroke tracking (strictly bound to stroke pointerId so palm moves never corrupt it)
+    if (
+      activeStrokeRef.current &&
+      (activeStrokePointerIdRef.current === null ||
+        activeStrokePointerIdRef.current === e.pointerId)
+    ) {
       const pt = clientToWorld(e.clientX, e.clientY);
       const prevPts = activeStrokeRef.current.points;
       const last = prevPts[prevPts.length - 1];
@@ -2071,9 +2162,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         activeStrokeRef.current = nextStroke;
         setActiveStroke(nextStroke);
 
-        const now = performance.now();
-        if (now - lastStrokeDeltaRef.current >= LIVE_STROKE_THROTTLE_MS) {
-          lastStrokeDeltaRef.current = now;
+        if (nowPerf - lastStrokeDeltaRef.current >= LIVE_STROKE_THROTTLE_MS) {
+          lastStrokeDeltaRef.current = nowPerf;
           onLiveDelta?.({ kind: 'stroke-live', stroke: nextStroke });
         }
       }
@@ -2104,12 +2194,19 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     activePointersRef.current.delete(e.pointerId);
-    if (activePointersRef.current.size < 2) {
+    const remainingTouches = Array.from(activePointersRef.current.values()).filter(
+      (p) => p.pointerType === 'touch',
+    );
+    if (remainingTouches.length < 2) {
       pinchStateRef.current = null;
     }
 
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore releasePointerCapture errors
     }
 
     // Finalize marquee box selection
@@ -2123,10 +2220,16 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Commit drawn ink stroke & clear peer live stroke overlay
-    if (activeStrokeRef.current) {
+    // Commit drawn ink stroke ONLY when the stroke's own pointer finishes (palm lift won't cut off pen!)
+    if (
+      activeStrokeRef.current &&
+      (activeStrokePointerIdRef.current === null ||
+        activeStrokePointerIdRef.current === e.pointerId)
+    ) {
       const finished = activeStrokeRef.current;
       activeStrokeRef.current = null;
+      activeStrokePointerIdRef.current = null;
+      activeStrokeMetaRef.current = null;
       setActiveStroke(null);
       onLiveDelta?.({ kind: 'stroke-live', stroke: null });
       commitWithUndo((prev) => ({

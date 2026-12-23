@@ -126,22 +126,22 @@ const DIRECTION_BUTTONS: readonly {
   {
     dir: 'top',
     label: '向上新增分支',
-    positionClass: 'bottom-full -mb-0.5 left-1/2 -translate-x-1/2 items-end justify-center pb-1',
+    positionClass: 'bottom-full mb-1 left-1/2 -translate-x-1/2 items-end justify-center pb-1',
   },
   {
     dir: 'right',
     label: '向右新增分支',
-    positionClass: 'left-full -ml-0.5 top-1/2 -translate-y-1/2 items-center justify-start pl-1',
+    positionClass: 'left-full ml-1.5 top-1/2 -translate-y-1/2 items-center justify-start pl-1',
   },
   {
     dir: 'bottom',
     label: '向下新增分支',
-    positionClass: 'top-full -mt-0.5 left-1/2 -translate-x-1/2 items-start justify-center pt-1',
+    positionClass: 'top-full mt-1 left-1/2 -translate-x-1/2 items-start justify-center pt-1',
   },
   {
     dir: 'left',
     label: '向左新增分支',
-    positionClass: 'right-full -mr-0.5 top-1/2 -translate-y-1/2 items-center justify-end pr-1',
+    positionClass: 'right-full mr-1.5 top-1/2 -translate-y-1/2 items-center justify-end pr-1',
   },
 ];
 
@@ -696,7 +696,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           setIsHovered(false);
         }
       }}
-      className={`group absolute left-0 top-0 p-10 select-none pointer-events-none ${
+      className={`group absolute left-0 top-0 p-12 select-none pointer-events-none ${
         isDragging || isResizing
           ? 'z-[34]'
           : isEditing
@@ -1013,7 +1013,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           </span>
         )}
 
-        {/* Discreet Delete Button for deletable nodes when singly selected */}
+        {/* Discreet Delete Button positioned diagonally outside to prevent misclicks near '+' add buttons */}
         {resolvedCanDelete &&
           isSelected &&
           !isMultiSelected &&
@@ -1022,6 +1022,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           activeTool === 'select' && (
           <button
             type="button"
+            data-node-delete-btn="true"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
@@ -1029,10 +1030,10 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
             }}
             aria-label={node.isRoot ? '刪除此核心節點與其分支' : '刪除此分支節點與子分支'}
             title={node.isRoot ? '刪除核心節點' : '刪除分支節點'}
-            className="pointer-events-auto absolute -top-3 -right-3 w-7 h-7 flex items-center justify-center z-30 tactile-press"
+            className="pointer-events-auto absolute -top-10 -right-8 w-8 h-8 flex items-center justify-center z-30 tactile-press"
           >
-            <span className="w-6 h-6 rounded-full bg-surface dark:bg-night-elevated border border-danger/45 text-danger dark:text-danger-soft shadow-nodes-pill hover:bg-danger hover:text-surface hover:border-danger flex items-center justify-center transition-colors duration-150">
-              <Trash2 className="w-3 h-3" />
+            <span className="w-7 h-7 rounded-full bg-surface dark:bg-night-elevated border border-danger/55 text-danger dark:text-danger-soft shadow-nodes-pill hover:bg-danger hover:text-surface hover:border-danger flex items-center justify-center transition-colors duration-150">
+              <Trash2 className="w-3.5 h-3.5" />
             </span>
           </button>
         )}
