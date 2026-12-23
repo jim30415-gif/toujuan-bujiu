@@ -175,6 +175,7 @@ export interface RealtimeConnectionHandle {
     payload: { readonly subject?: SubjectIsland; readonly subjectId?: string },
   ) => void;
   readonly updateAuth?: (nextToken: string) => void;
+  readonly ensureConnected?: () => void;
   readonly reconnect?: () => void;
   readonly close: () => void;
 }
@@ -2785,19 +2786,21 @@ export function createSupabaseRealtimeConnection(
   let roomChannel: RealtimeChannel | null = null;
   let dbChannel: RealtimeChannel | null = null;
   let roomSubscribed = false;
+  let subscribeGeneration = 0;
   let retryJoinTimer: number | null = null;
   let trackThrottleTimer: number | null = null;
   let lastTrackAt = 0;
+  let lastTrackedSignature = '';
 
   onEvent({ type: 'CONNECTING' });
 
   const client = new RealtimeClient(wsEndpoint, {
     params: {
       apikey: anonKey.trim(),
-      eventsPerSecond: 25,
+      eventsPerSecond: 20,
     },
-    heartbeatIntervalMs: 20000,
-    timeout: 12000,
+    heartbeatIntervalMs: 15000,
+    timeout: 15000,
     accessToken: async () => {
       if (getFreshToken) {
         const fresh = await getFreshToken().catch(() => null);
@@ -2815,6 +2818,9 @@ export function createSupabaseRealtimeConnection(
   }
   client.connect();
 
+  const buildPresenceSignature = () =>
+    `${currentGroupId ?? ''}|${currentSubjectId ?? ''}|${currentSubjectName ?? ''}|${currentActiveNodeId ?? ''}|${currentAction}`;
+
   const buildPresencePayload = () => ({
     id: user.id,
     clientId,
@@ -2829,28 +2835,32 @@ export function createSupabaseRealtimeConnection(
     onlineAt: Date.now(),
   });
 
-  const flushTrackSelfPresence = () => {
+  const flushTrackSelfPresence = (force = false) => {
     if (closed || !roomChannel || !roomSubscribed || !currentGroupId) return;
+    const nextSig = buildPresenceSignature();
+    if (!force && nextSig === lastTrackedSignature) return;
     lastTrackAt = Date.now();
+    lastTrackedSignature = nextSig;
     void roomChannel.track(buildPresencePayload()).catch(() => undefined);
   };
 
-  const scheduleTrackSelfPresence = (immediate = false) => {
+  const scheduleTrackSelfPresence = (immediate = false, force = false) => {
     if (closed || !roomChannel || !roomSubscribed || !currentGroupId) return;
+    if (!force && buildPresenceSignature() === lastTrackedSignature) return;
     const elapsed = Date.now() - lastTrackAt;
-    if (immediate || elapsed >= 180) {
+    if (immediate || elapsed >= 220) {
       if (trackThrottleTimer !== null) {
         window.clearTimeout(trackThrottleTimer);
         trackThrottleTimer = null;
       }
-      flushTrackSelfPresence();
+      flushTrackSelfPresence(force);
       return;
     }
     if (trackThrottleTimer === null) {
       trackThrottleTimer = window.setTimeout(() => {
         trackThrottleTimer = null;
-        flushTrackSelfPresence();
-      }, Math.max(40, 180 - elapsed));
+        flushTrackSelfPresence(force);
+      }, Math.max(50, 220 - elapsed));
     }
   };
 
@@ -2858,6 +2868,7 @@ export function createSupabaseRealtimeConnection(
     const rawState = channel.presenceState<Record<string, unknown>>();
     const members: CollaboratorPresence[] = [];
     const seenClients = new Set<string>();
+    let selfPresentInState = false;
 
     for (const [key, metas] of Object.entries(rawState)) {
       if (!Array.isArray(metas) || metas.length === 0) continue;
@@ -2865,6 +2876,9 @@ export function createSupabaseRealtimeConnection(
       const meta = metas[metas.length - 1];
       if (!meta || typeof meta !== 'object') continue;
       const metaClientId = typeof meta.clientId === 'string' ? meta.clientId : key;
+      if (metaClientId === clientId || key === presenceKey) {
+        selfPresentInState = true;
+      }
       if (seenClients.has(metaClientId)) continue;
       seenClients.add(metaClientId);
 
@@ -2888,6 +2902,17 @@ export function createSupabaseRealtimeConnection(
       });
     }
 
+    // If Phoenix silently rejoined the socket after a brief mobile/iPad Wi-Fi blink,
+    // our own presence entry may have been cleared server-side; re-track immediately once.
+    if (
+      !selfPresentInState &&
+      roomSubscribed &&
+      roomChannel === channel &&
+      Date.now() - lastTrackAt > 3000
+    ) {
+      scheduleTrackSelfPresence(true, true);
+    }
+
     onEvent({
       type: 'ROOM_PRESENCE',
       groupId,
@@ -2896,8 +2921,25 @@ export function createSupabaseRealtimeConnection(
     });
   };
 
-  const teardownChannels = () => {
+  const removeChannelCleanly = async (ch: RealtimeChannel): Promise<void> => {
+    try {
+      await Promise.race([
+        client.removeChannel(ch),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+      ]);
+    } catch {
+      // ignore unsubscribe timeout
+    }
+    try {
+      ch.teardown();
+    } catch {
+      // ignore teardown errors
+    }
+  };
+
+  const teardownChannels = async (): Promise<void> => {
     roomSubscribed = false;
+    lastTrackedSignature = '';
     if (retryJoinTimer !== null) {
       window.clearTimeout(retryJoinTimer);
       retryJoinTimer = null;
@@ -2906,22 +2948,32 @@ export function createSupabaseRealtimeConnection(
       window.clearTimeout(trackThrottleTimer);
       trackThrottleTimer = null;
     }
+    const pendingRemovals: Promise<void>[] = [];
     if (roomChannel) {
       const ch = roomChannel;
       roomChannel = null;
-      void client.removeChannel(ch).catch(() => undefined);
+      pendingRemovals.push(removeChannelCleanly(ch));
     }
     if (dbChannel) {
       const ch = dbChannel;
       dbChannel = null;
-      void client.removeChannel(ch).catch(() => undefined);
+      pendingRemovals.push(removeChannelCleanly(ch));
+    }
+    if (pendingRemovals.length > 0) {
+      await Promise.all(pendingRemovals);
     }
   };
 
-  const subscribeToGroup = (groupId: string) => {
+  const subscribeToGroup = async (groupId: string): Promise<void> => {
     if (closed) return;
-    teardownChannels();
+    const gen = ++subscribeGeneration;
+    await teardownChannels();
+    if (closed || gen !== subscribeGeneration || currentGroupId !== groupId) return;
+
     onEvent({ type: 'CONNECTING' });
+    if (!client.isConnected() && !client.isConnecting()) {
+      client.connect();
+    }
 
     // Channel 1: Broadcast + Presence (guaranteed low-latency live co-editing)
     const nextRoomChannel = client.channel(`toujuan-room-${groupId}`, {
@@ -2936,25 +2988,31 @@ export function createSupabaseRealtimeConnection(
         if (roomChannel !== nextRoomChannel) return;
         emitPresenceFromChannel(nextRoomChannel, groupId);
       })
-      .on('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+      .on('presence', { event: 'leave' }, ({ key, currentPresences, leftPresences }) => {
         if (roomChannel !== nextRoomChannel) return;
-        const leftList = Array.isArray(leftPresences) ? leftPresences : [];
-        if (leftList.length === 0) {
-          onEvent({
-            type: 'CURSOR_LEAVE',
-            userId: key.split(':')[0] || key,
-            clientId: key,
-            groupId,
-          });
-        } else {
-          for (const meta of leftList) {
-            const rec = meta as Record<string, unknown>;
+        // CRITICAL: Phoenix Presence fires `leave` with `currentPresences.length > 0` whenever
+        // a client updates metadata via `track()` (e.g. tapping empty canvas on iPad changes
+        // selectedNodeId -> null). Only emit CURSOR_LEAVE when the client ACTUALLY left!
+        const stillHere = Array.isArray(currentPresences) && currentPresences.length > 0;
+        if (!stillHere) {
+          const leftList = Array.isArray(leftPresences) ? leftPresences : [];
+          if (leftList.length === 0) {
             onEvent({
               type: 'CURSOR_LEAVE',
-              userId: String(rec.id || key.split(':')[0] || key),
-              clientId: typeof rec.clientId === 'string' ? rec.clientId : key,
+              userId: key.split(':')[0] || key,
+              clientId: key,
               groupId,
             });
+          } else {
+            for (const meta of leftList) {
+              const rec = meta as Record<string, unknown>;
+              onEvent({
+                type: 'CURSOR_LEAVE',
+                userId: String(rec.id || key.split(':')[0] || key),
+                clientId: typeof rec.clientId === 'string' ? rec.clientId : key,
+                groupId,
+              });
+            }
           }
         }
         emitPresenceFromChannel(nextRoomChannel, groupId);
@@ -3077,7 +3135,7 @@ export function createSupabaseRealtimeConnection(
       if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
         roomSubscribed = true;
         onEvent({ type: 'CONNECTED' });
-        scheduleTrackSelfPresence(true);
+        scheduleTrackSelfPresence(true, true);
       } else if (
         status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR ||
         status === REALTIME_SUBSCRIBE_STATES.TIMED_OUT
@@ -3097,11 +3155,11 @@ export function createSupabaseRealtimeConnection(
                   }
                 }
                 if (!closed && currentGroupId === groupId) {
-                  subscribeToGroup(groupId);
+                  void subscribeToGroup(groupId);
                 }
               })();
             }
-          }, 3000);
+          }, 2500);
         }
       } else if (status === REALTIME_SUBSCRIBE_STATES.CLOSED) {
         roomSubscribed = false;
@@ -3164,6 +3222,83 @@ export function createSupabaseRealtimeConnection(
     nextDbChannel.subscribe();
   };
 
+  // Auto-recover silently after iPad/Safari wake, tab focus, or brief Wi-Fi drop
+  const ensureSocketAndChannelLive = (forceRebind = false) => {
+    if (closed || !currentGroupId) return;
+    const isHealthy =
+      !forceRebind &&
+      client.isConnected() &&
+      roomSubscribed &&
+      roomChannel !== null &&
+      roomChannel.state === 'joined';
+
+    if (isHealthy) {
+      // Gently refresh self presence if we haven't tracked recently or just resumed foreground
+      if (Date.now() - lastTrackAt > 5000) {
+        scheduleTrackSelfPresence(true, true);
+      }
+      return;
+    }
+
+    const gid = currentGroupId;
+    if (forceRebind || !client.isConnected()) {
+      void (async () => {
+        const gen = ++subscribeGeneration;
+        await teardownChannels();
+        if (closed || gen !== subscribeGeneration || currentGroupId !== gid) return;
+        if (getFreshToken) {
+          const fresh = await getFreshToken().catch(() => null);
+          if (fresh) {
+            currentToken = fresh;
+            await client.setAuth(fresh);
+          }
+        }
+        if (closed || gen !== subscribeGeneration || currentGroupId !== gid) return;
+        if (forceRebind) {
+          await client.disconnect().catch(() => undefined);
+        }
+        if (closed || gen !== subscribeGeneration || currentGroupId !== gid) return;
+        client.connect();
+        await subscribeToGroup(gid);
+      })();
+    } else if (!roomSubscribed && retryJoinTimer === null) {
+      void subscribeToGroup(gid);
+    }
+  };
+
+  const handleVisibilityWake = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      ensureSocketAndChannelLive(false);
+    }
+  };
+  const handleNetworkOnline = () => {
+    ensureSocketAndChannelLive(false);
+  };
+  const handleWindowFocus = () => {
+    ensureSocketAndChannelLive(false);
+  };
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityWake);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleNetworkOnline);
+    window.addEventListener('pageshow', handleWindowFocus);
+    window.addEventListener('focus', handleWindowFocus);
+  }
+
+  // Watchdog every 12s while visible: catches silent iPad Safari half-open sockets automatically
+  const watchdogTimer =
+    typeof window !== 'undefined'
+      ? window.setInterval(() => {
+          if (closed || !currentGroupId) return;
+          if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+          if (!client.isConnected() || !roomSubscribed || roomChannel?.state !== 'joined') {
+            ensureSocketAndChannelLive(false);
+          }
+        }, 12000)
+      : null;
+
   return {
     joinRoom(groupId, subjectId, subjectName) {
       const groupChanged = currentGroupId !== groupId;
@@ -3174,15 +3309,16 @@ export function createSupabaseRealtimeConnection(
         currentActiveNodeId = null;
         currentAction = 'viewing';
         if (!groupId) {
-          teardownChannels();
+          subscribeGeneration += 1;
+          void teardownChannels();
           onEvent({ type: 'CONNECTED' });
         } else {
-          subscribeToGroup(groupId);
+          void subscribeToGroup(groupId);
         }
       } else if (groupId) {
         currentActiveNodeId = null;
         currentAction = 'viewing';
-        scheduleTrackSelfPresence(true);
+        scheduleTrackSelfPresence(true, false);
       }
     },
     sendCursor(groupId, subjectId, x, y, activity) {
@@ -3215,11 +3351,25 @@ export function createSupabaseRealtimeConnection(
     },
     sendPeerActivity(groupId, subjectId, activity) {
       if (currentGroupId !== groupId) return;
-      if (subjectId !== undefined) currentSubjectId = subjectId;
-      if (activity.subjectName !== undefined) currentSubjectName = activity.subjectName;
-      if (activity.activeNodeId !== undefined) currentActiveNodeId = activity.activeNodeId;
-      if (activity.action !== undefined) currentAction = activity.action;
-      scheduleTrackSelfPresence(false);
+      const nextSubjectId = subjectId !== undefined ? subjectId : currentSubjectId;
+      const nextSubjectName =
+        activity.subjectName !== undefined ? activity.subjectName : currentSubjectName;
+      const nextActiveNodeId =
+        activity.activeNodeId !== undefined ? activity.activeNodeId : currentActiveNodeId;
+      const nextAction = activity.action !== undefined ? activity.action : currentAction;
+      if (
+        nextSubjectId === currentSubjectId &&
+        nextSubjectName === currentSubjectName &&
+        nextActiveNodeId === currentActiveNodeId &&
+        nextAction === currentAction
+      ) {
+        return;
+      }
+      currentSubjectId = nextSubjectId;
+      currentSubjectName = nextSubjectName;
+      currentActiveNodeId = nextActiveNodeId;
+      currentAction = nextAction;
+      scheduleTrackSelfPresence(false, false);
     },
     sendLiveDelta(groupId, subjectId, delta) {
       if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
@@ -3303,23 +3453,31 @@ export function createSupabaseRealtimeConnection(
       currentToken = nextToken;
       void client.setAuth(nextToken);
     },
+    ensureConnected() {
+      ensureSocketAndChannelLive(false);
+    },
     reconnect() {
       if (closed) return;
-      const gid = currentGroupId;
-      teardownChannels();
       onEvent({ type: 'CONNECTING' });
-      void client.disconnect().finally(() => {
-        if (closed) return;
-        client.connect();
-        if (gid) {
-          subscribeToGroup(gid);
-        }
-      });
+      ensureSocketAndChannelLive(true);
     },
     close() {
       closed = true;
-      teardownChannels();
-      void client.disconnect().catch(() => undefined);
+      subscribeGeneration += 1;
+      if (watchdogTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(watchdogTimer);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityWake);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleNetworkOnline);
+        window.removeEventListener('pageshow', handleWindowFocus);
+        window.removeEventListener('focus', handleWindowFocus);
+      }
+      void teardownChannels().finally(() => {
+        void client.disconnect().catch(() => undefined);
+      });
     },
   };
 }

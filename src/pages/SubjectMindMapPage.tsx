@@ -1056,8 +1056,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
       setSelectedRelationId(null);
       setSelectedImageId(null);
+      const selectedTarget = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (selectedTarget && onCursorMove) {
+        onCursorMove(subject.id, selectedTarget.x, selectedTarget.y, {
+          activeNodeId: nodeId,
+          action: 'selecting',
+        });
+      }
     },
-    [editingNodeId, editingRelationId, flushActiveInlineEditor],
+    [editingNodeId, editingRelationId, flushActiveInlineEditor, onCursorMove, subject.id],
   );
 
   const handleStartEditNode = useCallback(
@@ -1957,6 +1964,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     setEditingRelationId(null);
     setSelectedImageId(null);
     setIsAutoFocusingCamera(false);
+
+    if (onCursorMove) {
+      const tapPt = clientToWorld(e.clientX, e.clientY);
+      lastCursorEmitRef.current = performance.now();
+      onCursorMove(subject.id, tapPt.x, tapPt.y, { activeNodeId: null, action: 'viewing' });
+    }
 
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsPanning(true);

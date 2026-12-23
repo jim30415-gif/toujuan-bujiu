@@ -315,6 +315,9 @@ export function useRealtimeSync() {
   const [remoteLiveStrokes, setRemoteLiveStrokes] = useState<readonly RemoteLiveStroke[]>([]);
   const [onlineMembers, setOnlineMembers] = useState<readonly CollaboratorPresence[]>([]);
 
+  const onlineMembersRef = useRef<readonly CollaboratorPresence[]>(onlineMembers);
+  onlineMembersRef.current = onlineMembers;
+
   const workspaceRef = useRef<AppWorkspaceState>(workspace);
   workspaceRef.current = workspace;
 
@@ -449,10 +452,19 @@ export function useRealtimeSync() {
   const flushCursorsState = useCallback(() => {
     const now = Date.now();
     const room = activeRoomRef.current;
+    const activePresenceList = onlineMembersRef.current;
     let changed = false;
     for (const [key, cursor] of remoteCursorMapRef.current.entries()) {
+      const stillPresentHere = activePresenceList.some(
+        (m) =>
+          (cursor.clientId ? m.clientId === cursor.clientId : m.id === cursor.userId) &&
+          (!m.activeSubjectId || m.activeSubjectId === cursor.subjectId),
+      );
+      // Touch/iPad peers do not emit mouse-hover pointermove events when reading;
+      // keep their last cursor visible as long as Presence confirms they are still online here.
+      const maxIdleMs = stillPresentHere ? 180000 : 20000;
       if (
-        now - cursor.updatedAt > 15000 ||
+        now - cursor.updatedAt > maxIdleMs ||
         (room.subjectId && cursor.subjectId !== room.subjectId)
       ) {
         remoteCursorMapRef.current.delete(key);
@@ -874,6 +886,7 @@ export function useRealtimeSync() {
         const peersOnly = event.members.filter((m) =>
           m.clientId ? m.clientId !== selfClientId : m.id !== selfId,
         );
+        onlineMembersRef.current = event.members;
         setOnlineMembers(event.members);
         patchWorkspace((prev) => ({
           ...prev,
@@ -3295,9 +3308,11 @@ export function useRealtimeSync() {
             );
           }
 
-          // 2. Reconnect Realtime socket if degraded
+          // 2. Verify live Realtime socket & Presence health (or reconnect if degraded)
           if (cloud.realtimeStatus !== 'connected') {
             realtimeConnRef.current?.reconnect?.();
+          } else {
+            realtimeConnRef.current?.ensureConnected?.();
           }
 
           // 3. Pull the freshest subject & group state from Supabase
