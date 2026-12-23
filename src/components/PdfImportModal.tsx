@@ -118,13 +118,25 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
   }, [previewMap]);
 
   const processPdfFile = async (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      setErrorMsg('請上傳副檔名為 .pdf 的講義或文獻檔案。');
+    const lowerName = file.name.toLowerCase();
+    const isPdf = lowerName.endsWith('.pdf') || file.type === 'application/pdf';
+    const isJson = lowerName.endsWith('.json') || file.type === 'application/json';
+    const isHtml =
+      lowerName.endsWith('.html') ||
+      lowerName.endsWith('.htm') ||
+      lowerName.endsWith('.xhtml') ||
+      file.type === 'text/html';
+
+    if (!isPdf && !isJson && !isHtml) {
+      setErrorMsg('請上傳 .pdf、.json 或 .html / .htm 檔案。');
       return;
     }
     setErrorMsg('');
-    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-    setSourceLabel(`${file.name} (${sizeMb} MB)`);
+    const sizeLabel =
+      file.size >= 1024 * 1024
+        ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+    setSourceLabel(`${file.name} (${sizeLabel})`);
     try {
       const outcome = await onImportFile(file);
       setPreviewOutcome(outcome);
@@ -132,7 +144,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
       const message =
         err instanceof Error
           ? err.message
-          : '解析 PDF 檔案時發生問題，請確認檔案未加密或檢查 AI API 設定。';
+          : '解析檔案時發生問題，請確認檔案格式正確。';
       setErrorMsg(message);
     }
   };
@@ -374,7 +386,9 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                       <div>
                         <span
                           className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] tracking-wide font-medium border ${
-                            previewOutcome.source === 'gemini-ai'
+                            previewOutcome.source === 'gemini-ai' ||
+                            previewOutcome.source === 'local-json' ||
+                            previewOutcome.source === 'local-html'
                               ? 'bg-sageFill dark:bg-sageStroke/20 border-sageStroke/35 text-sageStroke dark:text-highlight-celadon'
                               : previewOutcome.source === 'local-pdfjs'
                                 ? 'bg-blueFill dark:bg-blueStroke/20 border-blueStroke/35 text-blueStroke dark:text-mineral-cyan-soft'
@@ -385,9 +399,13 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                             ? previewOutcome.notice
                             : previewOutcome.source === 'gemini-ai'
                               ? `AI 解析完成${previewOutcome.model ? `（${previewOutcome.model}）` : ''}`
-                              : previewOutcome.source === 'local-pdfjs'
-                                ? '本機 PDF 文字結構解析（設定 AI API 可升級多模態 AI 解析）'
-                                : '內建範例文件大綱'}
+                              : previewOutcome.source === 'local-json'
+                                ? '本機 JSON 直接匯入（免 AI）'
+                                : previewOutcome.source === 'local-html'
+                                  ? '本機 HTML 結構直接匯入（免 AI）'
+                                  : previewOutcome.source === 'local-pdfjs'
+                                    ? '本機 PDF 文字結構解析（設定 AI API 可升級多模態 AI 解析）'
+                                    : '內建範例文件大綱'}
                         </span>
                         <h3 className="text-lg font-bold text-ink dark:text-ink-paper-light mt-1.5">
                           {outlinePreview.root.text}
@@ -493,7 +511,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept=".pdf,application/pdf"
+                      accept=".pdf,.json,.html,.htm,application/pdf,application/json,text/html"
                       onChange={handleFileChange}
                       className="hidden"
                     />
@@ -507,12 +525,13 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                           onClick={() => fileInputRef.current?.click()}
                           className="px-4 py-1.5 rounded-full bg-ink text-surface dark:bg-rootStroke dark:text-night-ink text-sm font-semibold hover:opacity-90 transition-opacity duration-150 tactile-press"
                         >
-                          {copy.uploadCta}
+                          選擇 PDF / JSON / HTML 檔案
                         </button>
                         <p className="text-xs text-muted dark:text-ink-mist leading-relaxed">
+                          JSON / HTML 檔案免 AI API，本機直接解析生成心智圖；
                           {aiReady
-                            ? '支援最高 150 MB PDF（Gemini ≤50 MB 原生多模態直讀；超大檔自動擷取全文或掃描頁送交 AI）'
-                            : '支援拖曳最高 150 MB 本機 PDF 講義、論文或筆記檔案至此'}
+                            ? ' PDF 支援 AI 解析（最高 150 MB）'
+                            : ' PDF 支援本機文字解析或設定 AI API 解析'}
                         </p>
                       </div>
                     </div>

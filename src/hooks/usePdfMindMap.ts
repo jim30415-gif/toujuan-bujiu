@@ -25,6 +25,10 @@ import {
   LIGHT_SURFACE_INK,
   normalizeHexColor,
 } from '../utils/colorUtils';
+import {
+  parseHtmlToMindMap,
+  parseJsonToMindMap,
+} from '../utils/structuredMindMapImport';
 
 export interface PdfImportOptions {
   readonly serverUrl?: string;
@@ -38,7 +42,7 @@ export interface PdfImportOptions {
 
 export interface PdfImportOutcome {
   readonly mindMap: SubjectMindMap;
-  readonly source: 'gemini-ai' | 'local-pdfjs' | 'sample';
+  readonly source: 'gemini-ai' | 'local-pdfjs' | 'local-json' | 'local-html' | 'sample';
   readonly model?: string;
   readonly notice?: string;
 }
@@ -617,10 +621,45 @@ export function usePdfMindMap() {
   const importPdfFileToMindMap = useCallback(
     async (file: File, options?: PdfImportOptions): Promise<PdfImportOutcome> => {
       setIsImporting(true);
-      setImportProgress('正在讀取 PDF 檔案⋯');
+      const lowerName = file.name.toLowerCase();
+      const isJsonFile =
+        lowerName.endsWith('.json') || file.type === 'application/json';
+      const isHtmlFile =
+        lowerName.endsWith('.html') ||
+        lowerName.endsWith('.htm') ||
+        lowerName.endsWith('.xhtml') ||
+        file.type === 'text/html';
+
+      setImportProgress(
+        isJsonFile
+          ? '正在解析 JSON 心智圖結構⋯'
+          : isHtmlFile
+            ? '正在解析 HTML 階層結構⋯'
+            : '正在讀取 PDF 檔案⋯',
+      );
       const reportProgress = (status: string) => setImportProgress(status);
 
       try {
+        if (isJsonFile) {
+          const text = await file.text();
+          const parsed = parseJsonToMindMap(text, file.name);
+          return {
+            mindMap: parsed.mindMap,
+            source: 'local-json',
+            notice: parsed.notice,
+          };
+        }
+
+        if (isHtmlFile) {
+          const text = await file.text();
+          const parsed = parseHtmlToMindMap(text, file.name);
+          return {
+            mindMap: parsed.mindMap,
+            source: 'local-html',
+            notice: parsed.notice,
+          };
+        }
+
         if (file.size > MAX_PDF_UPLOAD_BYTES) {
           throw new Error(
             'PDF 檔案超過 150 MB 瀏覽器處理上限，建議拆分章節後再上傳進行 AI 解析。',
