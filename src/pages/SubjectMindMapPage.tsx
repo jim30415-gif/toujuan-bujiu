@@ -481,12 +481,36 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     originPanY: number;
   } | null>(null);
 
+  // Stylus-only drawing mode (default ON: prevents palm marks/breaks on iPad; desktop mouse still works; 1-tap toggle for finger drawing)
+  const [stylusOnly, setStylusOnly] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('nodes_stylus_only_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleStylusOnly = useCallback(() => {
+    setStylusOnly((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('nodes_stylus_only_v1', next ? '1' : '0');
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
   // Two-finger pinch-to-zoom pointer tracker for touch devices (with palm rejection & stale pruning)
   const activePointersRef = useRef<
     Map<number, { x: number; y: number; pointerType: string; ts: number }>
   >(new Map());
   const activeStrokePointerIdRef = useRef<number | null>(null);
   const activeStrokeMetaRef = useRef<{ pointerType: string; startedAt: number } | null>(null);
+  const activeEraserPointerIdRef = useRef<number | null>(null);
+  const activeEraserMetaRef = useRef<string | null>(null);
+  const lastPenActivityTsRef = useRef<number>(0);
   const pinchStateRef = useRef<{
     startDist: number;
     startZoom: number;
@@ -1929,12 +1953,28 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   // Canvas-level pointer handlers (Pan, Marquee Box Select, Pinch-to-Zoom, Brush, Highlighter, Eraser)
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const nowPerf = performance.now();
+    const isDrawingTool =
+      activeTool === 'brush' || activeTool === 'highlighter' || activeTool === 'eraser';
 
-    // Ignore accidental palm touches while actively drawing with Apple Pencil / stylus
+    if (e.pointerType === 'pen') {
+      lastPenActivityTsRef.current = nowPerf;
+    }
+
+    // Hard palm rejection: ignore ALL touch contacts while Apple Pencil / stylus is actively drawing or erasing
     if (
-      activeStrokeRef.current &&
-      activeStrokeMetaRef.current?.pointerType === 'pen' &&
-      e.pointerType === 'touch'
+      e.pointerType === 'touch' &&
+      ((activeStrokeRef.current && activeStrokeMetaRef.current?.pointerType === 'pen') ||
+        (isErasingRef.current && activeEraserMetaRef.current === 'pen'))
+    ) {
+      return;
+    }
+
+    // In stylus-only drawing mode, ignore accidental resting-palm touches right after pen activity (< 380ms)
+    if (
+      isDrawingTool &&
+      stylusOnly &&
+      e.pointerType === 'touch' &&
+      nowPerf - lastPenActivityTsRef.current < 380
     ) {
       return;
     }
@@ -1950,14 +1990,17 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
     }
 
-    activePointersRef.current.set(e.pointerId, {
-      x: e.clientX,
-      y: e.clientY,
-      pointerType: e.pointerType,
-      ts: nowPerf,
-    });
+    // Never register pen pointers in touch pinch tracker; only track touch/mouse
+    if (e.pointerType !== 'pen') {
+      activePointersRef.current.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY,
+        pointerType: e.pointerType,
+        ts: nowPerf,
+      });
+    }
 
-    // Start 2-finger touch pinch-zoom ONLY when 2 touch pointers are active
+    // Start 2-finger touch pinch-zoom ONLY when 2 touch pointers are active and NO pen stroke is active
     const touchPointers = Array.from(activePointersRef.current.values()).filter(
       (p) => p.pointerType === 'touch',
     );
@@ -1973,7 +2016,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       marqueeGestureRef.current = null;
       setMarqueeRect(null);
       setIsPanning(false);
-      if (activeStrokeRef.current) {
+      if (activeStrokeRef.current && activeStrokeMetaRef.current?.pointerType !== 'pen') {
         const inProgress = activeStrokeRef.current;
         const meta = activeStrokeMetaRef.current;
         activeStrokeRef.current = null;
@@ -2004,8 +2047,29 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     if (e.button !== 0 && e.button !== 1 && e.pointerType === 'mouse') return;
 
-    // Drawing modes: brush / highlighter
-    if (activeTool === 'brush' || activeTool === 'highlighter') {
+    const canUseDrawingTool = !stylusOnly || e.pointerType !== 'touch';
+
+    // Drawing modes: brush / highlighter (when stylusOnly is ON, touch falls through to smooth canvas pan!)
+    if ((activeTool === 'brush' || activeTool === 'highlighter') && canUseDrawingTool) {
+      if (e.pointerType === 'pen') {
+        // Prevent iPadOS Safari Scribble / selection callout from issuing pointercancel mid-stroke
+        e.preventDefault();
+        // Cancel any lingering palm pan/pinch so Apple Pencil starts immediately
+        panGestureRef.current = null;
+        pinchStateRef.current = null;
+        setIsPanning(false);
+        // Even if finger drawing was enabled, discard a fresh (<220ms) accidental palm stroke when pen lands
+        if (
+          activeStrokeRef.current &&
+          activeStrokeMetaRef.current?.pointerType === 'touch' &&
+          nowPerf - activeStrokeMetaRef.current.startedAt < 220
+        ) {
+          activeStrokeRef.current = null;
+          activeStrokePointerIdRef.current = null;
+          activeStrokeMetaRef.current = null;
+        }
+      }
+
       // If a stroke is already in progress from another pointer, ignore secondary noise
       if (
         activeStrokeRef.current &&
@@ -2037,8 +2101,21 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Eraser mode
-    if (activeTool === 'eraser') {
+    // Eraser mode (respects stylusOnly so fingers pan smoothly while Apple Pencil erases)
+    if (activeTool === 'eraser' && canUseDrawingTool) {
+      if (e.pointerType === 'pen') {
+        e.preventDefault();
+        panGestureRef.current = null;
+        pinchStateRef.current = null;
+        setIsPanning(false);
+      }
+      if (
+        isErasingRef.current &&
+        activeEraserPointerIdRef.current !== null &&
+        activeEraserPointerIdRef.current !== e.pointerId
+      ) {
+        return;
+      }
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
@@ -2046,6 +2123,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
       dragSnapshotRef.current = mindMapRef.current;
       isErasingRef.current = true;
+      activeEraserPointerIdRef.current = e.pointerId;
+      activeEraserMetaRef.current = e.pointerType;
       erasedDuringGestureRef.current = false;
       const pt = clientToWorld(e.clientX, e.clientY);
       const radius = 18 / cameraRef.current.zoom;
@@ -2087,7 +2166,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Empty canvas click/drag in select or connect mode: flush & save any open editor, deselect & pan
+    // Empty canvas click/drag (including 1-finger touch pan when stylusOnly is ON in drawing mode!)
     flushActiveInlineEditor();
     setSelectedNodeIds([]);
     setEditingNodeId(null);
@@ -2119,6 +2198,19 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const nowPerf = performance.now();
+    if (e.pointerType === 'pen') {
+      lastPenActivityTsRef.current = nowPerf;
+    }
+
+    // Ignore palm movement events while Apple Pencil is actively drawing/erasing
+    if (
+      e.pointerType === 'touch' &&
+      ((activeStrokeRef.current && activeStrokeMetaRef.current?.pointerType === 'pen') ||
+        (isErasingRef.current && activeEraserMetaRef.current === 'pen'))
+    ) {
+      return;
+    }
+
     if (onCursorMove) {
       if (nowPerf - lastCursorEmitRef.current >= CURSOR_THROTTLE_MS) {
         lastCursorEmitRef.current = nowPerf;
@@ -2229,12 +2321,16 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Eraser hover & active sweeping
-    if (activeTool === 'eraser') {
+    // Eraser hover & active sweeping (isolated to eraser pointerId and respecting stylusOnly)
+    if (activeTool === 'eraser' && (!stylusOnly || e.pointerType !== 'touch')) {
       const pt = clientToWorld(e.clientX, e.clientY);
       const radius = 18 / cameraRef.current.zoom;
       setEraserPreview({ x: pt.x, y: pt.y, radius });
-      if (isErasingRef.current) {
+      if (
+        isErasingRef.current &&
+        (activeEraserPointerIdRef.current === null ||
+          activeEraserPointerIdRef.current === e.pointerId)
+      ) {
         eraseAtWorldPoint(pt.x, pt.y);
       }
       return;
@@ -2252,6 +2348,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'pen') {
+      lastPenActivityTsRef.current = performance.now();
+    }
     activePointersRef.current.delete(e.pointerId);
     const remainingTouches = Array.from(activePointersRef.current.values()).filter(
       (p) => p.pointerType === 'touch',
@@ -2298,9 +2397,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Commit eraser undo snapshot if strokes were removed
-    if (isErasingRef.current) {
+    // Commit eraser undo snapshot ONLY when the eraser's own pointer finishes
+    if (
+      isErasingRef.current &&
+      (activeEraserPointerIdRef.current === null ||
+        activeEraserPointerIdRef.current === e.pointerId)
+    ) {
       isErasingRef.current = false;
+      activeEraserPointerIdRef.current = null;
+      activeEraserMetaRef.current = null;
       if (erasedDuringGestureRef.current && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
       }
@@ -2378,6 +2483,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onChangeBrushColor={setBrushColor}
         onChangeBrushSize={setBrushSize}
         onChangeHighlighterColor={setHighlighterColor}
+        stylusOnly={stylusOnly}
+        onToggleStylusOnly={handleToggleStylusOnly}
         onClearStrokes={handleClearStrokes}
         onOpenInsertImage={() => setIsImageModalOpen(true)}
         onExportPdf={() => void handleExportPdf()}

@@ -17,6 +17,7 @@ import {
   LocateFixed,
   MousePointer2,
   PaintBucket,
+  PenTool,
   PlusCircle,
   RefreshCw,
   Sparkles,
@@ -74,6 +75,7 @@ export interface MindMapToolbarProps {
   readonly brushColor: string;
   readonly brushSize: number;
   readonly highlighterColor: string;
+  readonly stylusOnly?: boolean;
   readonly strokeCount: number;
   readonly canUndo: boolean;
   readonly zoom: number;
@@ -92,6 +94,7 @@ export interface MindMapToolbarProps {
   readonly onChangeBrushColor: (hex: string) => void;
   readonly onChangeBrushSize: (size: number) => void;
   readonly onChangeHighlighterColor: (hex: string) => void;
+  readonly onToggleStylusOnly?: () => void;
   readonly onClearStrokes: () => void;
   readonly onOpenInsertImage: () => void;
   readonly onExportPdf: () => void;
@@ -239,6 +242,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   brushColor,
   brushSize,
   highlighterColor,
+  stylusOnly = true,
   strokeCount,
   canUndo,
   zoom,
@@ -257,6 +261,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onChangeBrushColor,
   onChangeBrushSize,
   onChangeHighlighterColor,
+  onToggleStylusOnly,
   onClearStrokes,
   onOpenInsertImage,
   onExportPdf,
@@ -1002,6 +1007,34 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
             <span className="text-xs text-muted dark:text-ink-mist px-1">
               按住並滑過畫筆或螢光筆跡即可局部擦除
             </span>
+          )}
+
+          {onToggleStylusOnly && (
+            <>
+              <span
+                aria-hidden="true"
+                className="w-px h-4 bg-line dark:bg-night-line"
+              />
+              <button
+                type="button"
+                data-stylus-only-toggle="true"
+                aria-pressed={stylusOnly}
+                onClick={onToggleStylusOnly}
+                title={
+                  stylusOnly
+                    ? '目前僅限觸控筆書寫（防手掌誤觸，手指可滑動畫布；電腦滑鼠照常）。點擊可改為允許手指書寫'
+                    : '目前允許手指與觸控筆書寫。點擊開啟「僅觸控筆」徹底防止手掌誤觸'
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border transition-colors duration-150 tactile-press ${
+                  stylusOnly
+                    ? 'bg-sageFill dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon font-semibold'
+                    : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light'
+                }`}
+              >
+                <PenTool className="w-3 h-3" />
+                <span>{stylusOnly ? '僅觸控筆' : '手指可畫'}</span>
+              </button>
+            </>
           )}
 
           {strokeCount > 0 && (
