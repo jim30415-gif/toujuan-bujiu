@@ -20,6 +20,7 @@ import {
 import {
   addBalancedBranchNode,
   addCoreRootNode,
+  collectDescendantIds,
   deleteNodeAndSubtree,
   deleteNodesAndSubtrees,
   estimateNodeBounds,
@@ -279,11 +280,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     readonly activeNodeId: string | null;
     readonly action: PeerActionKind;
   }>({ activeNodeId: null, action: 'viewing' });
+  const [draggingNodeIds, setDraggingNodeIds] = useState<ReadonlySet<string>>(() => new Set());
   const dragSnapshotRef = useRef<SubjectMindMap | null>(null);
   const multiDragRef = useRef<{
     readonly anchorId: string;
     readonly anchorOriginX: number;
     readonly anchorOriginY: number;
+    readonly directlyDraggedIds: ReadonlySet<string>;
     readonly origins: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
   } | null>(null);
   const marqueeGestureRef = useRef<{
@@ -1205,21 +1208,34 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     const anchorNode = current.nodes.find((n) => n.id === nodeId);
     if (!anchorNode) {
       multiDragRef.current = null;
+      setDraggingNodeIds(new Set());
       return;
     }
 
     const activeSelection = selectedNodeIdsRef.current.includes(nodeId)
       ? selectedNodeIdsRef.current
       : [nodeId];
-    const origins = new Map<string, { readonly x: number; readonly y: number }>();
+    const directlyDraggedIds = new Set<string>(activeSelection);
+
+    // Move ALL descendant nodes rigidly together whenever an ancestor node is dragged
+    const movingIds = new Set<string>(activeSelection);
     for (const id of activeSelection) {
-      const found = current.nodes.find((n) => n.id === id);
-      if (found) origins.set(id, { x: found.x, y: found.y });
+      const descendants = collectDescendantIds(current.nodes, id);
+      descendants.forEach((descId) => movingIds.add(descId));
     }
+
+    const origins = new Map<string, { readonly x: number; readonly y: number }>();
+    for (const n of current.nodes) {
+      if (movingIds.has(n.id)) {
+        origins.set(n.id, { x: n.x, y: n.y });
+      }
+    }
+    setDraggingNodeIds(movingIds);
     multiDragRef.current = {
       anchorId: nodeId,
       anchorOriginX: anchorNode.x,
       anchorOriginY: anchorNode.y,
+      directlyDraggedIds,
       origins,
     };
   }, []);
@@ -1280,10 +1296,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     (nodeId: string, moved: boolean) => {
       const multi = multiDragRef.current;
       setDraggingNodeId(null);
+      setDraggingNodeIds(new Set());
       multiDragRef.current = null;
       if (moved && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
-        // Broadcast exact final resting coordinates + commit structural patch & REST save
+        // Broadcast exact final resting coordinates + mark directly dragged anchor(s) as userPositioned
         const currentNodes = mindMapRef.current.nodes;
         const finalUpdates: { readonly id: string; readonly x: number; readonly y: number }[] = [];
         if (multi && multi.anchorId === nodeId && multi.origins.size > 1) {
@@ -1298,7 +1315,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         if (finalUpdates.length > 0) {
           onLiveDelta?.({ kind: 'node-move', updates: finalUpdates });
         }
-        onUpdateMindMap((prev) => prev);
+        const draggedRoots = multi?.directlyDraggedIds ?? new Set<string>([nodeId]);
+        onUpdateMindMap((prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            draggedRoots.has(n.id) && !n.userPositioned ? { ...n, userPositioned: true } : n,
+          ),
+        }));
       }
       dragSnapshotRef.current = null;
     },
@@ -2449,6 +2472,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             const nodeIsDragging =
               draggingNodeId !== null &&
               (draggingNodeId === node.id ||
+                draggingNodeIds.has(node.id) ||
                 (selectedNodeSet.has(draggingNodeId) && nodeIsSelected));
             const canDeleteNode = !(node.isRoot || node.parentId === null) || rootNodeCount > 1;
             const nodeRemotePeers = remotePeersByNodeId.get(node.id);

@@ -85,7 +85,7 @@ export function estimateNodeBounds(node: MindMapNode): NodeBounds {
   };
 }
 
-function collectDescendantIds(nodes: readonly MindMapNode[], rootId: string): Set<string> {
+export function collectDescendantIds(nodes: readonly MindMapNode[], rootId: string): Set<string> {
   const result = new Set<string>();
   const stack = [rootId];
   while (stack.length > 0) {
@@ -597,87 +597,274 @@ export function addCoreRootNode(
   };
 }
 
+interface RelativeSubtreeBounds {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly descendantIds: Set<string>;
+}
+
 /**
- * Computes a collision-free position for a newly created branch node relative to
- * its parent's current coordinates WITHOUT moving any existing nodes on the canvas.
+ * Measures the actual rendered bounding box of a node AND all of its current descendants
+ * relative to the node's own (x, y) center.
  */
-function findNonOverlappingBranchPosition(
-  existingNodes: readonly MindMapNode[],
-  parent: MindMapNode,
-  direction: BranchDirection,
-  newNode: MindMapNode,
-): { readonly x: number; readonly y: number } {
-  const parentBounds = estimateNodeBounds(parent);
-  const newBounds = estimateNodeBounds(newNode);
-  const parentHalfW = parentBounds.width / 2;
-  const parentHalfH = parentBounds.height / 2;
-  const newHalfW = newBounds.width / 2;
-  const newHalfH = newBounds.height / 2;
+function measureRelativeSubtreeBounds(
+  nodes: readonly MindMapNode[],
+  rootNode: MindMapNode,
+): RelativeSubtreeBounds {
+  const descendantIds = collectDescendantIds(nodes, rootNode.id);
+  const rootBounds = estimateNodeBounds(rootNode);
+  let minX = -rootBounds.width / 2;
+  let maxX = rootBounds.width / 2;
+  let minY = -rootBounds.height / 2;
+  let maxY = rootBounds.height / 2;
 
-  const existingBoxes = existingNodes.map((n) => {
-    const b = estimateNodeBounds(n);
-    return {
-      x: n.x,
-      y: n.y,
-      halfW: b.width / 2,
-      halfH: b.height / 2,
-    };
-  });
-
-  const CLEARANCE_X = 24;
-  const CLEARANCE_Y = 22;
-  const isOccupied = (cx: number, cy: number): boolean =>
-    existingBoxes.some(
-      (box) =>
-        Math.abs(box.x - cx) < box.halfW + newHalfW + CLEARANCE_X &&
-        Math.abs(box.y - cy) < box.halfH + newHalfH + CLEARANCE_Y,
-    );
-
-  // Fan symmetrically around parent center: 0, +1, -1, +2, -2, ...
-  const fanIndices: number[] = [0];
-  for (let i = 1; i <= 24; i += 1) {
-    fanIndices.push(i, -i);
+  if (descendantIds.size > 0) {
+    for (const n of nodes) {
+      if (!descendantIds.has(n.id)) continue;
+      const b = estimateNodeBounds(n);
+      const rx = n.x - rootNode.x;
+      const ry = n.y - rootNode.y;
+      minX = Math.min(minX, rx - b.width / 2);
+      maxX = Math.max(maxX, rx + b.width / 2);
+      minY = Math.min(minY, ry - b.height / 2);
+      maxY = Math.max(maxY, ry + b.height / 2);
+    }
   }
 
-  if (direction === 'right' || direction === 'left') {
-    const sign = direction === 'right' ? 1 : -1;
-    const baseX = parent.x + sign * (parentHalfW + DEPTH_GAP + newHalfW);
-    const stepY = Math.max(76, newBounds.height + 28);
-    const stepX = Math.max(180, newBounds.width + DEPTH_GAP);
+  return { minX, maxX, minY, maxY, descendantIds };
+}
 
-    for (let ring = 0; ring < 4; ring += 1) {
-      const candidateX = Math.round(baseX + sign * ring * stepX);
-      for (const idx of fanIndices) {
-        const candidateY = Math.round(parent.y + idx * stepY);
-        if (!isOccupied(candidateX, candidateY)) {
-          return { x: candidateX, y: candidateY };
+/**
+ * Determines whether a direct child was manually dragged away by the user
+ * (either explicitly flagged with `userPositioned` or clearly displaced off its natural axis).
+ */
+function isSiblingManuallyPositioned(
+  sibling: MindMapNode,
+  parent: MindMapNode,
+  direction: BranchDirection,
+  newlyAddedId?: string,
+): boolean {
+  if (sibling.id === newlyAddedId) return false;
+  if (sibling.userPositioned) return true;
+
+  const parentBounds = estimateNodeBounds(parent);
+  const sibBounds = estimateNodeBounds(sibling);
+  const AXIS_TOLERANCE = 78;
+
+  if (direction === 'right') {
+    const expectedX = parent.x + parentBounds.width / 2 + DEPTH_GAP + sibBounds.width / 2;
+    return sibling.x < parent.x + parentBounds.width / 2 + 12 || Math.abs(sibling.x - expectedX) > AXIS_TOLERANCE;
+  }
+  if (direction === 'left') {
+    const expectedX = parent.x - parentBounds.width / 2 - DEPTH_GAP - sibBounds.width / 2;
+    return sibling.x > parent.x - parentBounds.width / 2 - 12 || Math.abs(sibling.x - expectedX) > AXIS_TOLERANCE;
+  }
+  if (direction === 'bottom') {
+    const expectedY = parent.y + parentBounds.height / 2 + DEPTH_GAP + sibBounds.height / 2;
+    return sibling.y < parent.y + parentBounds.height / 2 + 12 || Math.abs(sibling.y - expectedY) > AXIS_TOLERANCE;
+  }
+  const expectedY = parent.y - parentBounds.height / 2 - DEPTH_GAP - sibBounds.height / 2;
+  return sibling.y > parent.y - parentBounds.height / 2 - 12 || Math.abs(sibling.y - expectedY) > AXIS_TOLERANCE;
+}
+
+/**
+ * Evenly fans all auto-positioned direct siblings of `parentId` in `direction` symmetrically
+ * around `parent`'s current coordinates, rigidly moving each sibling's own descendants along
+ * with it, while NEVER moving any user-dragged node or unrelated branch.
+ */
+function spreadAutoSiblingsInDirection(
+  nodes: readonly MindMapNode[],
+  parentId: string,
+  direction: BranchDirection,
+  newlyAddedId?: string,
+): readonly MindMapNode[] {
+  const parent = nodes.find((n) => n.id === parentId);
+  if (!parent) return nodes;
+
+  const sameDirChildren = nodes.filter(
+    (n) => n.parentId === parentId && (n.direction ?? direction) === direction,
+  );
+  if (sameDirChildren.length === 0) return nodes;
+
+  const autoSiblings = sameDirChildren.filter(
+    (sib) => !isSiblingManuallyPositioned(sib, parent, direction, newlyAddedId),
+  );
+  if (autoSiblings.length === 0) return nodes;
+
+  const parentBounds = estimateNodeBounds(parent);
+  const parentHalfW = parentBounds.width / 2;
+  const parentHalfH = parentBounds.height / 2;
+  const isHorizontal = direction === 'right' || direction === 'left';
+
+  // Preserve visual top-to-bottom (or left-to-right) ordering of existing auto-siblings,
+  // with any newly added node placed cleanly at the end of the balanced fan.
+  const orderedAutoSiblings = [...autoSiblings].sort((a, b) => {
+    if (a.id === newlyAddedId) return 1;
+    if (b.id === newlyAddedId) return -1;
+    return isHorizontal ? a.y - b.y : a.x - b.x;
+  });
+
+  const measured = orderedAutoSiblings.map((sib) => ({
+    node: sib,
+    bounds: estimateNodeBounds(sib),
+    subtree: measureRelativeSubtreeBounds(nodes, sib),
+  }));
+
+  // Compute uniform fan spacing using each sibling's true subtree span so level 2+ never overlap
+  const FAN_GAP = isHorizontal ? 26 : 30;
+  const spans = measured.map((m) =>
+    isHorizontal
+      ? Math.max(m.bounds.height, m.subtree.maxY - m.subtree.minY)
+      : Math.max(m.bounds.width, m.subtree.maxX - m.subtree.minX),
+  );
+  const totalSpan =
+    spans.reduce((sum, s) => sum + s, 0) + Math.max(0, measured.length - 1) * FAN_GAP;
+
+  // All node IDs belonging to the auto-siblings we are about to position cleanly
+  const movedGroupIds = new Set<string>();
+  for (const m of measured) {
+    movedGroupIds.add(m.node.id);
+    m.subtree.descendantIds.forEach((d) => movedGroupIds.add(d));
+  }
+
+  // Build obstacle boxes for every OTHER node (user-dragged siblings, unrelated branches, etc.)
+  const obstacleBoxes = nodes
+    .filter((n) => !movedGroupIds.has(n.id))
+    .map((n) => {
+      const b = estimateNodeBounds(n);
+      return {
+        id: n.id,
+        x: n.x,
+        y: n.y,
+        halfW: b.width / 2,
+        halfH: b.height / 2,
+      };
+    });
+
+  // Compute symmetric target (x, y) for each auto-sibling centered on parent
+  const targets = new Map<string, { x: number; y: number }>();
+  let cursor = (isHorizontal ? parent.y : parent.x) - totalSpan / 2;
+
+  for (let i = 0; i < measured.length; i += 1) {
+    const item = measured[i];
+    const span = spans[i];
+    const halfW = item.bounds.width / 2;
+    const halfH = item.bounds.height / 2;
+
+    let targetX: number;
+    let targetY: number;
+
+    if (direction === 'right') {
+      const leftExtent = Math.max(halfW, -item.subtree.minX);
+      targetX = Math.round(parent.x + parentHalfW + DEPTH_GAP + leftExtent);
+      targetY = Math.round(cursor - item.subtree.minY);
+    } else if (direction === 'left') {
+      const rightExtent = Math.max(halfW, item.subtree.maxX);
+      targetX = Math.round(parent.x - parentHalfW - DEPTH_GAP - rightExtent);
+      targetY = Math.round(cursor - item.subtree.minY);
+    } else if (direction === 'bottom') {
+      const topExtent = Math.max(halfH, -item.subtree.minY);
+      targetX = Math.round(cursor - item.subtree.minX);
+      targetY = Math.round(parent.y + parentHalfH + DEPTH_GAP + topExtent);
+    } else {
+      const bottomExtent = Math.max(halfH, item.subtree.maxY);
+      targetX = Math.round(cursor - item.subtree.minX);
+      targetY = Math.round(parent.y - parentHalfH - DEPTH_GAP - bottomExtent);
+    }
+
+    targets.set(item.node.id, { x: targetX, y: targetY });
+    cursor += span + FAN_GAP;
+  }
+
+  // If ONLY the newly added node collides with a user-dragged obstacle parked in this column/row,
+  // gently nudge it along the SAME fan axis (never sideways into a random ring!).
+  if (newlyAddedId && targets.has(newlyAddedId)) {
+    const newItem = measured.find((m) => m.node.id === newlyAddedId);
+    const basePos = targets.get(newlyAddedId)!;
+    if (newItem) {
+      const newHalfW = newItem.bounds.width / 2;
+      const newHalfH = newItem.bounds.height / 2;
+      const PAD_X = 20;
+      const PAD_Y = 18;
+      const hitsObstacle = (cx: number, cy: number): boolean => {
+        for (const box of obstacleBoxes) {
+          if (
+            Math.abs(box.x - cx) < box.halfW + newHalfW + PAD_X &&
+            Math.abs(box.y - cy) < box.halfH + newHalfH + PAD_Y
+          ) {
+            return true;
+          }
+        }
+        for (const other of measured) {
+          if (other.node.id === newlyAddedId) continue;
+          const otherTarget = targets.get(other.node.id)!;
+          if (
+            Math.abs(otherTarget.x - cx) < other.bounds.width / 2 + newHalfW + PAD_X &&
+            Math.abs(otherTarget.y - cy) < other.bounds.height / 2 + newHalfH + PAD_Y
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      if (hitsObstacle(basePos.x, basePos.y)) {
+        const step = isHorizontal
+          ? Math.max(72, newItem.bounds.height + FAN_GAP)
+          : Math.max(180, newItem.bounds.width + FAN_GAP);
+        for (let k = 1; k <= 16; k += 1) {
+          const candA = isHorizontal
+            ? { x: basePos.x, y: Math.round(basePos.y + k * step) }
+            : { x: Math.round(basePos.x + k * step), y: basePos.y };
+          if (!hitsObstacle(candA.x, candA.y)) {
+            targets.set(newlyAddedId, candA);
+            break;
+          }
+          const candB = isHorizontal
+            ? { x: basePos.x, y: Math.round(basePos.y - k * step) }
+            : { x: Math.round(basePos.x - k * step), y: basePos.y };
+          if (!hitsObstacle(candB.x, candB.y)) {
+            targets.set(newlyAddedId, candB);
+            break;
+          }
         }
       }
     }
-    return { x: Math.round(baseX), y: Math.round(parent.y + stepY) };
   }
 
-  const sign = direction === 'bottom' ? 1 : -1;
-  const baseY = parent.y + sign * (parentHalfH + DEPTH_GAP + newHalfH);
-  const stepX = Math.max(188, newBounds.width + 32);
-  const stepY = Math.max(88, newBounds.height + DEPTH_GAP);
-
-  for (let ring = 0; ring < 4; ring += 1) {
-    const candidateY = Math.round(baseY + sign * ring * stepY);
-    for (const idx of fanIndices) {
-      const candidateX = Math.round(parent.x + idx * stepX);
-      if (!isOccupied(candidateX, candidateY)) {
-        return { x: candidateX, y: candidateY };
-      }
-    }
+  // Apply rigid (dx, dy) deltas to each auto-sibling AND all of its descendants
+  const deltaById = new Map<string, { readonly dx: number; readonly dy: number }>();
+  for (const item of measured) {
+    const target = targets.get(item.node.id);
+    if (!target) continue;
+    const dx = target.x - item.node.x;
+    const dy = target.y - item.node.y;
+    if (dx === 0 && dy === 0) continue;
+    deltaById.set(item.node.id, { dx, dy });
+    item.subtree.descendantIds.forEach((descId) => {
+      deltaById.set(descId, { dx, dy });
+    });
   }
-  return { x: Math.round(parent.x + stepX), y: Math.round(baseY) };
+
+  if (deltaById.size === 0) return nodes;
+
+  return nodes.map((n) => {
+    const delta = deltaById.get(n.id);
+    if (!delta) return n;
+    return {
+      ...n,
+      x: Math.round(n.x + delta.dx),
+      y: Math.round(n.y + delta.dy),
+    };
+  });
 }
 
 /**
  * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left').
- * Preserves every existing node's exact position (never snapping user-dragged nodes back)
- * while placing the new node in the nearest balanced, collision-free slot.
+ * Evenly fans auto-positioned siblings around the parent (carrying their subtrees cleanly)
+ * while NEVER snapping back any user-dragged nodes.
  */
 export function addBalancedBranchNode(
   nodes: readonly MindMapNode[],
@@ -706,22 +893,35 @@ export function addBalancedBranchNode(
     ...(nodeColor ? { nodeColor } : {}),
   };
 
+  const withNewNode: readonly MindMapNode[] = [...nodes, draftNode];
+
   if (rebalance) {
-    const withNewNode = [...nodes, draftNode];
     const affectedRootId = findRootNodeId(withNewNode, parentId);
     const nextNodes = rebalanceMindMapTree(withNewNode, affectedRootId);
     return { nextNodes, newNodeId };
   }
 
-  const pos = findNonOverlappingBranchPosition(nodes, parent, direction, draftNode);
-  const placedNode: MindMapNode = {
-    ...draftNode,
-    x: pos.x,
-    y: pos.y,
-  };
+  // 1. Evenly fan this parent's auto-positioned siblings in `direction` around `parent`
+  let nextNodes = spreadAutoSiblingsInDirection(withNewNode, parentId, direction, newNodeId);
+
+  // 2. Walk up through auto-positioned ancestors so expanding level-2/3 subtrees smoothly
+  //    widen their parent sibling spacing without overlapping — stopping immediately at any
+  //    user-dragged node so manually positioned branches never snap back.
+  let currentId: string | null = parentId;
+  let guard = 0;
+  while (currentId && guard < 8) {
+    guard += 1;
+    const currNode = nextNodes.find((n) => n.id === currentId);
+    if (!currNode || !currNode.parentId || !currNode.direction) break;
+    const ancestor = nextNodes.find((n) => n.id === currNode.parentId);
+    if (!ancestor) break;
+    if (isSiblingManuallyPositioned(currNode, ancestor, currNode.direction)) break;
+    nextNodes = spreadAutoSiblingsInDirection(nextNodes, ancestor.id, currNode.direction);
+    currentId = ancestor.id;
+  }
 
   return {
-    nextNodes: [...nodes, placedNode],
+    nextNodes,
     newNodeId,
   };
 }

@@ -50,6 +50,7 @@ export interface MindMapNode {
   readonly isRoot?: boolean;
   readonly width?: number;
   readonly height?: number;
+  readonly userPositioned?: boolean;
   readonly updatedBy?: string;
 }
 
