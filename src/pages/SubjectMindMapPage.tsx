@@ -1950,6 +1950,85 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     ],
   );
 
+  // Batch live stroke React state renders to 1 per animation frame so 120Hz Apple Pencil never stalls Safari
+  const activeStrokeRafRef = useRef<number | null>(null);
+  const scheduleActiveStrokeRender = useCallback(() => {
+    if (activeStrokeRafRef.current !== null) return;
+    activeStrokeRafRef.current = window.requestAnimationFrame(() => {
+      activeStrokeRafRef.current = null;
+      setActiveStroke(activeStrokeRef.current);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (activeStrokeRafRef.current !== null) {
+        window.cancelAnimationFrame(activeStrokeRafRef.current);
+      }
+    };
+  }, []);
+
+  // Native non-passive touchstart/touchmove guard on iPadOS Safari:
+  // `touch-action: none` alone does NOT stop WebKit Scribble / gesture recognizers from firing
+  // `pointercancel` or dropping rapid Apple Pencil `pointerdown` events mid-character.
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const isDrawingTool =
+      activeTool === 'brush' || activeTool === 'highlighter' || activeTool === 'eraser';
+    if (!isDrawingTool) return;
+
+    const blockSafariGesture = (ev: TouchEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest?.('button, input, textarea, select, a, [role="dialog"]')) {
+        return;
+      }
+      if (ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+
+    el.addEventListener('touchstart', blockSafariGesture, { passive: false });
+    el.addEventListener('touchmove', blockSafariGesture, { passive: false });
+    return () => {
+      el.removeEventListener('touchstart', blockSafariGesture);
+      el.removeEventListener('touchmove', blockSafariGesture);
+    };
+  }, [activeTool]);
+
+  const startDrawingStroke = (
+    e: React.PointerEvent<HTMLDivElement>,
+    tool: 'brush' | 'highlighter',
+    nowPerf: number,
+  ) => {
+    if (e.pointerType === 'pen') {
+      e.preventDefault();
+      panGestureRef.current = null;
+      pinchStateRef.current = null;
+      setIsPanning(false);
+    }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari/iPadOS can throw on rapid pen taps; keep drawing cleanly without aborting
+    }
+    const pt = clientToWorld(e.clientX, e.clientY);
+    const stroke: FreehandStroke = {
+      id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      tool,
+      color: tool === 'brush' ? brushColor : highlighterColor,
+      size: tool === 'brush' ? brushSize : 24,
+      points: [pt],
+    };
+    activeStrokeRef.current = stroke;
+    activeStrokePointerIdRef.current = e.pointerId;
+    activeStrokeMetaRef.current = { pointerType: e.pointerType, startedAt: nowPerf };
+    lastStrokeDeltaRef.current = nowPerf;
+    scheduleActiveStrokeRender();
+    onLiveDelta?.({ kind: 'stroke-live', stroke });
+    onCursorMove?.(subject.id, pt.x, pt.y, { activeNodeId: null, action: 'drawing' });
+  };
+
   // Canvas-level pointer handlers (Pan, Marquee Box Select, Pinch-to-Zoom, Brush, Highlighter, Eraser)
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const nowPerf = performance.now();
@@ -1969,12 +2048,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // In stylus-only drawing mode, ignore accidental resting-palm touches right after pen activity (< 380ms)
+    // In stylus-only drawing mode, ignore accidental resting-palm touches right after pen activity (< 420ms)
     if (
       isDrawingTool &&
       stylusOnly &&
       e.pointerType === 'touch' &&
-      nowPerf - lastPenActivityTsRef.current < 380
+      nowPerf - lastPenActivityTsRef.current < 420
     ) {
       return;
     }
@@ -2052,52 +2131,37 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     // Drawing modes: brush / highlighter (when stylusOnly is ON, touch falls through to smooth canvas pan!)
     if ((activeTool === 'brush' || activeTool === 'highlighter') && canUseDrawingTool) {
       if (e.pointerType === 'pen') {
-        // Prevent iPadOS Safari Scribble / selection callout from issuing pointercancel mid-stroke
-        e.preventDefault();
-        // Cancel any lingering palm pan/pinch so Apple Pencil starts immediately
-        panGestureRef.current = null;
-        pinchStateRef.current = null;
-        setIsPanning(false);
-        // Even if finger drawing was enabled, discard a fresh (<220ms) accidental palm stroke when pen lands
+        // If a previous stroke from a different pointer wasn't closed (e.g., missed pointerup on iPadOS),
+        // commit it cleanly if it was a real pen stroke, or discard if it was a tiny accidental palm touch.
         if (
           activeStrokeRef.current &&
-          activeStrokeMetaRef.current?.pointerType === 'touch' &&
-          nowPerf - activeStrokeMetaRef.current.startedAt < 220
+          activeStrokePointerIdRef.current !== null &&
+          activeStrokePointerIdRef.current !== e.pointerId
         ) {
+          const prevStroke = activeStrokeRef.current;
+          const prevMeta = activeStrokeMetaRef.current;
           activeStrokeRef.current = null;
           activeStrokePointerIdRef.current = null;
           activeStrokeMetaRef.current = null;
+          const isAccidentalPalm =
+            prevMeta?.pointerType === 'touch' && nowPerf - prevMeta.startedAt < 240;
+          if (!isAccidentalPalm && prevStroke.points.length >= 1) {
+            commitWithUndo((prev) => ({
+              ...prev,
+              strokes: [...prev.strokes, prevStroke],
+            }));
+          }
         }
-      }
-
-      // If a stroke is already in progress from another pointer, ignore secondary noise
-      if (
+      } else if (
         activeStrokeRef.current &&
         activeStrokePointerIdRef.current !== null &&
         activeStrokePointerIdRef.current !== e.pointerId
       ) {
+        // Ignore secondary non-pen noise while a stroke is already active
         return;
       }
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // Safari/iPadOS can throw on rapid pen taps; keep drawing cleanly without aborting
-      }
-      const pt = clientToWorld(e.clientX, e.clientY);
-      const stroke: FreehandStroke = {
-        id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        tool: activeTool,
-        color: activeTool === 'brush' ? brushColor : highlighterColor,
-        size: activeTool === 'brush' ? brushSize : 24,
-        points: [pt],
-      };
-      activeStrokeRef.current = stroke;
-      activeStrokePointerIdRef.current = e.pointerId;
-      activeStrokeMetaRef.current = { pointerType: e.pointerType, startedAt: nowPerf };
-      lastStrokeDeltaRef.current = nowPerf;
-      setActiveStroke(stroke);
-      onLiveDelta?.({ kind: 'stroke-live', stroke });
-      onCursorMove?.(subject.id, pt.x, pt.y, { activeNodeId: null, action: 'drawing' });
+
+      startDrawingStroke(e, activeTool, nowPerf);
       return;
     }
 
@@ -2211,6 +2275,18 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
+    // iPadOS Safari recovery: if Safari swallowed a rapid Apple Pencil `pointerdown`
+    // and delivered `pointermove` while pen tip is pressed (`buttons & 1` or `pressure > 0`),
+    // start the stroke immediately instead of dropping the entire stroke!
+    if (
+      (activeTool === 'brush' || activeTool === 'highlighter') &&
+      !activeStrokeRef.current &&
+      e.pointerType === 'pen' &&
+      ((e.buttons & 1) === 1 || e.pressure > 0)
+    ) {
+      startDrawingStroke(e, activeTool, nowPerf);
+    }
+
     if (onCursorMove) {
       if (nowPerf - lastCursorEmitRef.current >= CURSOR_THROTTLE_MS) {
         lastCursorEmitRef.current = nowPerf;
@@ -2295,23 +2371,39 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Brush / Highlighter live stroke tracking (strictly bound to stroke pointerId so palm moves never corrupt it)
+    // Brush / Highlighter live stroke tracking with high-frequency getCoalescedEvents + rAF render batching
     if (
       activeStrokeRef.current &&
       (activeStrokePointerIdRef.current === null ||
         activeStrokePointerIdRef.current === e.pointerId)
     ) {
-      const pt = clientToWorld(e.clientX, e.clientY);
-      const prevPts = activeStrokeRef.current.points;
-      const last = prevPts[prevPts.length - 1];
-      const minStep = 2 / cameraRef.current.zoom;
-      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minStep) {
+      const nativeEv = e.nativeEvent as PointerEvent;
+      const coalesced =
+        typeof nativeEv.getCoalescedEvents === 'function'
+          ? nativeEv.getCoalescedEvents()
+          : null;
+      const samples = coalesced && coalesced.length > 0 ? coalesced : [nativeEv];
+      const minStep = 0.85 / cameraRef.current.zoom;
+      const currentPts = activeStrokeRef.current.points;
+      let appended: StrokePoint[] | null = null;
+      let last = currentPts[currentPts.length - 1];
+
+      for (const sample of samples) {
+        const pt = clientToWorld(sample.clientX, sample.clientY);
+        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minStep) {
+          if (!appended) appended = [...currentPts];
+          appended.push(pt);
+          last = pt;
+        }
+      }
+
+      if (appended) {
         const nextStroke: FreehandStroke = {
           ...activeStrokeRef.current,
-          points: [...prevPts, pt],
+          points: appended,
         };
         activeStrokeRef.current = nextStroke;
-        setActiveStroke(nextStroke);
+        scheduleActiveStrokeRender();
 
         if (nowPerf - lastStrokeDeltaRef.current >= LIVE_STROKE_THROTTLE_MS) {
           lastStrokeDeltaRef.current = nowPerf;
@@ -2384,7 +2476,22 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       (activeStrokePointerIdRef.current === null ||
         activeStrokePointerIdRef.current === e.pointerId)
     ) {
-      const finished = activeStrokeRef.current;
+      let finished = activeStrokeRef.current;
+      // Append final lift-off coordinate so rapid short strokes / Chinese dots are never truncated
+      if (e.type !== 'pointercancel') {
+        const endPt = clientToWorld(e.clientX, e.clientY);
+        const last = finished.points[finished.points.length - 1];
+        if (!last || Math.hypot(endPt.x - last.x, endPt.y - last.y) >= 0.4 / cameraRef.current.zoom) {
+          finished = {
+            ...finished,
+            points: [...finished.points, endPt],
+          };
+        }
+      }
+      if (activeStrokeRafRef.current !== null) {
+        window.cancelAnimationFrame(activeStrokeRafRef.current);
+        activeStrokeRafRef.current = null;
+      }
       activeStrokeRef.current = null;
       activeStrokePointerIdRef.current = null;
       activeStrokeMetaRef.current = null;
@@ -2511,6 +2618,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         }}
         style={{
           touchAction: 'none',
+          WebkitUserSelect: 'none',
+          WebkitTouchCallout: 'none',
           backgroundImage:
             'radial-gradient(circle, var(--nodes-border-strong) 1.15px, transparent 1.15px)',
           backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
