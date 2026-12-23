@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { ArrowRight, Pause, Play, Plus, RefreshCw, X } from 'lucide-react';
+import { ArrowRight, BookOpen, Pause, Play, Plus, RefreshCw, X } from 'lucide-react';
 import CloudSyncWidget, { type CloudSyncWidgetProps } from '../components/CloudSyncWidget';
 import { NodesLogoMark } from '../components/NodesIcons';
+import UserGuideModal, { type GuideTabKey } from '../components/UserGuideModal';
 import { GROUP_THEME_COLORS } from '../data/mockData';
 import type { JoinGroupResult } from '../hooks/useRealtimeSync';
 import type {
@@ -179,6 +180,10 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
   const [newGroupName, setNewGroupName] = useState('');
   const [generatedCode, setGeneratedCode] = useState(generateNodesRoomCode);
   const [selectedColor, setSelectedColor] = useState<string>(GROUP_THEME_COLORS[0].hex);
+
+  // User guide modal state
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideTab, setGuideTab] = useState<GuideTabKey>('cloud');
 
   // Background demo stage zoom & play/pause state
   const [bgZoom, setBgZoom] = useState(100);
@@ -899,6 +904,18 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
           <span className="font-semibold tracking-tight text-[16px] text-ink dark:text-ink-paper-light">
             Nodes
           </span>
+          <button
+            type="button"
+            data-lobby-guide-btn="true"
+            onClick={() => {
+              setGuideTab('cloud');
+              setGuideOpen(true);
+            }}
+            className="ml-1 inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-surface/90 dark:bg-night-slate/90 backdrop-blur-md border border-line dark:border-night-line text-[12.5px] font-medium text-ink-soft dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer tactile-press"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-gold-deep dark:text-gold-radiant" />
+            <span>使用說明</span>
+          </button>
         </div>
 
         <div className="pointer-events-auto">
@@ -1103,6 +1120,55 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
             >
               <Plus className="w-4 h-4 stroke-[2.2]" />
               <span>新增群組</span>
+            </button>
+          </div>
+
+          {/* Quick-access User Guide Bar */}
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+            <button
+              type="button"
+              data-lobby-guide-quick="cloud"
+              onClick={() => {
+                setGuideTab('cloud');
+                setGuideOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface/90 dark:bg-night-slate/90 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-gold-deep dark:text-gold-radiant" />
+              <span>使用說明：登入雲端</span>
+            </button>
+            <button
+              type="button"
+              data-lobby-guide-quick="collab"
+              onClick={() => {
+                setGuideTab('collab');
+                setGuideOpen(true);
+              }}
+              className="px-2.5 py-1.5 rounded-full bg-surface/85 dark:bg-night-slate/85 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
+            >
+              Supabase 共編
+            </button>
+            <button
+              type="button"
+              data-lobby-guide-quick="ai"
+              onClick={() => {
+                setGuideTab('ai');
+                setGuideOpen(true);
+              }}
+              className="px-2.5 py-1.5 rounded-full bg-surface/85 dark:bg-night-slate/85 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
+            >
+              AI API 導入
+            </button>
+            <button
+              type="button"
+              data-lobby-guide-quick="basics"
+              onClick={() => {
+                setGuideTab('basics');
+                setGuideOpen(true);
+              }}
+              className="px-2.5 py-1.5 rounded-full bg-surface/85 dark:bg-night-slate/85 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
+            >
+              功能介紹
             </button>
           </div>
         </div>
@@ -1334,6 +1400,12 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
           </motion.div>
         )}
       </AnimatePresence>
+      {/* User Guide Modal */}
+      <UserGuideModal
+        isOpen={guideOpen}
+        initialTab={guideTab}
+        onClose={() => setGuideOpen(false)}
+      />
     </div>
   );
 };
