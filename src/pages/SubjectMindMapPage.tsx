@@ -910,9 +910,42 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable);
-      if (isTextInput) return;
-
       const keyLower = e.key.toLowerCase();
+      const inDialog = Boolean(target?.closest?.('[role="dialog"]'));
+
+      // Ctrl/Cmd + D: add a child node after the current node
+      // Ctrl/Cmd + S: add a sibling child node on the current node's parent
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (keyLower === 'd' || keyLower === 's') &&
+        !inDialog &&
+        (!isTextInput || Boolean(editingNodeId))
+      ) {
+        e.preventDefault();
+        const nodes = mindMapRef.current.nodes;
+        const anchorId =
+          editingNodeId ??
+          selectedNodeIdsRef.current[selectedNodeIdsRef.current.length - 1] ??
+          nodes.find((n) => n.isRoot || n.parentId === null)?.id ??
+          nodes[0]?.id ??
+          null;
+        const anchorNode = anchorId ? nodes.find((n) => n.id === anchorId) : null;
+        if (!anchorNode) return;
+
+        const dir: BranchDirection = anchorNode.direction ?? 'right';
+        if (keyLower === 'd') {
+          handleAddBranchRef.current(anchorNode.id, dir);
+        } else if (anchorNode.parentId) {
+          handleAddBranchRef.current(anchorNode.parentId, dir);
+        } else {
+          showToast('目前為核心節點，沒有前一層父節點；按 Ctrl+D 可在後方新增子節點');
+        }
+        return;
+      }
+
+      if (isTextInput) return;
 
       if ((e.metaKey || e.ctrlKey) && keyLower === 'z') {
         e.preventDefault();
@@ -1011,6 +1044,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     handleUndo,
     selectedImageId,
     selectedRelationId,
+    showToast,
   ]);
 
   const selectedNode = useMemo(
@@ -1190,6 +1224,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     },
     [commitWithUndo, defaultNodeColor, defaultTextColor, flushActiveInlineEditor],
   );
+  const handleAddBranchRef = useRef(handleAddBranch);
+  handleAddBranchRef.current = handleAddBranch;
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {

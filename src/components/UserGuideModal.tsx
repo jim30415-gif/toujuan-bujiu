@@ -69,7 +69,7 @@ const CloudGuideIllustration: React.FC = () => (
     viewBox="0 0 760 250"
     className="w-full h-auto rounded-xl border border-line dark:border-night-line bg-paper dark:bg-night-ink"
     role="img"
-    aria-label="登入雲端備份流程圖解：點擊右上角雲朵、授權 Google 雲端硬碟、建立 Nodes 專屬備份資料夾"
+    aria-label="登入雲端備份流程圖解：點擊右上角登入按鈕、授權 Google 雲端硬碟、建立 Nodes 專屬備份資料夾"
   >
     <defs>
       <pattern id="guide-dots-cloud" width="18" height="18" patternUnits="userSpaceOnUse">
@@ -82,12 +82,12 @@ const CloudGuideIllustration: React.FC = () => (
 
     <rect width="760" height="250" fill="url(#guide-dots-cloud)" />
 
-    {/* Step 1: Homepage Header Cloud Pill */}
+    {/* Step 1: Homepage Header Login Button */}
     <g transform="translate(22, 24)">
       <rect x="0" y="0" width="210" height="202" rx="14" fill="#FFFDF9" stroke="#D8D0C4" strokeWidth="1.5" />
       <rect x="12" y="12" width="54" height="20" rx="10" fill="#E6F2EC" />
       <text x="39" y="26" textAnchor="middle" fontSize="11" fontWeight="700" fill="#3B6B56">步驟 1</text>
-      <text x="74" y="26" fontSize="12" fontWeight="700" fill="#221F1D">點擊右上角雲朵</text>
+      <text x="74" y="26" fontSize="12" fontWeight="700" fill="#221F1D">點擊右上角「登入」</text>
 
       {/* Mock Browser Top Bar */}
       <rect x="14" y="44" width="182" height="44" rx="10" fill="#FAF7F2" stroke="#DFD8CE" strokeWidth="1.2" />
@@ -95,24 +95,16 @@ const CloudGuideIllustration: React.FC = () => (
       <circle cx="34" cy="66" r="3.5" fill="#FFFDF9" />
       <text x="50" y="70" fontSize="11.5" fontWeight="700" fill="#221F1D">Nodes</text>
 
-      {/* Highlighted Cloud Button */}
-      <rect x="116" y="53" width="72" height="26" rx="13" fill="#FCF0CE" stroke="#D6A848" strokeWidth="2" />
-      <path
-        d="M128 69h10a3.5 3.5 0 0 0 .4-7 4.8 4.8 0 0 0-9.2-1.2A3 3 0 0 0 128 69z"
-        fill="none"
-        stroke="#8D691E"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <text x="144" y="70" fontSize="10.5" fontWeight="700" fill="#8D691E">雲端</text>
+      {/* Highlighted Login Button */}
+      <rect x="128" y="53" width="60" height="26" rx="13" fill="#FCF0CE" stroke="#D6A848" strokeWidth="2" />
+      <text x="158" y="70" textAnchor="middle" fontSize="11" fontWeight="700" fill="#8D691E">登入</text>
       {/* Pointer highlight ring */}
-      <circle cx="152" cy="66" r="24" fill="none" stroke="#D6A848" strokeWidth="1.5" strokeDasharray="4 3" />
+      <circle cx="158" cy="66" r="24" fill="none" stroke="#D6A848" strokeWidth="1.5" strokeDasharray="4 3" />
 
       {/* Caption box */}
       <rect x="14" y="106" width="182" height="80" rx="10" fill="#FAF7F2" stroke="#DFD8CE" strokeWidth="1" />
       <text x="24" y="128" fontSize="11" fontWeight="700" fill="#221F1D">首頁 / 科目 / 白板皆可開啟</text>
-      <text x="24" y="147" fontSize="10.5" fill="#6F675F">開啟「雲端與設定」視窗，</text>
+      <text x="24" y="147" fontSize="10.5" fill="#6F675F">點擊右上角「登入」按鈕，</text>
       <text x="24" y="164" fontSize="10.5" fill="#6F675F">切換到「Google 雲端」分頁。</text>
     </g>
 
@@ -633,10 +625,10 @@ const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <div className="p-3.5 rounded-xl bg-paper/80 dark:bg-night-elevated/70 border border-line dark:border-night-line space-y-1.5">
                       <div className="inline-flex items-center gap-1.5 text-[12px] font-bold text-sageStroke dark:text-highlight-celadon">
                         <span>01</span>
-                        <span>開啟雲端視窗</span>
+                        <span>點擊右上角「登入」</span>
                       </div>
                       <p className="text-[12.5px] text-ink-soft dark:text-ink-paper-light leading-relaxed">
-                        點擊畫面右上角的<strong>雲朵按鈕</strong>，切換至「Google 雲端」分頁，即可管理個人雲端空間。
+                        點擊畫面右上角的<strong>「登入」按鈕</strong>（登入後會顯示頭像與名稱），切換至「Google 雲端」分頁，即可管理個人雲端空間。
                       </p>
                     </div>
 
@@ -721,7 +713,7 @@ const UserGuideModal: React.FC<UserGuideModalProps> = ({
                       </div>
                       <p className="text-[12px] text-muted dark:text-ink-mist leading-relaxed">
                         在 Supabase 建立專案後，將 <code className="font-mono text-ink dark:text-ink-paper-light">Project URL</code> 與{' '}
-                        <code className="font-mono text-ink dark:text-ink-paper-light">anon public key</code> 貼入右上角雲端視窗「共編」分頁，再點「複製建表 SQL」貼到 Supabase 的 SQL Editor 執行一次。
+                        <code className="font-mono text-ink dark:text-ink-paper-light">anon public key</code> 貼入右上角「登入」視窗的「共編」分頁，再點「複製建表 SQL」貼到 Supabase 的 SQL Editor 執行一次。
                       </p>
                     </div>
 
@@ -807,7 +799,7 @@ const UserGuideModal: React.FC<UserGuideModalProps> = ({
                         1. 填入你的 API Key
                       </div>
                       <p className="text-[12px] text-muted dark:text-ink-mist leading-relaxed">
-                        點擊右上角雲朵 → 切換到 <strong>AI</strong> 分頁，貼上 API Key 並選擇（或自訂）模型與 Base URL，按下儲存即可生效。
+                        點擊右上角<strong>「登入」</strong>按鈕 → 切換到 <strong>AI</strong> 分頁，貼上 API Key 並選擇（或自訂）模型與 Base URL，按下儲存即可生效。
                       </p>
                     </div>
 
@@ -869,6 +861,18 @@ const UserGuideModal: React.FC<UserGuideModalProps> = ({
                         <span>常用快捷鍵與平板手勢</span>
                       </div>
                       <div className="space-y-1.5 text-[12px]">
+                        <div className="flex items-center justify-between gap-2 py-1 border-b border-line/60 dark:border-night-line/80">
+                          <span className="text-muted dark:text-ink-mist">在目前節點後新增子節點</span>
+                          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface dark:bg-night-slate border border-line dark:border-night-line text-ink dark:text-ink-paper-light">
+                            Ctrl+D / Cmd+D
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 py-1 border-b border-line/60 dark:border-night-line/80">
+                          <span className="text-muted dark:text-ink-mist">在父節點新增同層子節點</span>
+                          <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface dark:bg-night-slate border border-line dark:border-night-line text-ink dark:text-ink-paper-light">
+                            Ctrl+S / Cmd+S
+                          </span>
+                        </div>
                         <div className="flex items-center justify-between gap-2 py-1 border-b border-line/60 dark:border-night-line/80">
                           <span className="text-muted dark:text-ink-mist">編輯文字 / 主動換行</span>
                           <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface dark:bg-night-slate border border-line dark:border-night-line text-ink dark:text-ink-paper-light">

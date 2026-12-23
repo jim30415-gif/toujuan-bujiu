@@ -1122,55 +1122,6 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
               <span>新增群組</span>
             </button>
           </div>
-
-          {/* Quick-access User Guide Bar */}
-          <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
-            <button
-              type="button"
-              data-lobby-guide-quick="cloud"
-              onClick={() => {
-                setGuideTab('cloud');
-                setGuideOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface/90 dark:bg-night-slate/90 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
-            >
-              <BookOpen className="w-3.5 h-3.5 text-gold-deep dark:text-gold-radiant" />
-              <span>使用說明：登入雲端</span>
-            </button>
-            <button
-              type="button"
-              data-lobby-guide-quick="collab"
-              onClick={() => {
-                setGuideTab('collab');
-                setGuideOpen(true);
-              }}
-              className="px-2.5 py-1.5 rounded-full bg-surface/85 dark:bg-night-slate/85 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
-            >
-              Supabase 共編
-            </button>
-            <button
-              type="button"
-              data-lobby-guide-quick="ai"
-              onClick={() => {
-                setGuideTab('ai');
-                setGuideOpen(true);
-              }}
-              className="px-2.5 py-1.5 rounded-full bg-surface/85 dark:bg-night-slate/85 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
-            >
-              AI API 導入
-            </button>
-            <button
-              type="button"
-              data-lobby-guide-quick="basics"
-              onClick={() => {
-                setGuideTab('basics');
-                setGuideOpen(true);
-              }}
-              className="px-2.5 py-1.5 rounded-full bg-surface/85 dark:bg-night-slate/85 backdrop-blur-md border border-line dark:border-night-line text-[12px] font-medium text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light hover:border-borderStrong dark:hover:border-night-border shadow-sm transition-all cursor-pointer"
-            >
-              功能介紹
-            </button>
-          </div>
         </div>
       </main>
 
