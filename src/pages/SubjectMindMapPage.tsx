@@ -26,6 +26,7 @@ import {
   deleteNodesAndSubtrees,
   estimateNodeBounds,
   rearrangeAllMindMapNodes,
+  rearrangeSelectedMindMapNodes,
 } from '../hooks/useMindMapLayout';
 import { usePdfMindMap } from '../hooks/usePdfMindMap';
 import { compressImageDataUrlForSupabase } from '../services/cloudDriveService';
@@ -1367,15 +1368,23 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const handleConfirmRearrange = useCallback(() => {
     flushActiveInlineEditor();
     setRearrangeConfirmOpen(false);
+    const activeSelection = selectedNodeIdsRef.current;
+    const isScoped = activeSelection.length > 0;
     commitWithUndo((prev) => {
-      const nextNodes = rearrangeAllMindMapNodes(prev.nodes);
+      const nextNodes = isScoped
+        ? rearrangeSelectedMindMapNodes(prev.nodes, activeSelection)
+        : rearrangeAllMindMapNodes(prev.nodes);
       return {
         ...prev,
         nodes: nextNodes,
         strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, nextNodes, prev.strokes),
       };
     });
-    showToast('已重新排列整張心智圖（可按復原還原）');
+    showToast(
+      isScoped
+        ? `已重新排列所選範圍（${activeSelection.length} 個節點，可按復原還原）`
+        : '已重新排列整張心智圖（可按復原還原）',
+    );
   }, [commitWithUndo, flushActiveInlineEditor, showToast]);
 
   const handleDeleteNode = useCallback(
@@ -3298,9 +3307,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               className="w-full max-w-sm rounded-2xl bg-surface dark:bg-night-slate border border-line dark:border-night-line shadow-nodes-modal p-5 space-y-4 text-ink dark:text-ink-paper-light"
             >
               <div className="space-y-1.5">
-                <h3 className="text-base font-bold">確定要一鍵重新排列嗎？</h3>
+                <h3 className="text-base font-bold">
+                  {selectedNodeIds.length > 0
+                    ? `確定要重新排列已選取的 ${selectedNodeIds.length} 個節點嗎？`
+                    : '確定要一鍵重新排列整張心智圖嗎？'}
+                </h3>
                 <p className="text-xs text-muted dark:text-ink-mist leading-relaxed">
-                  這會清除所有節點的手動位置微調，並將整張心智圖重新均勻展開（節點內的螢光筆與畫筆標記會自動跟著節點一起移動）。執行後仍可按「復原」還原。
+                  {selectedNodeIds.length > 0
+                    ? '只會重新均勻排列目前框選／選取範圍內的節點，範圍外的其他節點保持原位不動（節點內的螢光筆與畫筆標記會自動跟著移動）。執行後仍可按「復原」還原。'
+                    : '這會清除所有節點的手動位置微調，並將整張心智圖重新均勻展開（節點內的螢光筆與畫筆標記會自動跟著節點一起移動）。執行後仍可按「復原」還原。'}
                 </p>
               </div>
               <div className="flex items-center justify-end gap-2 pt-1">
@@ -3317,7 +3332,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                   onClick={handleConfirmRearrange}
                   className="px-4 py-2 rounded-xl text-xs font-semibold bg-ink dark:bg-rootStroke text-surface dark:text-night-ink hover:opacity-90"
                 >
-                  確認重新排列
+                  {selectedNodeIds.length > 0 ? '確認重排所選範圍' : '確認重新排列'}
                 </button>
               </div>
             </motion.div>

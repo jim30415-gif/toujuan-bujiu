@@ -760,12 +760,22 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
                 type="button"
                 data-rearrange-btn="true"
                 onClick={onRequestRearrange}
-                title="一鍵重新排列整個心智圖（點擊後會再次確認）"
-                aria-label="一鍵重新排列"
-                className="inline-flex items-center gap-1 px-1.5 lg:px-2 py-1.5 rounded-xl text-xs font-medium text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated border border-transparent hover:border-line dark:hover:border-night-border transition-colors duration-150 tactile-press shrink-0"
+                title={
+                  selectedCount > 0
+                    ? `重新排列已選取的 ${selectedCount} 個節點範圍（點擊後會再次確認）`
+                    : '一鍵重新排列整張心智圖（若有框選節點則只重排範圍內）'
+                }
+                aria-label={selectedCount > 0 ? '重排已選取範圍' : '一鍵重新排列'}
+                className={`inline-flex items-center gap-1 px-1.5 lg:px-2 py-1.5 rounded-xl text-xs font-medium border transition-colors duration-150 tactile-press shrink-0 ${
+                  selectedCount > 0
+                    ? 'bg-rootFill/75 dark:bg-rootStroke/20 border-rootStroke/60 text-gold-deep dark:text-gold-glow'
+                    : 'text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated border-transparent hover:border-line dark:hover:border-night-border'
+                }`}
               >
-                <LayoutList className="w-4 h-4 text-muted dark:text-ink-mist shrink-0" />
-                <span className="hidden 2xl:inline">重排</span>
+                <LayoutList className="w-4 h-4 shrink-0" />
+                <span className="hidden 2xl:inline">
+                  {selectedCount > 0 ? '重排範圍' : '重排'}
+                </span>
               </button>
             )}
 

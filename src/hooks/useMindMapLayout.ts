@@ -986,6 +986,178 @@ export function rearrangeAllMindMapNodes(nodes: readonly MindMapNode[]): readonl
 }
 
 /**
+ * Computes tree depth of a node (root = 0) with cycle guard.
+ */
+function getNodeDepth(nodeMap: ReadonlyMap<string, MindMapNode>, nodeId: string): number {
+  let depth = 0;
+  let curr = nodeMap.get(nodeId);
+  const visited = new Set<string>();
+  while (curr && curr.parentId && !visited.has(curr.id) && depth < 32) {
+    visited.add(curr.id);
+    curr = nodeMap.get(curr.parentId);
+    depth += 1;
+  }
+  return depth;
+}
+
+/**
+ * Rearranges ONLY the selected nodes (e.g., from marquee box-selection or Shift+click).
+ * - If a single node is selected, rearranges its subtree cleanly while keeping the anchor fixed.
+ * - If multiple nodes are selected, rearranges strictly the nodes inside the selection scope
+ *   (moving any unselected descendants rigidly with their moved parent so branches stay intact),
+ *   without disturbing any unselected siblings or branches outside the selection.
+ */
+export function rearrangeSelectedMindMapNodes(
+  nodes: readonly MindMapNode[],
+  selectedIds: readonly string[],
+): readonly MindMapNode[] {
+  if (nodes.length === 0 || selectedIds.length === 0) return nodes;
+
+  const scopeSet = new Set<string>(selectedIds);
+  if (selectedIds.length === 1) {
+    // Selecting a single branch head and hitting Rearrange tidies its entire subtree cleanly
+    const descendants = collectDescendantIds(nodes, selectedIds[0]);
+    descendants.forEach((d) => scopeSet.add(d));
+  }
+
+  // Clear manual offsets ONLY on nodes inside the rearrangement scope
+  let nextNodes: readonly MindMapNode[] = nodes.map((n) => {
+    if (!scopeSet.has(n.id)) return n;
+    const { userPositioned: _u, offsetX: _ox, offsetY: _oy, ...rest } = n;
+    return rest;
+  });
+
+  const initialMap = new Map(nextNodes.map((n) => [n.id, n]));
+
+  // Collect unique (parentId, direction) groups that contain at least one scoped child
+  const groupKeys = new Map<
+    string,
+    { readonly parentId: string; readonly direction: BranchDirection; readonly parentDepth: number }
+  >();
+  for (const n of nextNodes) {
+    if (!scopeSet.has(n.id)) continue;
+    if (!n.parentId || !n.direction) continue;
+    // If single-node subtree mode, don't move the single selected root itself — only its descendants
+    if (selectedIds.length === 1 && n.id === selectedIds[0]) continue;
+    const key = `${n.parentId}::${n.direction}`;
+    if (!groupKeys.has(key)) {
+      groupKeys.set(key, {
+        parentId: n.parentId,
+        direction: n.direction,
+        parentDepth: getNodeDepth(initialMap, n.parentId),
+      });
+    }
+  }
+
+  // Process deepest parent groups first (bottom-up) so subtree spans are compact before fanning ancestors
+  const orderedGroups = Array.from(groupKeys.values()).sort((a, b) => b.parentDepth - a.parentDepth);
+
+  for (const { parentId, direction } of orderedGroups) {
+    const parent = nextNodes.find((n) => n.id === parentId);
+    if (!parent) continue;
+
+    const allSameDir = nextNodes.filter(
+      (n) => n.parentId === parentId && (n.direction ?? direction) === direction,
+    );
+    const scopedChildren = allSameDir.filter((n) => scopeSet.has(n.id));
+    if (scopedChildren.length === 0) continue;
+
+    const isHorizontal = direction === 'right' || direction === 'left';
+    const parentBounds = estimateNodeBounds(parent);
+    const parentHalfW = parentBounds.width / 2;
+    const parentHalfH = parentBounds.height / 2;
+
+    const orderedScoped = [...scopedChildren].sort((a, b) =>
+      isHorizontal ? a.y - b.y : a.x - b.x,
+    );
+    const measured = orderedScoped.map((sib) => ({
+      node: sib,
+      bounds: estimateNodeBounds(sib),
+      subtree: measureRelativeSubtreeBounds(nextNodes, sib),
+    }));
+
+    const FAN_GAP = isHorizontal ? 26 : 30;
+    const spans = measured.map((m) =>
+      isHorizontal
+        ? Math.max(m.bounds.height, m.subtree.maxY - m.subtree.minY)
+        : Math.max(m.bounds.width, m.subtree.maxX - m.subtree.minX),
+    );
+    const totalSpan =
+      spans.reduce((sum, s) => sum + s, 0) + Math.max(0, measured.length - 1) * FAN_GAP;
+
+    // If ALL siblings in this direction are selected, center symmetrically on parent.
+    // If ONLY a subset of siblings is selected, center around the subset's own current midpoint
+    // so unselected siblings remain untouched in their own space!
+    const allSelectedInDir = scopedChildren.length === allSameDir.length;
+    const subsetCenter = allSelectedInDir
+      ? isHorizontal
+        ? parent.y
+        : parent.x
+      : orderedScoped.reduce((sum, n) => sum + (isHorizontal ? n.y : n.x), 0) / orderedScoped.length;
+
+    let cursor = subsetCenter - totalSpan / 2;
+    const targets = new Map<string, { x: number; y: number }>();
+
+    for (let i = 0; i < measured.length; i += 1) {
+      const item = measured[i];
+      const halfW = item.bounds.width / 2;
+      const halfH = item.bounds.height / 2;
+      let targetX: number;
+      let targetY: number;
+
+      if (direction === 'right') {
+        const leftExtent = Math.max(halfW, -item.subtree.minX);
+        targetX = Math.round(parent.x + parentHalfW + DEPTH_GAP + leftExtent);
+        targetY = Math.round(cursor - item.subtree.minY);
+      } else if (direction === 'left') {
+        const rightExtent = Math.max(halfW, item.subtree.maxX);
+        targetX = Math.round(parent.x - parentHalfW - DEPTH_GAP - rightExtent);
+        targetY = Math.round(cursor - item.subtree.minY);
+      } else if (direction === 'bottom') {
+        const topExtent = Math.max(halfH, -item.subtree.minY);
+        targetX = Math.round(cursor - item.subtree.minX);
+        targetY = Math.round(parent.y + parentHalfH + DEPTH_GAP + topExtent);
+      } else {
+        const bottomExtent = Math.max(halfH, item.subtree.maxY);
+        targetX = Math.round(cursor - item.subtree.minX);
+        targetY = Math.round(parent.y - parentHalfH - DEPTH_GAP - bottomExtent);
+      }
+
+      targets.set(item.node.id, { x: targetX, y: targetY });
+      cursor += spans[i] + FAN_GAP;
+    }
+
+    // Apply rigid deltas to each scoped child and its descendants
+    const deltaById = new Map<string, { readonly dx: number; readonly dy: number }>();
+    for (const item of measured) {
+      const target = targets.get(item.node.id);
+      if (!target) continue;
+      const dx = target.x - item.node.x;
+      const dy = target.y - item.node.y;
+      if (dx === 0 && dy === 0) continue;
+      deltaById.set(item.node.id, { dx, dy });
+      item.subtree.descendantIds.forEach((descId) => {
+        deltaById.set(descId, { dx, dy });
+      });
+    }
+
+    if (deltaById.size > 0) {
+      nextNodes = nextNodes.map((n) => {
+        const delta = deltaById.get(n.id);
+        if (!delta) return n;
+        return {
+          ...n,
+          x: Math.round(n.x + delta.dx),
+          y: Math.round(n.y + delta.dy),
+        };
+      });
+    }
+  }
+
+  return nextNodes;
+}
+
+/**
  * Deletes one or more nodes and their descendant subtrees and cleans attached relations,
  * preserving all remaining nodes' exact positions while keeping at least one core root node.
  */
