@@ -299,6 +299,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     readonly anchorId: string;
     readonly anchorOriginX: number;
     readonly anchorOriginY: number;
+    readonly originPanX: number;
+    readonly originPanY: number;
+    readonly startClientX: number | null;
+    readonly startClientY: number | null;
+    lastClientX: number | null;
+    lastClientY: number | null;
     readonly directlyDraggedIds: ReadonlySet<string>;
     readonly origins: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
   } | null>(null);
@@ -306,9 +312,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     readonly pointerId: number;
     readonly startWorldX: number;
     readonly startWorldY: number;
+    lastClientX: number;
+    lastClientY: number;
     readonly baseSelectedIds: readonly string[];
     readonly initiatedByTool: boolean;
   } | null>(null);
+  const edgeAutoPanRafRef = useRef<number | null>(null);
+  const edgeAutoPanModeRef = useRef<'marquee' | 'node-drag' | null>(null);
   const activeStrokeRef = useRef<FreehandStroke | null>(null);
   const isErasingRef = useRef(false);
   const erasedDuringGestureRef = useRef(false);
@@ -690,6 +700,99 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     const y = (clientY - rect.top - rect.height / 2 - cam.panY) / cam.zoom;
     return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
   }, []);
+
+  const stopEdgeAutoPan = useCallback(() => {
+    if (edgeAutoPanRafRef.current !== null) {
+      window.cancelAnimationFrame(edgeAutoPanRafRef.current);
+      edgeAutoPanRafRef.current = null;
+    }
+    edgeAutoPanModeRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener('blur', stopEdgeAutoPan);
+    return () => {
+      window.removeEventListener('blur', stopEdgeAutoPan);
+      stopEdgeAutoPan();
+    };
+  }, [stopEdgeAutoPan]);
+
+  const computeEdgeAutoPanVelocity = useCallback(
+    (clientX: number, clientY: number): { readonly vx: number; readonly vy: number } => {
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return { vx: 0, vy: 0 };
+
+      const toolbarEl = document.querySelector<HTMLElement>('[data-mindmap-toolbar-header="true"]');
+      const toolbarBottom = toolbarEl ? toolbarEl.getBoundingClientRect().bottom : rect.top + 60;
+
+      const marginX = Math.min(68, rect.width * 0.14);
+      const marginY = Math.min(68, rect.height * 0.14);
+      const leftEdge = rect.left + marginX;
+      const rightEdge = rect.right - marginX;
+      const topEdge = Math.max(rect.top + marginY, toolbarBottom + 16);
+      const bottomEdge = rect.bottom - marginY;
+
+      const MIN_SPEED = 140;
+      const MAX_SPEED = 980;
+      const axisSpeed = (penetrationPx: number, margin: number): number => {
+        if (penetrationPx <= 0 || margin <= 0) return 0;
+        const ratio = Math.min(1.35, penetrationPx / margin);
+        return MIN_SPEED + (MAX_SPEED - MIN_SPEED) * ratio * ratio;
+      };
+
+      let vx = 0;
+      if (clientX < leftEdge) {
+        vx = axisSpeed(leftEdge - clientX, marginX);
+      } else if (clientX > rightEdge) {
+        vx = -axisSpeed(clientX - rightEdge, marginX);
+      }
+
+      let vy = 0;
+      if (clientY < topEdge) {
+        vy = axisSpeed(topEdge - clientY, Math.max(40, topEdge - rect.top));
+      } else if (clientY > bottomEdge) {
+        vy = -axisSpeed(clientY - bottomEdge, marginY);
+      }
+
+      return { vx, vy };
+    },
+    [],
+  );
+
+  const updateMarqueeSelectionAtClient = useCallback(
+    (clientX: number, clientY: number) => {
+      const marquee = marqueeGestureRef.current;
+      if (!marquee) return;
+      const pt = clientToWorld(clientX, clientY);
+      const minX = Math.min(marquee.startWorldX, pt.x);
+      const maxX = Math.max(marquee.startWorldX, pt.x);
+      const minY = Math.min(marquee.startWorldY, pt.y);
+      const maxY = Math.max(marquee.startWorldY, pt.y);
+      setMarqueeRect({
+        startX: marquee.startWorldX,
+        startY: marquee.startWorldY,
+        currentX: pt.x,
+        currentY: pt.y,
+      });
+
+      const hitIds = new Set<string>(marquee.baseSelectedIds);
+      for (const node of mindMapRef.current.nodes) {
+        const bounds = estimateNodeBounds(node);
+        const halfW = bounds.width / 2;
+        const halfH = bounds.height / 2;
+        const intersects =
+          node.x + halfW >= minX &&
+          node.x - halfW <= maxX &&
+          node.y + halfH >= minY &&
+          node.y - halfH <= maxY;
+        if (intersects) {
+          hitIds.add(node.id);
+        }
+      }
+      setSelectedNodeIds(Array.from(hitIds));
+    },
+    [clientToWorld],
+  );
 
   // Smooth zoom around viewport center or specific screen point
   const zoomAtPoint = useCallback((nextZoomRaw: number, clientX?: number, clientY?: number) => {
@@ -1157,6 +1260,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
 
       if (e.key === 'Escape') {
+        stopEdgeAutoPan();
+        marqueeGestureRef.current = null;
         setConnectSourceId(null);
         setEditingNodeId(null);
         setEditingRelationId(null);
@@ -1208,6 +1313,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     selectedImageId,
     selectedRelationId,
     showToast,
+    stopEdgeAutoPan,
   ]);
 
   const selectedNode = useMemo(
@@ -1227,6 +1333,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const handleChangeTool = useCallback(
     (tool: MindMapTool) => {
       flushActiveInlineEditor();
+      stopEdgeAutoPan();
+      marqueeGestureRef.current = null;
       setActiveTool(tool);
       setConnectSourceId(null);
       setEditingNodeId(null);
@@ -1236,7 +1344,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         setEraserPreview(null);
       }
     },
-    [flushActiveInlineEditor],
+    [flushActiveInlineEditor, stopEdgeAutoPan],
   );
 
   // Node callbacks (supports single select & Shift/Ctrl additive toggle multi-select)
@@ -1443,47 +1551,59 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [commitWithUndo],
   );
 
-  const handleNodeDragStart = useCallback((nodeId: string) => {
-    const current = mindMapRef.current;
-    dragSnapshotRef.current = current;
-    setDraggingNodeId(nodeId);
+  const handleNodeDragStart = useCallback(
+    (nodeId: string, startClientX?: number, startClientY?: number) => {
+      const current = mindMapRef.current;
+      dragSnapshotRef.current = current;
+      setDraggingNodeId(nodeId);
+      setIsAutoFocusingCamera(false);
+      stopEdgeAutoPan();
 
-    const anchorNode = current.nodes.find((n) => n.id === nodeId);
-    if (!anchorNode) {
-      multiDragRef.current = null;
-      setDraggingNodeIds(new Set());
-      return;
-    }
-
-    const activeSelection = selectedNodeIdsRef.current.includes(nodeId)
-      ? selectedNodeIdsRef.current
-      : [nodeId];
-    const directlyDraggedIds = new Set<string>(activeSelection);
-
-    // Move ALL descendant nodes rigidly together whenever an ancestor node is dragged
-    const movingIds = new Set<string>(activeSelection);
-    for (const id of activeSelection) {
-      const descendants = collectDescendantIds(current.nodes, id);
-      descendants.forEach((descId) => movingIds.add(descId));
-    }
-
-    const origins = new Map<string, { readonly x: number; readonly y: number }>();
-    for (const n of current.nodes) {
-      if (movingIds.has(n.id)) {
-        origins.set(n.id, { x: n.x, y: n.y });
+      const anchorNode = current.nodes.find((n) => n.id === nodeId);
+      if (!anchorNode) {
+        multiDragRef.current = null;
+        setDraggingNodeIds(new Set());
+        return;
       }
-    }
-    setDraggingNodeIds(movingIds);
-    multiDragRef.current = {
-      anchorId: nodeId,
-      anchorOriginX: anchorNode.x,
-      anchorOriginY: anchorNode.y,
-      directlyDraggedIds,
-      origins,
-    };
-  }, []);
 
-  const handleNodeDragMove = useCallback(
+      const activeSelection = selectedNodeIdsRef.current.includes(nodeId)
+        ? selectedNodeIdsRef.current
+        : [nodeId];
+      const directlyDraggedIds = new Set<string>(activeSelection);
+
+      // Move ALL descendant nodes rigidly together whenever an ancestor node is dragged
+      const movingIds = new Set<string>(activeSelection);
+      for (const id of activeSelection) {
+        const descendants = collectDescendantIds(current.nodes, id);
+        descendants.forEach((descId) => movingIds.add(descId));
+      }
+
+      const origins = new Map<string, { readonly x: number; readonly y: number }>();
+      for (const n of current.nodes) {
+        if (movingIds.has(n.id)) {
+          origins.set(n.id, { x: n.x, y: n.y });
+        }
+      }
+      const cam = cameraRef.current;
+      setDraggingNodeIds(movingIds);
+      multiDragRef.current = {
+        anchorId: nodeId,
+        anchorOriginX: anchorNode.x,
+        anchorOriginY: anchorNode.y,
+        originPanX: cam.panX,
+        originPanY: cam.panY,
+        startClientX: typeof startClientX === 'number' ? startClientX : null,
+        startClientY: typeof startClientY === 'number' ? startClientY : null,
+        lastClientX: typeof startClientX === 'number' ? startClientX : null,
+        lastClientY: typeof startClientY === 'number' ? startClientY : null,
+        directlyDraggedIds,
+        origins,
+      };
+    },
+    [stopEdgeAutoPan],
+  );
+
+  const applyDraggedNodePosition = useCallback(
     (nodeId: string, nextX: number, nextY: number) => {
       const multi = multiDragRef.current;
       const now = performance.now();
@@ -1545,8 +1665,133 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [onCursorMove, onLiveDelta, onUpdateMindMap, subject.id],
   );
 
+  const syncEdgeAutoPan = useCallback(
+    (mode: 'marquee' | 'node-drag', clientX: number, clientY: number) => {
+      const { vx, vy } = computeEdgeAutoPanVelocity(clientX, clientY);
+      if (vx === 0 && vy === 0) {
+        if (edgeAutoPanModeRef.current === mode) {
+          stopEdgeAutoPan();
+        }
+        return;
+      }
+      if (edgeAutoPanModeRef.current === mode && edgeAutoPanRafRef.current !== null) {
+        return;
+      }
+
+      stopEdgeAutoPan();
+      edgeAutoPanModeRef.current = mode;
+      setIsAutoFocusingCamera(false);
+      let lastFrameTs = performance.now();
+
+      const tick = (now: number) => {
+        edgeAutoPanRafRef.current = null;
+        const activeMode = edgeAutoPanModeRef.current;
+        if (!activeMode) return;
+
+        let curClientX: number | null = null;
+        let curClientY: number | null = null;
+        if (activeMode === 'marquee') {
+          const m = marqueeGestureRef.current;
+          if (!m) {
+            edgeAutoPanModeRef.current = null;
+            return;
+          }
+          curClientX = m.lastClientX;
+          curClientY = m.lastClientY;
+        } else {
+          const d = multiDragRef.current;
+          if (!d || d.lastClientX === null || d.lastClientY === null) {
+            edgeAutoPanModeRef.current = null;
+            return;
+          }
+          curClientX = d.lastClientX;
+          curClientY = d.lastClientY;
+        }
+
+        const vel = computeEdgeAutoPanVelocity(curClientX, curClientY);
+        if (vel.vx === 0 && vel.vy === 0) {
+          edgeAutoPanModeRef.current = null;
+          return;
+        }
+
+        const dt = Math.min(0.05, Math.max(0.004, (now - lastFrameTs) / 1000));
+        lastFrameTs = now;
+
+        const prevCam = cameraRef.current;
+        const nextCam: CameraState = {
+          ...prevCam,
+          panX: prevCam.panX + vel.vx * dt,
+          panY: prevCam.panY + vel.vy * dt,
+        };
+        cameraRef.current = nextCam;
+        setCamera(nextCam);
+
+        if (activeMode === 'marquee') {
+          updateMarqueeSelectionAtClient(curClientX, curClientY);
+        } else {
+          const d = multiDragRef.current;
+          if (d && d.startClientX !== null && d.startClientY !== null) {
+            const panDeltaX = nextCam.panX - d.originPanX;
+            const panDeltaY = nextCam.panY - d.originPanY;
+            const resolvedX = Math.round(
+              d.anchorOriginX + (curClientX - d.startClientX - panDeltaX) / nextCam.zoom,
+            );
+            const resolvedY = Math.round(
+              d.anchorOriginY + (curClientY - d.startClientY - panDeltaY) / nextCam.zoom,
+            );
+            applyDraggedNodePosition(d.anchorId, resolvedX, resolvedY);
+          }
+        }
+
+        edgeAutoPanRafRef.current = window.requestAnimationFrame(tick);
+      };
+
+      edgeAutoPanRafRef.current = window.requestAnimationFrame(tick);
+    },
+    [
+      applyDraggedNodePosition,
+      computeEdgeAutoPanVelocity,
+      stopEdgeAutoPan,
+      updateMarqueeSelectionAtClient,
+    ],
+  );
+
+  const handleNodeDragMove = useCallback(
+    (nodeId: string, nextX: number, nextY: number, clientX?: number, clientY?: number) => {
+      const multi = multiDragRef.current;
+      let resolvedX = nextX;
+      let resolvedY = nextY;
+
+      if (
+        multi &&
+        multi.anchorId === nodeId &&
+        typeof clientX === 'number' &&
+        typeof clientY === 'number'
+      ) {
+        multi.lastClientX = clientX;
+        multi.lastClientY = clientY;
+        if (multi.startClientX !== null && multi.startClientY !== null) {
+          const cam = cameraRef.current;
+          const panDeltaX = cam.panX - multi.originPanX;
+          const panDeltaY = cam.panY - multi.originPanY;
+          resolvedX = Math.round(
+            multi.anchorOriginX + (clientX - multi.startClientX - panDeltaX) / cam.zoom,
+          );
+          resolvedY = Math.round(
+            multi.anchorOriginY + (clientY - multi.startClientY - panDeltaY) / cam.zoom,
+          );
+        }
+        syncEdgeAutoPan('node-drag', clientX, clientY);
+      }
+
+      applyDraggedNodePosition(nodeId, resolvedX, resolvedY);
+    },
+    [applyDraggedNodePosition, syncEdgeAutoPan],
+  );
+
   const handleNodeDragEnd = useCallback(
     (nodeId: string, moved: boolean) => {
+      stopEdgeAutoPan();
       const multi = multiDragRef.current;
       setDraggingNodeId(null);
       setDraggingNodeIds(new Set());
@@ -1588,7 +1833,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
       dragSnapshotRef.current = null;
     },
-    [onLiveDelta, onUpdateMindMap, pushUndoSnapshot],
+    [onLiveDelta, onUpdateMindMap, pushUndoSnapshot, stopEdgeAutoPan],
   );
 
   const handleNodeResizeStart = useCallback((nodeId: string) => {
@@ -2335,6 +2580,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       const midX = (touchPointers[0].x + touchPointers[1].x) / 2;
       const midY = (touchPointers[0].y + touchPointers[1].y) / 2;
       panGestureRef.current = null;
+      stopEdgeAutoPan();
       marqueeGestureRef.current = null;
       setMarqueeRect(null);
       setIsPanning(false);
@@ -2450,10 +2696,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
       const worldPt = clientToWorld(e.clientX, e.clientY);
       const baseIds = e.shiftKey ? selectedNodeIdsRef.current : [];
+      setIsAutoFocusingCamera(false);
+      stopEdgeAutoPan();
       marqueeGestureRef.current = {
         pointerId: e.pointerId,
         startWorldX: worldPt.x,
         startWorldY: worldPt.y,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
         baseSelectedIds: baseIds,
         initiatedByTool: activeTool === 'marquee',
       };
@@ -2617,36 +2867,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Live Marquee Box Selection
+    // Live Marquee Box Selection (with automatic viewport edge-panning)
     const marquee = marqueeGestureRef.current;
     if (marquee && marquee.pointerId === e.pointerId) {
-      const pt = clientToWorld(e.clientX, e.clientY);
-      const minX = Math.min(marquee.startWorldX, pt.x);
-      const maxX = Math.max(marquee.startWorldX, pt.x);
-      const minY = Math.min(marquee.startWorldY, pt.y);
-      const maxY = Math.max(marquee.startWorldY, pt.y);
-      setMarqueeRect({
-        startX: marquee.startWorldX,
-        startY: marquee.startWorldY,
-        currentX: pt.x,
-        currentY: pt.y,
-      });
-
-      const hitIds = new Set<string>(marquee.baseSelectedIds);
-      for (const node of mindMapRef.current.nodes) {
-        const bounds = estimateNodeBounds(node);
-        const halfW = bounds.width / 2;
-        const halfH = bounds.height / 2;
-        const intersects =
-          node.x + halfW >= minX &&
-          node.x - halfW <= maxX &&
-          node.y + halfH >= minY &&
-          node.y - halfH <= maxY;
-        if (intersects) {
-          hitIds.add(node.id);
-        }
-      }
-      setSelectedNodeIds(Array.from(hitIds));
+      marquee.lastClientX = e.clientX;
+      marquee.lastClientY = e.clientY;
+      updateMarqueeSelectionAtClient(e.clientX, e.clientY);
+      syncEdgeAutoPan('marquee', e.clientX, e.clientY);
       return;
     }
 
@@ -2827,6 +3054,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     // Finalize marquee box selection
     if (marqueeGestureRef.current?.pointerId === e.pointerId) {
+      stopEdgeAutoPan();
       const wasTool = marqueeGestureRef.current.initiatedByTool;
       marqueeGestureRef.current = null;
       setMarqueeRect(null);

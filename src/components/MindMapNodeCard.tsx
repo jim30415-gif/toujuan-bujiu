@@ -86,8 +86,14 @@ export interface MindMapNodeCardProps {
   readonly onAddBranch: (nodeId: string, direction: BranchDirection) => void;
   readonly onAddSibling?: (nodeId: string) => void;
   readonly onDeleteNode: (nodeId: string) => void;
-  readonly onDragStart: (nodeId: string) => void;
-  readonly onDragMove: (nodeId: string, nextX: number, nextY: number) => void;
+  readonly onDragStart: (nodeId: string, startClientX?: number, startClientY?: number) => void;
+  readonly onDragMove: (
+    nodeId: string,
+    nextX: number,
+    nextY: number,
+    clientX?: number,
+    clientY?: number,
+  ) => void;
   readonly onDragEnd: (nodeId: string, moved: boolean) => void;
   readonly onResizeStart?: (nodeId: string) => void;
   readonly onResize?: (
@@ -434,13 +440,13 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
 
     if (!state.moved && dist > 7) {
       state.moved = true;
-      onDragStart(node.id);
+      onDragStart(node.id, state.startClientX, state.startClientY);
     }
 
     if (state.moved) {
       const nextX = Math.round(state.originX + dx / zoom);
       const nextY = Math.round(state.originY + dy / zoom);
-      onDragMove(node.id, nextX, nextY);
+      onDragMove(node.id, nextX, nextY, e.clientX, e.clientY);
     }
   };
 
