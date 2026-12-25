@@ -653,138 +653,40 @@ export function getOppositeDirection(direction: BranchDirection): BranchDirectio
   }
 }
 
+interface MeasuredSiblingItem {
+  readonly node: MindMapNode;
+  readonly bounds: NodeBounds;
+  readonly subtree: RelativeSubtreeBounds;
+}
+
 /**
- * Evenly fans ALL direct siblings of `parentId` in `direction` symmetrically around `parent`,
- * while preserving every manually-moved node's relative offset `(offsetX, offsetY)` so moved
- * nodes shift smoothly along with the group expansion instead of snapping back OR staying frozen
- * in place and colliding with new nodes.
+ * Computes ideal unrounded slot positions for an ordered list of siblings in `direction`
+ * relative to `parent`, returning both each sibling's slot base and total axis span.
  */
-function spreadAutoSiblingsInDirection(
-  nodes: readonly MindMapNode[],
-  parentId: string,
+function computeSiblingSlotBases(
+  parent: MindMapNode,
+  parentHalfW: number,
+  parentHalfH: number,
   direction: BranchDirection,
-  newlyAddedId?: string,
-): readonly MindMapNode[] {
-  const parent = nodes.find((n) => n.id === parentId);
-  if (!parent) return nodes;
+  items: readonly MeasuredSiblingItem[],
+  fanGap: number,
+): Map<string, { readonly x: number; readonly y: number }> {
+  const bases = new Map<string, { readonly x: number; readonly y: number }>();
+  if (items.length === 0) return bases;
 
-  const sameDirChildren = nodes.filter(
-    (n) => n.parentId === parentId && (n.direction ?? direction) === direction,
-  );
-  if (sameDirChildren.length === 0) return nodes;
-
-  const parentBounds = estimateNodeBounds(parent);
-  const parentHalfW = parentBounds.width / 2;
-  const parentHalfH = parentBounds.height / 2;
   const isHorizontal = direction === 'right' || direction === 'left';
-
-  // Preserve visual top-to-bottom (or left-to-right) ordering of existing siblings,
-  // placing any newly added node cleanly at the end of the balanced fan.
-  const orderedSiblings = [...sameDirChildren].sort((a, b) => {
-    if (a.id === newlyAddedId) return 1;
-    if (b.id === newlyAddedId) return -1;
-    return isHorizontal ? a.y - b.y : a.x - b.x;
-  });
-
-  const measured = orderedSiblings.map((sib) => ({
-    node: sib,
-    bounds: estimateNodeBounds(sib),
-    subtree: measureRelativeSubtreeBounds(nodes, sib),
-  }));
-
-  const FAN_GAP = isHorizontal ? 26 : 30;
-  const spans = measured.map((m) =>
+  const spans = items.map((m) =>
     isHorizontal
       ? Math.max(m.bounds.height, m.subtree.maxY - m.subtree.minY)
       : Math.max(m.bounds.width, m.subtree.maxX - m.subtree.minX),
   );
-
-  // Backfill implicit relative offset for legacy userPositioned nodes (saved before offsetX/offsetY existed)
-  // by measuring their offset against their PRE-expansion slot (excluding newlyAddedId).
-  const inferredOffsets = new Map<string, { readonly ox: number; readonly oy: number }>();
-  const existingOnly = measured.filter((m) => m.node.id !== newlyAddedId);
-  if (existingOnly.length > 0) {
-    const prevSpans = existingOnly.map((m) =>
-      isHorizontal
-        ? Math.max(m.bounds.height, m.subtree.maxY - m.subtree.minY)
-        : Math.max(m.bounds.width, m.subtree.maxX - m.subtree.minX),
-    );
-    const prevTotalSpan =
-      prevSpans.reduce((sum, s) => sum + s, 0) + Math.max(0, existingOnly.length - 1) * FAN_GAP;
-    let prevCursor = (isHorizontal ? parent.y : parent.x) - prevTotalSpan / 2;
-
-    for (let i = 0; i < existingOnly.length; i += 1) {
-      const item = existingOnly[i];
-      const halfW = item.bounds.width / 2;
-      const halfH = item.bounds.height / 2;
-      let prevBaseX: number;
-      let prevBaseY: number;
-      if (direction === 'right') {
-        const leftExtent = Math.max(halfW, -item.subtree.minX);
-        prevBaseX = Math.round(parent.x + parentHalfW + DEPTH_GAP + leftExtent);
-        prevBaseY = Math.round(prevCursor - item.subtree.minY);
-      } else if (direction === 'left') {
-        const rightExtent = Math.max(halfW, item.subtree.maxX);
-        prevBaseX = Math.round(parent.x - parentHalfW - DEPTH_GAP - rightExtent);
-        prevBaseY = Math.round(prevCursor - item.subtree.minY);
-      } else if (direction === 'bottom') {
-        const topExtent = Math.max(halfH, -item.subtree.minY);
-        prevBaseX = Math.round(prevCursor - item.subtree.minX);
-        prevBaseY = Math.round(parent.y + parentHalfH + DEPTH_GAP + topExtent);
-      } else {
-        const bottomExtent = Math.max(halfH, item.subtree.maxY);
-        prevBaseX = Math.round(prevCursor - item.subtree.minX);
-        prevBaseY = Math.round(parent.y - parentHalfH - DEPTH_GAP - bottomExtent);
-      }
-
-      if (
-        typeof item.node.offsetX === 'number' ||
-        typeof item.node.offsetY === 'number'
-      ) {
-        inferredOffsets.set(item.node.id, {
-          ox: item.node.offsetX ?? 0,
-          oy: item.node.offsetY ?? 0,
-        });
-      } else if (item.node.userPositioned) {
-        inferredOffsets.set(item.node.id, {
-          ox: Math.round(item.node.x - prevBaseX),
-          oy: Math.round(item.node.y - prevBaseY),
-        });
-      }
-      prevCursor += prevSpans[i] + FAN_GAP;
-    }
-  }
-
   const totalSpan =
-    spans.reduce((sum, s) => sum + s, 0) + Math.max(0, measured.length - 1) * FAN_GAP;
+    spans.reduce((sum, s) => sum + s, 0) + Math.max(0, items.length - 1) * fanGap;
 
-  const movedGroupIds = new Set<string>();
-  for (const m of measured) {
-    movedGroupIds.add(m.node.id);
-    m.subtree.descendantIds.forEach((d) => movedGroupIds.add(d));
-  }
-
-  // Obstacles outside this sibling fan
-  const obstacleBoxes = nodes
-    .filter((n) => !movedGroupIds.has(n.id))
-    .map((n) => {
-      const b = estimateNodeBounds(n);
-      return {
-        id: n.id,
-        x: n.x,
-        y: n.y,
-        halfW: b.width / 2,
-        halfH: b.height / 2,
-      };
-    });
-
-  // Compute balanced base slots + preserve each sibling's relative offset (ox, oy)
-  const targets = new Map<string, { x: number; y: number }>();
   let cursor = (isHorizontal ? parent.y : parent.x) - totalSpan / 2;
 
-  for (let i = 0; i < measured.length; i += 1) {
-    const item = measured[i];
-    const span = spans[i];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
     const halfW = item.bounds.width / 2;
     const halfH = item.bounds.height / 2;
 
@@ -793,42 +695,195 @@ function spreadAutoSiblingsInDirection(
 
     if (direction === 'right') {
       const leftExtent = Math.max(halfW, -item.subtree.minX);
-      baseX = Math.round(parent.x + parentHalfW + DEPTH_GAP + leftExtent);
-      baseY = Math.round(cursor - item.subtree.minY);
+      baseX = parent.x + parentHalfW + DEPTH_GAP + leftExtent;
+      baseY = cursor - item.subtree.minY;
     } else if (direction === 'left') {
       const rightExtent = Math.max(halfW, item.subtree.maxX);
-      baseX = Math.round(parent.x - parentHalfW - DEPTH_GAP - rightExtent);
-      baseY = Math.round(cursor - item.subtree.minY);
+      baseX = parent.x - parentHalfW - DEPTH_GAP - rightExtent;
+      baseY = cursor - item.subtree.minY;
     } else if (direction === 'bottom') {
       const topExtent = Math.max(halfH, -item.subtree.minY);
-      baseX = Math.round(cursor - item.subtree.minX);
-      baseY = Math.round(parent.y + parentHalfH + DEPTH_GAP + topExtent);
+      baseX = cursor - item.subtree.minX;
+      baseY = parent.y + parentHalfH + DEPTH_GAP + topExtent;
     } else {
       const bottomExtent = Math.max(halfH, item.subtree.maxY);
-      baseX = Math.round(cursor - item.subtree.minX);
-      baseY = Math.round(parent.y - parentHalfH - DEPTH_GAP - bottomExtent);
+      baseX = cursor - item.subtree.minX;
+      baseY = parent.y - parentHalfH - DEPTH_GAP - bottomExtent;
     }
 
-    const offset = inferredOffsets.get(item.node.id);
-    targets.set(item.node.id, {
-      x: Math.round(baseX + (offset?.ox ?? 0)),
-      y: Math.round(baseY + (offset?.oy ?? 0)),
-    });
-    cursor += span + FAN_GAP;
+    bases.set(item.node.id, { x: baseX, y: baseY });
+    cursor += spans[i] + fanGap;
   }
 
-  // If the newly added node still collides with an obstacle or an offset sibling parked in its slot,
-  // nudge ONLY the newly added node cleanly along the same fan axis until completely clear.
-  if (newlyAddedId && targets.has(newlyAddedId)) {
-    const newItem = measured.find((m) => m.node.id === newlyAddedId);
-    const basePos = targets.get(newlyAddedId)!;
+  return bases;
+}
+
+/**
+ * Differentially expands siblings of `parentId` in `direction` by comparing their ideal slot
+ * positions before (`beforeNodes`) and after (`afterNodes`) a branch addition.
+ *
+ * Because every existing sibling moves ONLY by `(nextBase - prevBase)` from its actual current
+ * `(x, y)`, fresh trees fan symmetrically around `parent` while manually dragged, resized,
+ * legacy, or previously collision-nudged nodes preserve their exact relative positions without
+ * ever snapping back or colliding with neighboring siblings.
+ */
+function spreadAutoSiblingsInDirection(
+  afterNodes: readonly MindMapNode[],
+  beforeNodes: readonly MindMapNode[],
+  parentId: string,
+  direction: BranchDirection,
+  newlyAddedId?: string,
+): readonly MindMapNode[] {
+  const parent = afterNodes.find((n) => n.id === parentId);
+  if (!parent) return afterNodes;
+  const prevParent = beforeNodes.find((n) => n.id === parentId) ?? parent;
+
+  const sameDirChildren = afterNodes.filter(
+    (n) => n.parentId === parentId && (n.direction ?? direction) === direction,
+  );
+  if (sameDirChildren.length === 0) return afterNodes;
+
+  const parentBounds = estimateNodeBounds(parent);
+  const parentHalfW = parentBounds.width / 2;
+  const parentHalfH = parentBounds.height / 2;
+  const prevParentBounds = estimateNodeBounds(prevParent);
+  const prevParentHalfW = prevParentBounds.width / 2;
+  const prevParentHalfH = prevParentBounds.height / 2;
+  const isHorizontal = direction === 'right' || direction === 'left';
+  const FAN_GAP = isHorizontal ? 26 : 30;
+
+  const beforeNodeMap = new Map<string, MindMapNode>();
+  for (const n of beforeNodes) {
+    beforeNodeMap.set(n.id, n);
+  }
+
+  // Preserve visual top-to-bottom (or left-to-right) ordering of existing siblings
+  // using their pre-expansion coordinates so order stays stable across ancestor passes.
+  const orderedSiblings = [...sameDirChildren].sort((a, b) => {
+    if (a.id === newlyAddedId) return 1;
+    if (b.id === newlyAddedId) return -1;
+    const prevA = beforeNodeMap.get(a.id) ?? a;
+    const prevB = beforeNodeMap.get(b.id) ?? b;
+    return isHorizontal ? prevA.y - prevB.y : prevA.x - prevB.x;
+  });
+
+  const afterMeasured: MeasuredSiblingItem[] = orderedSiblings.map((sib) => ({
+    node: sib,
+    bounds: estimateNodeBounds(sib),
+    subtree: measureRelativeSubtreeBounds(afterNodes, sib),
+  }));
+
+  const beforeMeasured: MeasuredSiblingItem[] = [];
+  for (const sib of orderedSiblings) {
+    if (sib.id === newlyAddedId) continue;
+    const prevSib = beforeNodeMap.get(sib.id);
+    if (!prevSib) continue;
+    beforeMeasured.push({
+      node: prevSib,
+      bounds: estimateNodeBounds(prevSib),
+      subtree: measureRelativeSubtreeBounds(beforeNodes, prevSib),
+    });
+  }
+
+  const prevBases = computeSiblingSlotBases(
+    prevParent,
+    prevParentHalfW,
+    prevParentHalfH,
+    direction,
+    beforeMeasured,
+    FAN_GAP,
+  );
+  const nextBases = computeSiblingSlotBases(
+    parent,
+    parentHalfW,
+    parentHalfH,
+    direction,
+    afterMeasured,
+    FAN_GAP,
+  );
+
+  // Move every existing sibling strictly by its incremental slot delta (nextBase - prevBase).
+  const targets = new Map<string, { x: number; y: number }>();
+  const existingAfter = afterMeasured.filter((m) => m.node.id !== newlyAddedId);
+
+  for (const item of existingAfter) {
+    const prevBase = prevBases.get(item.node.id);
+    const nextBase = nextBases.get(item.node.id);
+    const dx = prevBase && nextBase ? Math.round(nextBase.x - prevBase.x) : 0;
+    const dy = prevBase && nextBase ? Math.round(nextBase.y - prevBase.y) : 0;
+    targets.set(item.node.id, {
+      x: Math.round(item.node.x + dx),
+      y: Math.round(item.node.y + dy),
+    });
+  }
+
+  // Place newlyAddedId cleanly after the last existing sibling (identical to nextBase on
+  // unmoved trees, and naturally continuing the group when existing siblings were dragged).
+  if (newlyAddedId && nextBases.has(newlyAddedId)) {
+    const newItem = afterMeasured.find((m) => m.node.id === newlyAddedId);
+    const basePos = nextBases.get(newlyAddedId)!;
     if (newItem) {
       const newHalfW = newItem.bounds.width / 2;
       const newHalfH = newItem.bounds.height / 2;
+
+      let candidateX = Math.round(basePos.x);
+      let candidateY = Math.round(basePos.y);
+
+      if (existingAfter.length > 0) {
+        const lastExisting = existingAfter[existingAfter.length - 1];
+        const lastTarget = targets.get(lastExisting.node.id);
+        if (lastTarget) {
+          if (isHorizontal) {
+            candidateY = Math.round(lastTarget.y + lastExisting.subtree.maxY + FAN_GAP + newHalfH);
+          } else {
+            candidateX = Math.round(lastTarget.x + lastExisting.subtree.maxX + FAN_GAP + newHalfW);
+          }
+        }
+      }
+
+      // Collect all collision boxes: every non-group obstacle + every existing sibling & descendant
+      // at their post-delta positions so the newly added node never overlaps anything in 2D.
+      const movedGroupIds = new Set<string>();
+      const existingDeltaById = new Map<string, { readonly dx: number; readonly dy: number }>();
+      for (const item of afterMeasured) {
+        movedGroupIds.add(item.node.id);
+        item.subtree.descendantIds.forEach((d) => movedGroupIds.add(d));
+        if (item.node.id !== newlyAddedId) {
+          const target = targets.get(item.node.id);
+          const dx = target ? target.x - item.node.x : 0;
+          const dy = target ? target.y - item.node.y : 0;
+          existingDeltaById.set(item.node.id, { dx, dy });
+          item.subtree.descendantIds.forEach((d) => existingDeltaById.set(d, { dx, dy }));
+        }
+      }
+
+      const collisionBoxes: {
+        readonly x: number;
+        readonly y: number;
+        readonly halfW: number;
+        readonly halfH: number;
+      }[] = [];
+
+      for (const n of afterNodes) {
+        if (n.id === newlyAddedId) continue;
+        const b = estimateNodeBounds(n);
+        if (!movedGroupIds.has(n.id)) {
+          collisionBoxes.push({ x: n.x, y: n.y, halfW: b.width / 2, halfH: b.height / 2 });
+        } else {
+          const d = existingDeltaById.get(n.id);
+          collisionBoxes.push({
+            x: n.x + (d?.dx ?? 0),
+            y: n.y + (d?.dy ?? 0),
+            halfW: b.width / 2,
+            halfH: b.height / 2,
+          });
+        }
+      }
+
       const PAD_X = 20;
       const PAD_Y = 18;
       const hitsObstacle = (cx: number, cy: number): boolean => {
-        for (const box of obstacleBoxes) {
+        for (const box of collisionBoxes) {
           if (
             Math.abs(box.x - cx) < box.halfW + newHalfW + PAD_X &&
             Math.abs(box.y - cy) < box.halfH + newHalfH + PAD_Y
@@ -836,46 +891,72 @@ function spreadAutoSiblingsInDirection(
             return true;
           }
         }
-        for (const other of measured) {
-          if (other.node.id === newlyAddedId) continue;
-          const otherTarget = targets.get(other.node.id)!;
-          if (
-            Math.abs(otherTarget.x - cx) < other.bounds.width / 2 + newHalfW + PAD_X &&
-            Math.abs(otherTarget.y - cy) < other.bounds.height / 2 + newHalfH + PAD_Y
-          ) {
-            return true;
-          }
-        }
         return false;
       };
 
-      if (hitsObstacle(basePos.x, basePos.y)) {
-        const step = isHorizontal
+      if (hitsObstacle(candidateX, candidateY)) {
+        const fanStep = isHorizontal
           ? Math.max(72, newItem.bounds.height + FAN_GAP)
           : Math.max(180, newItem.bounds.width + FAN_GAP);
-        for (let k = 1; k <= 16; k += 1) {
-          const candA = isHorizontal
-            ? { x: basePos.x, y: Math.round(basePos.y + k * step) }
-            : { x: Math.round(basePos.x + k * step), y: basePos.y };
-          if (!hitsObstacle(candA.x, candA.y)) {
-            targets.set(newlyAddedId, candA);
-            break;
+        const depthStep = isHorizontal
+          ? Math.max(180, newItem.bounds.width + DEPTH_GAP)
+          : Math.max(78, newItem.bounds.height + FAN_GAP);
+        const depthSign = direction === 'right' || direction === 'bottom' ? 1 : -1;
+
+        let resolved = false;
+        const tryFanRange = (startK: number, endK: number) => {
+          for (let k = startK; k <= endK; k += 1) {
+            const candA = isHorizontal
+              ? { x: candidateX, y: Math.round(candidateY + k * fanStep) }
+              : { x: Math.round(candidateX + k * fanStep), y: candidateY };
+            if (!hitsObstacle(candA.x, candA.y)) {
+              candidateX = candA.x;
+              candidateY = candA.y;
+              resolved = true;
+              return;
+            }
+            const candB = isHorizontal
+              ? { x: candidateX, y: Math.round(candidateY - k * fanStep) }
+              : { x: Math.round(candidateX - k * fanStep), y: candidateY };
+            if (!hitsObstacle(candB.x, candB.y)) {
+              candidateX = candB.x;
+              candidateY = candB.y;
+              resolved = true;
+              return;
+            }
           }
-          const candB = isHorizontal
-            ? { x: basePos.x, y: Math.round(basePos.y - k * step) }
-            : { x: Math.round(basePos.x - k * step), y: basePos.y };
-          if (!hitsObstacle(candB.x, candB.y)) {
-            targets.set(newlyAddedId, candB);
-            break;
+        };
+
+        // 1. Prefer a small local nudge along the same sibling column/row
+        tryFanRange(1, 2);
+        // 2. If squeezed between neighboring quadrants (e.g. bottom vs left/right trees),
+        //    step cleanly outward along the branch direction instead of leaping sideways
+        if (!resolved) {
+          for (let d = 1; d <= 6; d += 1) {
+            const candOut = isHorizontal
+              ? { x: Math.round(candidateX + depthSign * d * depthStep), y: candidateY }
+              : { x: candidateX, y: Math.round(candidateY + depthSign * d * depthStep) };
+            if (!hitsObstacle(candOut.x, candOut.y)) {
+              candidateX = candOut.x;
+              candidateY = candOut.y;
+              resolved = true;
+              break;
+            }
           }
         }
+        // 3. Fallback extended fan-axis search
+        if (!resolved) {
+          tryFanRange(3, 20);
+        }
       }
+
+      targets.set(newlyAddedId, { x: candidateX, y: candidateY });
     }
   }
 
-  // Apply rigid (dx, dy) deltas to each sibling AND all of its descendants, while persisting backfilled offsets
+  // Apply rigid (dx, dy) deltas to each sibling AND all of its descendants.
   const deltaById = new Map<string, { readonly dx: number; readonly dy: number }>();
-  for (const item of measured) {
+  for (const item of afterMeasured) {
     const target = targets.get(item.node.id);
     if (!target) continue;
     const dx = target.x - item.node.x;
@@ -887,29 +968,23 @@ function spreadAutoSiblingsInDirection(
     });
   }
 
-  if (deltaById.size === 0 && inferredOffsets.size === 0) return nodes;
+  if (deltaById.size === 0) return afterNodes;
 
-  return nodes.map((n) => {
+  return afterNodes.map((n) => {
     const delta = deltaById.get(n.id);
-    const offset = inferredOffsets.get(n.id);
-    const shouldPersistOffset =
-      offset !== undefined &&
-      n.userPositioned &&
-      n.offsetX === undefined &&
-      n.offsetY === undefined;
-    if (!delta && !shouldPersistOffset) return n;
+    if (!delta) return n;
     return {
       ...n,
-      ...(delta ? { x: Math.round(n.x + delta.dx), y: Math.round(n.y + delta.dy) } : {}),
-      ...(shouldPersistOffset ? { offsetX: offset.ox, offsetY: offset.oy } : {}),
+      x: Math.round(n.x + delta.dx),
+      y: Math.round(n.y + delta.dy),
     };
   });
 }
 
 /**
  * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left').
- * Evenly expands siblings around the parent while preserving every moved node's relative offset
- * `(offsetX, offsetY)` so moved nodes smoothly make room without snapping back or overlapping.
+ * Differentially expands siblings and ancestors so fresh trees stay symmetric while manually
+ * positioned or legacy nodes preserve their exact relative positions without snapping or colliding.
  */
 export function addBalancedBranchNode(
   nodes: readonly MindMapNode[],
@@ -946,18 +1021,29 @@ export function addBalancedBranchNode(
     return { nextNodes, newNodeId };
   }
 
-  // 1. Evenly fan this parent's siblings in `direction` while preserving relative offsets
-  let nextNodes = spreadAutoSiblingsInDirection(withNewNode, parentId, direction, newNodeId);
+  // 1. Differentially fan this parent's siblings in `direction` while preserving relative positions
+  let nextNodes = spreadAutoSiblingsInDirection(
+    withNewNode,
+    nodes,
+    parentId,
+    direction,
+    newNodeId,
+  );
 
-  // 2. Walk up through ancestors so expanding level-2/3 subtrees smoothly widen ancestor spacing
-  //    while preserving EVERY ancestor's relative offset `(offsetX, offsetY)`.
+  // 2. Walk up through ancestors so genuinely expanding subtrees smoothly widen ancestor spacing
+  //    without moving anything when a subtree's span along the ancestor's fan axis did not change.
   let currentId: string | null = parentId;
   let guard = 0;
   while (currentId && guard < 8) {
     guard += 1;
     const currNode = nextNodes.find((n) => n.id === currentId);
     if (!currNode || !currNode.parentId || !currNode.direction) break;
-    nextNodes = spreadAutoSiblingsInDirection(nextNodes, currNode.parentId, currNode.direction);
+    nextNodes = spreadAutoSiblingsInDirection(
+      nextNodes,
+      nodes,
+      currNode.parentId,
+      currNode.direction,
+    );
     currentId = currNode.parentId;
   }
 
