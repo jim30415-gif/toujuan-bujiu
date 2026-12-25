@@ -613,18 +613,70 @@ export function useRealtimeSync() {
     }, isPrimaryDriveMode ? 700 : 1500);
   }, [patchWorkspace]);
 
-  const broadcastLocalState = useCallback((next: AppWorkspaceState, notifyTabs = true) => {
-    persistLocalWorkspace(next);
-    if (notifyTabs && channelRef.current && (next.cloud.connected || !next.cloud.user)) {
+  const localPersistTimerRef = useRef<number | null>(null);
+  const pendingLocalPersistRef = useRef<{
+    readonly state: AppWorkspaceState;
+    readonly notifyTabs: boolean;
+  } | null>(null);
+
+  const flushLocalPersistenceNow = useCallback(() => {
+    if (localPersistTimerRef.current !== null) {
+      window.clearTimeout(localPersistTimerRef.current);
+      localPersistTimerRef.current = null;
+    }
+    const pending = pendingLocalPersistRef.current;
+    if (!pending) return;
+    pendingLocalPersistRef.current = null;
+    persistLocalWorkspace(pending.state);
+    if (
+      pending.notifyTabs &&
+      channelRef.current &&
+      (pending.state.cloud.connected || !pending.state.cloud.user)
+    ) {
       const msg: SyncEnvelope = {
         type: 'STATE_SYNC',
         senderId: tabIdRef.current,
-        payload: next,
+        payload: pending.state,
         timestamp: Date.now(),
       };
       channelRef.current.postMessage(msg);
     }
   }, []);
+
+  useEffect(() => {
+    const handleFlush = () => flushLocalPersistenceNow();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushLocalPersistenceNow();
+      }
+    };
+    window.addEventListener('pagehide', handleFlush);
+    window.addEventListener('beforeunload', handleFlush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      flushLocalPersistenceNow();
+      window.removeEventListener('pagehide', handleFlush);
+      window.removeEventListener('beforeunload', handleFlush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [flushLocalPersistenceNow]);
+
+  const broadcastLocalState = useCallback(
+    (next: AppWorkspaceState, notifyTabs = true) => {
+      const prevNotify = pendingLocalPersistRef.current?.notifyTabs ?? false;
+      pendingLocalPersistRef.current = {
+        state: next,
+        notifyTabs: notifyTabs || prevNotify,
+      };
+      if (localPersistTimerRef.current !== null) {
+        window.clearTimeout(localPersistTimerRef.current);
+      }
+      localPersistTimerRef.current = window.setTimeout(() => {
+        flushLocalPersistenceNow();
+      }, 180);
+    },
+    [flushLocalPersistenceNow],
+  );
 
   const commitState = useCallback(
     (
@@ -640,8 +692,9 @@ export function useRealtimeSync() {
         updatedAt: now,
       };
       workspaceRef.current = next;
-      broadcastLocalState(next, notifyTabs);
+      // Paint React UI immediately BEFORE scheduling JSON.stringify / localStorage serialization
       setWorkspace(next);
+      broadcastLocalState(next, notifyTabs);
       if (!skipDriveAutoSave) {
         schedulePersonalDriveAutoSave();
       }

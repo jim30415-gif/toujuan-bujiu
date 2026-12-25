@@ -147,7 +147,7 @@ const DIRECTION_BUTTONS: readonly {
   },
 ];
 
-export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
+export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
   node,
   zoom,
   isSelected,
@@ -193,6 +193,13 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   const isComposingRef = useRef(false);
   const liveTextTimerRef = useRef<number | null>(null);
   const lastNewlinePointerAtRef = useRef<number>(0);
+  const lastAddPointerTsRef = useRef<number>(0);
+  const addBtnPointerRef = useRef<{
+    readonly dir: BranchDirection;
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+  } | null>(null);
   const onCommitTextRef = useRef(onCommitText);
   onCommitTextRef.current = onCommitText;
   const onLiveTextChangeRef = useRef(onLiveTextChange);
@@ -383,7 +390,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Laptop trackpad tap-to-click can release within the same tick and throw NotFoundError;
+      // never abort pointerStateRef setup so the click still selects/edits immediately!
+    }
     pointerStateRef.current = {
       mode: isSelected ? 'selected-drag-or-edit' : 'pending-select-or-pan',
       pointerId: e.pointerId,
@@ -404,7 +416,8 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     const dist = Math.hypot(dx, dy);
 
     if (state.mode === 'pending-select-or-pan') {
-      if (dist > 5) {
+      // Allow up to 9px of physical laptop clickpad press jitter before treating as canvas pan
+      if (dist > 9) {
         state.mode = 'panning-canvas';
         state.moved = true;
         setIsPanningFromNode(true);
@@ -419,7 +432,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       return;
     }
 
-    if (!state.moved && dist > 4) {
+    if (!state.moved && dist > 7) {
       state.moved = true;
       onDragStart(node.id);
     }
@@ -436,8 +449,12 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
     if (!state || state.pointerId !== e.pointerId) return;
 
     pointerStateRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic / already-released pointer capture errors
     }
 
     const isCleanRelease = e.type === 'pointerup';
@@ -699,7 +716,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           setIsHovered(false);
         }
       }}
-      className={`group absolute left-0 top-0 p-12 select-none pointer-events-none ${
+      className={`group absolute left-0 top-0 p-9 select-none pointer-events-none ${
         isDragging || isResizing
           ? 'z-[34]'
           : isEditing
@@ -1115,6 +1132,13 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                 onAddSibling,
             );
             const buttonLabel = isParentFacing ? '新增同排子節點（Ctrl+S）' : label;
+            const triggerAdd = () => {
+              if (isParentFacing && onAddSibling) {
+                onAddSibling(node.id);
+              } else {
+                onAddBranch(node.id, dir);
+              }
+            };
             return (
               <button
                 key={dir}
@@ -1122,14 +1146,56 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
                 aria-label={buttonLabel}
                 title={buttonLabel}
                 data-sibling-add={isParentFacing ? 'true' : undefined}
-                onPointerDown={(e) => e.stopPropagation()}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 && e.pointerType === 'mouse') return;
+                  e.stopPropagation();
+                  // On mouse/trackpad, fire immediately on pointerDown so rapid clicks or
+                  // clickpad jitter during the 200ms layout transition NEVER drop a click!
+                  if (e.pointerType === 'mouse') {
+                    e.preventDefault();
+                    lastAddPointerTsRef.current = performance.now();
+                    triggerAdd();
+                    return;
+                  }
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore capture error
+                  }
+                  addBtnPointerRef.current = {
+                    dir,
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                  };
+                }}
+                onPointerUp={(e) => {
+                  const st = addBtnPointerRef.current;
+                  if (!st || st.pointerId !== e.pointerId || st.dir !== dir) return;
+                  addBtnPointerRef.current = null;
+                  e.stopPropagation();
+                  try {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                  } catch {
+                    // ignore release error
+                  }
+                  if (Math.hypot(e.clientX - st.startX, e.clientY - st.startY) <= 18) {
+                    lastAddPointerTsRef.current = performance.now();
+                    triggerAdd();
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  if (addBtnPointerRef.current?.pointerId === e.pointerId) {
+                    addBtnPointerRef.current = null;
+                  }
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (isParentFacing && onAddSibling) {
-                    onAddSibling(node.id);
-                  } else {
-                    onAddBranch(node.id, dir);
-                  }
+                  // Deduplicate pointerDown/pointerUp trigger; still handles keyboard Enter/Space & synthetic clicks
+                  if (performance.now() - lastAddPointerTsRef.current < 320) return;
+                  triggerAdd();
                 }}
                 className={`absolute ${positionClass} w-9 h-9 flex z-20 transition-opacity duration-150 tactile-press ${
                   handlesVisible
@@ -1146,6 +1212,8 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
       </div>
     </div>
   );
-};
+});
+
+MindMapNodeCard.displayName = 'MindMapNodeCard';
 
 export default MindMapNodeCard;

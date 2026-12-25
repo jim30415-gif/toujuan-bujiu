@@ -108,7 +108,24 @@ export function doesStrokeIntersectPoint(
   return false;
 }
 
-export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
+interface CachedStrokePath {
+  readonly variablePath: string | null;
+  readonly smoothPath: string;
+}
+
+const strokePathCache = new WeakMap<FreehandStroke, CachedStrokePath>();
+
+function getCachedStrokePath(stroke: FreehandStroke): CachedStrokePath {
+  const existing = strokePathCache.get(stroke);
+  if (existing) return existing;
+  const variablePath = buildVariableWidthStrokePath(stroke);
+  const smoothPath = variablePath ? '' : pointsToSmoothSvgPath(stroke.points);
+  const computed: CachedStrokePath = { variablePath, smoothPath };
+  strokePathCache.set(stroke, computed);
+  return computed;
+}
+
+export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = React.memo(({
   strokes,
   activeStroke,
   remoteLiveStrokes = [],
@@ -171,8 +188,9 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
                 ? 0.88
                 : 0.94;
 
+        const { variablePath, smoothPath } = getCachedStrokePath(stroke);
+
         // Variable-width polygon rendering for GoodNotes Fountain & Brush pens
-        const variablePath = buildVariableWidthStrokePath(stroke);
         if (variablePath) {
           return (
             <path
@@ -191,14 +209,13 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
           );
         }
 
-        const pathData = pointsToSmoothSvgPath(stroke.points);
-        if (!pathData) return null;
+        if (!smoothPath) return null;
 
         return (
           <path
             key={stroke.id}
             data-remote-live-stroke={isRemoteLive ? 'true' : undefined}
-            d={pathData}
+            d={smoothPath}
             fill="none"
             stroke={isDefaultDarkInk ? 'currentColor' : stroke.color}
             strokeWidth={stroke.size}
@@ -242,6 +259,8 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
       )}
     </svg>
   );
-};
+});
+
+FreehandInkLayer.displayName = 'FreehandInkLayer';
 
 export default FreehandInkLayer;

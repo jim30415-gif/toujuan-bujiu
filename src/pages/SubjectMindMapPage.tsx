@@ -717,27 +717,65 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     });
   }, []);
 
-  // Non-passive wheel listener for smooth Ctrl/Meta+wheel zoom and trackpad pan
+  // Non-passive wheel listener with rAF coalescing so 120Hz laptop trackpad inertia never starves clicks
   useEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
-    const handleWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) {
-        e.preventDefault();
-        const factor = Math.exp(-e.deltaY * 0.0022);
-        zoomAtPoint(cameraRef.current.zoom * factor, e.clientX, e.clientY);
-      } else {
-        e.preventDefault();
+    let wheelRafId: number | null = null;
+    let pendingPanX = 0;
+    let pendingPanY = 0;
+    let pendingZoomScale = 1;
+    let lastZoomClientX = 0;
+    let lastZoomClientY = 0;
+
+    const flushWheel = () => {
+      wheelRafId = null;
+      if (pendingZoomScale !== 1) {
+        const scale = pendingZoomScale;
+        pendingZoomScale = 1;
+        zoomAtPoint(cameraRef.current.zoom * scale, lastZoomClientX, lastZoomClientY);
+      }
+      if (pendingPanX !== 0 || pendingPanY !== 0) {
+        const dx = pendingPanX;
+        const dy = pendingPanY;
+        pendingPanX = 0;
+        pendingPanY = 0;
         setCamera((prev) => ({
           ...prev,
-          panX: prev.panX - e.deltaX,
-          panY: prev.panY - e.deltaY,
+          panX: prev.panX - dx,
+          panY: prev.panY - dy,
         }));
       }
     };
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        pendingZoomScale *= Math.exp(-e.deltaY * 0.0022);
+        lastZoomClientX = e.clientX;
+        lastZoomClientY = e.clientY;
+      } else {
+        pendingPanX += e.deltaX;
+        pendingPanY += e.deltaY;
+      }
+      if (wheelRafId === null) {
+        wheelRafId = window.requestAnimationFrame(flushWheel);
+      }
+    };
+
     el.addEventListener('wheel', handleWheel, { passive: false });
-    return () => el.removeEventListener('wheel', handleWheel);
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+      if (wheelRafId !== null) window.cancelAnimationFrame(wheelRafId);
+    };
   }, [zoomAtPoint]);
+
+  const handleNodeTypingActivity = useCallback(
+    (id: string) => {
+      ensureNodeInTypingZone(id, false);
+    },
+    [ensureNodeInTypingZone],
+  );
 
   const isRoomSyncedToCollab = useMemo(
     () =>
@@ -3106,7 +3144,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 onCommitText={handleCommitNodeText}
                 onLiveTextChange={handleLiveNodeTextChange}
                 onCancelEdit={handleCancelEditNode}
-                onTypingActivity={(id) => ensureNodeInTypingZone(id, false)}
+                onTypingActivity={handleNodeTypingActivity}
                 onAddBranch={handleAddBranch}
                 onAddSibling={handleAddSibling}
                 onDeleteNode={handleDeleteNode}
