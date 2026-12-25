@@ -702,157 +702,81 @@ function createSampleProductMindMap(): SubjectMindMap {
   };
 }
 
-export const INITIAL_GROUPS: readonly StudyGroup[] = [
-  {
-    id: 'grp-law-club',
+export const INITIAL_GROUPS: readonly StudyGroup[] = [];
+
+const LEGACY_DEMO_ROOM_SIGNATURES: Record<
+  string,
+  { readonly code: string; readonly name: string; readonly subjectIds: readonly string[] }
+> = {
+  'grp-law-club': {
     code: 'LAW-2026',
     name: '法研讀書會',
-    isEmpty: false,
-    sealText: '法',
-    themeColor: '#5E8E78',
-    iconKey: 'nodes',
-    createdAt: Date.now() - 86400000 * 3,
-    members: DEFAULT_COLLABORATORS,
-    subjects: [
-      {
-        id: 'subj-civil-law',
-        name: '民法總則',
-        variantIndex: 0,
-        blobColor: 'sage',
-        blobSize: 'large',
-        position: { x: 30, y: 35 },
-        createdAt: Date.now() - 86400000 * 3,
-        updatedAt: Date.now() - 600000,
-        mindMap: createSampleLawMindMap(),
-      },
-      {
-        id: 'subj-criminal-law',
-        name: '刑法分則',
-        variantIndex: 1,
-        blobColor: 'blue',
-        blobSize: 'medium',
-        position: { x: 52, y: 30 },
-        createdAt: Date.now() - 86400000 * 2,
-        updatedAt: Date.now() - 1800000,
-        mindMap: createBlankSubjectMindMap('刑法分則體系'),
-      },
-      {
-        id: 'subj-admin-law',
-        name: '行政法救濟',
-        variantIndex: 2,
-        blobColor: 'terracotta',
-        blobSize: 'large',
-        position: { x: 70, y: 44 },
-        createdAt: Date.now() - 86400000 * 2,
-        updatedAt: Date.now() - 3600000,
-        mindMap: createBlankSubjectMindMap('行政爭訟與救濟'),
-      },
-      {
-        id: 'subj-infosec',
-        name: '資訊安全',
-        variantIndex: 3,
-        blobColor: 'caramel',
-        blobSize: 'medium',
-        position: { x: 37, y: 66 },
-        createdAt: Date.now() - 86400000,
-        updatedAt: Date.now() - 5200000,
-        mindMap: createBlankSubjectMindMap('資訊安全與密碼學'),
-      },
-      {
-        id: 'subj-securities',
-        name: '證券交易法',
-        variantIndex: 4,
-        blobColor: 'lavender',
-        blobSize: 'small',
-        position: { x: 60, y: 69 },
-        createdAt: Date.now() - 86400000,
-        updatedAt: Date.now() - 7200000,
-        mindMap: createBlankSubjectMindMap('證券交易法要點'),
-      },
+    subjectIds: [
+      'subj-civil-law',
+      'subj-criminal-law',
+      'subj-admin-law',
+      'subj-infosec',
+      'subj-securities',
     ],
   },
-  {
-    id: 'grp-product-2026',
+  'grp-product-2026': {
     code: 'NDS-8421',
     name: '2026 年度產品策略',
-    isEmpty: false,
-    sealText: '策',
-    themeColor: '#5C81A8',
-    iconKey: 'layers',
-    createdAt: Date.now() - 86400000 * 5,
-    members: DEFAULT_COLLABORATORS,
-    subjects: [
-      {
-        id: 'subj-roadmap',
-        name: '年度產品路線圖',
-        variantIndex: 5,
-        blobColor: 'rose',
-        blobSize: 'large',
-        position: { x: 34, y: 42 },
-        createdAt: Date.now() - 86400000 * 4,
-        updatedAt: Date.now() - 900000,
-        mindMap: createSampleProductMindMap(),
-      },
-      {
-        id: 'subj-research',
-        name: '用戶訪談洞察',
-        variantIndex: 9,
-        blobColor: 'mint',
-        blobSize: 'medium',
-        position: { x: 62, y: 38 },
-        createdAt: Date.now() - 86400000 * 3,
-        updatedAt: Date.now() - 2100000,
-        mindMap: createBlankSubjectMindMap('用戶研究與訪談洞察'),
-      },
-      {
-        id: 'subj-design-sys',
-        name: '介面原型規範',
-        variantIndex: 11,
-        blobColor: 'periwinkle',
-        blobSize: 'medium',
-        position: { x: 50, y: 66 },
-        createdAt: Date.now() - 86400000 * 2,
-        updatedAt: Date.now() - 3400000,
-        mindMap: createBlankSubjectMindMap('設計系統與互動規範'),
-      },
-    ],
+    subjectIds: ['subj-roadmap', 'subj-research', 'subj-design-sys'],
   },
-  {
-    id: 'grp-dev-arch',
+  'grp-dev-arch': {
     code: 'DEV-1904',
     name: '系統模組與演算法',
-    isEmpty: false,
-    sealText: '研',
-    themeColor: '#7C72A8',
-    iconKey: 'grid',
-    createdAt: Date.now() - 86400000 * 7,
-    members: DEFAULT_COLLABORATORS,
-    subjects: [
-      {
-        id: 'subj-algo-core',
-        name: '資料結構與演算法',
-        variantIndex: 10,
-        blobColor: 'mistCyan',
-        blobSize: 'large',
-        position: { x: 36, y: 46 },
-        createdAt: Date.now() - 86400000 * 5,
-        updatedAt: Date.now() - 1200000,
-        mindMap: createBlankSubjectMindMap('資料結構與演算法'),
-      },
-      {
-        id: 'subj-distributed',
-        name: '分散式資料庫',
-        variantIndex: 6,
-        blobColor: 'apricot',
-        blobSize: 'medium',
-        position: { x: 64, y: 52 },
-        createdAt: Date.now() - 86400000 * 3,
-        updatedAt: Date.now() - 4200000,
-        mindMap: createBlankSubjectMindMap('分散式系統與一致性'),
-      },
-    ],
+    subjectIds: ['subj-algo-core', 'subj-distributed'],
   },
-];
+};
+
+const LEGACY_SAMPLE_NODE_COUNTS: Record<string, number> = {
+  'subj-civil-law': createSampleLawMindMap().nodes.length,
+  'subj-criminal-law': 1,
+  'subj-admin-law': 1,
+  'subj-infosec': 1,
+  'subj-securities': 1,
+  'subj-roadmap': createSampleProductMindMap().nodes.length,
+  'subj-research': 1,
+  'subj-design-sys': 1,
+  'subj-algo-core': 1,
+  'subj-distributed': 1,
+};
+
+/**
+ * Removes untouched pre-seeded legacy demo rooms from returning users' localStorage / Drive backups,
+ * while strictly preserving any group the user created, renamed, drew on, edited, or synced to collab.
+ */
+export function pruneUntouchedLegacyDemoGroups(
+  groups: readonly StudyGroup[],
+): readonly StudyGroup[] {
+  return groups.filter((group) => {
+    if (group.isEmpty) return false;
+    if (group.syncOrigin === 'supabase' || group.syncOrigin === 'backend') {
+      return true;
+    }
+    const sig = LEGACY_DEMO_ROOM_SIGNATURES[group.id];
+    if (!sig) return true;
+    if (group.code !== sig.code || group.name !== sig.name) return true;
+    if (group.subjects.length !== sig.subjectIds.length) return true;
+
+    const allSubjectsUntouched = group.subjects.every((subj, idx) => {
+      if (subj.id !== sig.subjectIds[idx]) return false;
+      const expectedCount = LEGACY_SAMPLE_NODE_COUNTS[subj.id];
+      if (expectedCount !== undefined && subj.mindMap.nodes.length !== expectedCount) {
+        return false;
+      }
+      if (subj.mindMap.strokes.length > 0 || subj.mindMap.images.length > 0) {
+        return false;
+      }
+      return true;
+    });
+
+    // Drop ONLY if 100% untouched legacy demo room
+    return !allSubjectsUntouched;
+  });
+}
 
 // Public template rooms that users can test-join by room code when offline
 export const JOINABLE_DIRECTORY_GROUPS: Record<string, StudyGroup> = {

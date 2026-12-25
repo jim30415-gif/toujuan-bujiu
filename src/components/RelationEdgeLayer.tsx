@@ -95,6 +95,13 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   const onUpdateRelationLabelRef = useRef(onUpdateRelationLabel);
   onUpdateRelationLabelRef.current = onUpdateRelationLabel;
   const dragRef = useRef<ActiveRelationDrag | null>(null);
+  const pendingSelectRef = useRef<{
+    readonly relationId: string;
+    readonly pointerId: number;
+    readonly startClientX: number;
+    readonly startClientY: number;
+    moved: boolean;
+  } | null>(null);
   const suppressNextClickRef = useRef<number>(0);
 
   const nodeMap = useMemo(() => {
@@ -420,7 +427,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   />
                 )}
 
-                {/* Wide invisible hit target: drag anywhere on the arc to bend/reposition, click to select */}
+                {/* Wide invisible hit target: click to select; once selected, drag to bend/reposition */}
                 {interactive && (
                   <path
                     d={geom.path}
@@ -430,14 +437,55 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                     className={
                       isDraggingCurve
                         ? 'pointer-events-auto cursor-grabbing'
-                        : 'pointer-events-auto cursor-grab'
+                        : isSelected
+                          ? 'pointer-events-auto cursor-grab'
+                          : 'pointer-events-auto cursor-pointer'
                     }
-                    onPointerDown={(e) =>
-                      beginDrag(e, 'curve', relation.id, geom.controlOffsetX, geom.controlOffsetY)
-                    }
-                    onPointerMove={moveDrag}
-                    onPointerUp={(e) => endDrag(e)}
-                    onPointerCancel={(e) => endDrag(e)}
+                    onPointerDown={(e) => {
+                      if (!isSelected) {
+                        pendingSelectRef.current = {
+                          relationId: relation.id,
+                          pointerId: e.pointerId,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          moved: false,
+                        };
+                        return;
+                      }
+                      beginDrag(e, 'curve', relation.id, geom.controlOffsetX, geom.controlOffsetY);
+                    }}
+                    onPointerMove={(e) => {
+                      const pending = pendingSelectRef.current;
+                      if (pending && pending.pointerId === e.pointerId && !pending.moved) {
+                        if (
+                          Math.hypot(
+                            e.clientX - pending.startClientX,
+                            e.clientY - pending.startClientY,
+                          ) >= 6
+                        ) {
+                          pending.moved = true;
+                        }
+                      }
+                      moveDrag(e);
+                    }}
+                    onPointerUp={(e) => {
+                      const pending = pendingSelectRef.current;
+                      if (pending && pending.pointerId === e.pointerId) {
+                        pendingSelectRef.current = null;
+                        if (!pending.moved) {
+                          e.stopPropagation();
+                          onSelectRelation(relation.id);
+                        }
+                        return;
+                      }
+                      endDrag(e);
+                    }}
+                    onPointerCancel={(e) => {
+                      if (pendingSelectRef.current?.pointerId === e.pointerId) {
+                        pendingSelectRef.current = null;
+                      }
+                      endDrag(e);
+                    }}
                     onClick={(e) => e.stopPropagation()}
                   />
                 )}
@@ -570,20 +618,62 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   e.stopPropagation();
                   return;
                 }
+                // Anti-misclick: if NOT selected yet, let canvas handle any drag/pan smoothly;
+                // only record a pending tap so a clean tap selects without dragging or opening editor.
+                if (!isSelected) {
+                  pendingSelectRef.current = {
+                    relationId: relation.id,
+                    pointerId: e.pointerId,
+                    startClientX: e.clientX,
+                    startClientY: e.clientY,
+                    moved: false,
+                  };
+                  return;
+                }
                 beginDrag(e, 'label', relation.id, geom.labelOffsetX, geom.labelOffsetY);
               }}
               onPointerMove={(e) => {
-                if (!isEditing) moveDrag(e);
+                if (isEditing) return;
+                const pending = pendingSelectRef.current;
+                if (pending && pending.pointerId === e.pointerId && !pending.moved) {
+                  if (
+                    Math.hypot(
+                      e.clientX - pending.startClientX,
+                      e.clientY - pending.startClientY,
+                    ) >= 6
+                  ) {
+                    pending.moved = true;
+                  }
+                }
+                moveDrag(e);
               }}
               onPointerUp={(e) => {
                 if (isEditing) return;
+                const pending = pendingSelectRef.current;
+                if (pending && pending.pointerId === e.pointerId) {
+                  pendingSelectRef.current = null;
+                  if (!pending.moved) {
+                    e.stopPropagation();
+                    onSelectRelation(relation.id);
+                  }
+                  return;
+                }
                 endDrag(e, () => {
                   onSelectRelation(relation.id);
                   onStartEditRelation(relation.id);
                 });
               }}
               onPointerCancel={(e) => {
+                if (pendingSelectRef.current?.pointerId === e.pointerId) {
+                  pendingSelectRef.current = null;
+                }
                 if (!isEditing) endDrag(e);
+              }}
+              onDoubleClick={(e) => {
+                if (!interactive || isEditing) return;
+                e.stopPropagation();
+                onSelectRelation(relation.id);
+                onStartEditRelation(relation.id);
               }}
             >
               <div
@@ -596,7 +686,9 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                     ? ''
                     : isDraggingLabel
                       ? 'cursor-grabbing'
-                      : 'cursor-grab'
+                      : isSelected
+                        ? 'cursor-grab'
+                        : 'cursor-pointer'
                 }`}
               >
                 {!isEditing && interactive && (

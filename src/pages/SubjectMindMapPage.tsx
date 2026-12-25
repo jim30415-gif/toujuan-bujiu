@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle2, MousePointer2 } from 'lucide-react';
 import { CanvasImageFrame } from '../components/CanvasImageFrame';
+import { FloatingPenOrb } from '../components/FloatingPenOrb';
 import {
   doesStrokeIntersectPoint,
   FreehandInkLayer,
@@ -24,6 +25,7 @@ import {
   deleteNodeAndSubtree,
   deleteNodesAndSubtrees,
   estimateNodeBounds,
+  rearrangeAllMindMapNodes,
 } from '../hooks/useMindMapLayout';
 import { usePdfMindMap } from '../hooks/usePdfMindMap';
 import { compressImageDataUrlForSupabase } from '../services/cloudDriveService';
@@ -34,12 +36,14 @@ import type {
   CloudSyncState,
   CollaboratorPresence,
   DriveAssetArchiveResult,
+  FloatingOrbSettings,
   FreehandStroke,
   MindMapLiveDelta,
   MindMapNode,
   MindMapRelation,
   MindMapTool,
   PeerActionKind,
+  PenSettings,
   RemoteCursor,
   RemoteLiveStroke,
   StrokePoint,
@@ -48,6 +52,14 @@ import type {
   SubjectMindMap,
 } from '../types';
 import { normalizeHexColor } from '../utils/colorUtils';
+import {
+  detectScribbleEraseStroke,
+  findAttachedNodeIdForStroke,
+  loadPenSettings,
+  savePenSettings,
+  stabilizeStrokePoint,
+  syncAttachedStrokesWithMovedNodes,
+} from '../utils/penStrokeEngine';
 
 export interface SubjectMindMapPageProps {
   readonly group: StudyGroup;
@@ -480,6 +492,94 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     originPanX: number;
     originPanY: number;
   } | null>(null);
+
+  // GoodNotes-style pen settings (persisted in localStorage)
+  const [penSettings, setPenSettings] = useState<PenSettings>(loadPenSettings);
+  const handleUpdatePenSettings = useCallback((patch: Partial<PenSettings>) => {
+    setPenSettings((prev) => {
+      const next: PenSettings = { ...prev, ...patch };
+      savePenSettings(next);
+      return next;
+    });
+  }, []);
+
+  // Floating Apple Pencil quick-switch orb settings (persisted in localStorage)
+  const [orbSettings, setOrbSettings] = useState<FloatingOrbSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem('nodes_floating_orb_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<FloatingOrbSettings>;
+        return {
+          visible: typeof parsed.visible === 'boolean' ? parsed.visible : true,
+          mode: parsed.mode === 'expand' || parsed.mode === 'toggle' ? parsed.mode : 'toggle',
+          pair:
+            Array.isArray(parsed.pair) && parsed.pair.length === 2
+              ? [parsed.pair[0], parsed.pair[1]]
+              : ['brush', 'eraser'],
+          x: typeof parsed.x === 'number' ? Math.max(0.05, Math.min(0.95, parsed.x)) : 0.93,
+          y: typeof parsed.y === 'number' ? Math.max(0.14, Math.min(0.9, parsed.y)) : 0.78,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {
+      visible: true,
+      mode: 'toggle',
+      pair: ['brush', 'eraser'],
+      x: 0.93,
+      y: 0.78,
+    };
+  });
+  const handleUpdateOrbSettings = useCallback((patch: Partial<FloatingOrbSettings>) => {
+    setOrbSettings((prev) => {
+      const next: FloatingOrbSettings = { ...prev, ...patch };
+      try {
+        window.localStorage.setItem('nodes_floating_orb_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Apple Pencil Hover preview & 1-click rearrange confirmation modal state
+  const [hoverPreview, setHoverPreview] = useState<{
+    readonly x: number;
+    readonly y: number;
+    readonly radius: number;
+    readonly color: string;
+    readonly isEraser?: boolean;
+  } | null>(null);
+  const [rearrangeConfirmOpen, setRearrangeConfirmOpen] = useState(false);
+
+  // Hold-to-snap straight line refs
+  const straightLineTimerRef = useRef<number | null>(null);
+  const straightLineAnchorRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const clearStraightLineTimer = useCallback(() => {
+    if (straightLineTimerRef.current !== null) {
+      window.clearTimeout(straightLineTimerRef.current);
+      straightLineTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearStraightLineTimer, [clearStraightLineTimer]);
+
+  // Best-effort hardware stylus side-button / Apple Pencil double-tap toggle listener
+  useEffect(() => {
+    const handleStylusAux = (ev: MouseEvent) => {
+      if (ev.button === 5 || ev.button === 2) {
+        const ptr = ev as unknown as PointerEvent;
+        if (ptr.pointerType !== 'pen') return;
+        ev.preventDefault();
+        setActiveTool((prev) => {
+          const [toolA, toolB] = orbSettings.pair;
+          return prev === toolA ? toolB : toolA;
+        });
+      }
+    };
+    window.addEventListener('auxclick', handleStylusAux);
+    return () => window.removeEventListener('auxclick', handleStylusAux);
+  }, [orbSettings.pair]);
 
   // Stylus-only drawing mode (default ON: prevents palm marks/breaks on iPad; desktop mouse still works; 1-tap toggle for finger drawing)
   const [stylusOnly, setStylusOnly] = useState<boolean>(() => {
@@ -1240,6 +1340,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       commitWithUndo((prev) => ({
         ...prev,
         nodes: result.nextNodes,
+        strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, result.nextNodes, prev.strokes),
       }));
       setSelectedNodeIds([result.newNodeId]);
       setEditingNodeId(null);
@@ -1251,9 +1352,44 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const handleAddBranchRef = useRef(handleAddBranch);
   handleAddBranchRef.current = handleAddBranch;
 
+  const handleAddSibling = useCallback(
+    (nodeId: string) => {
+      const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (!target || !target.parentId) {
+        showToast('目前為核心節點，沒有前一層父節點');
+        return;
+      }
+      handleAddBranch(target.parentId, target.direction ?? 'right');
+    },
+    [handleAddBranch, showToast],
+  );
+
+  const handleConfirmRearrange = useCallback(() => {
+    flushActiveInlineEditor();
+    setRearrangeConfirmOpen(false);
+    commitWithUndo((prev) => {
+      const nextNodes = rearrangeAllMindMapNodes(prev.nodes);
+      return {
+        ...prev,
+        nodes: nextNodes,
+        strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, nextNodes, prev.strokes),
+      };
+    });
+    showToast('已重新排列整張心智圖（可按復原還原）');
+  }, [commitWithUndo, flushActiveInlineEditor, showToast]);
+
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
-      commitWithUndo((prev) => deleteNodeAndSubtree(prev, nodeId));
+      commitWithUndo((prev) => {
+        const nextMap = deleteNodeAndSubtree(prev, nodeId);
+        const aliveIds = new Set(nextMap.nodes.map((n) => n.id));
+        return {
+          ...nextMap,
+          strokes: nextMap.strokes.filter(
+            (s) => !s.attachedNodeId || aliveIds.has(s.attachedNodeId),
+          ),
+        };
+      });
       setSelectedNodeIds((prev) => prev.filter((id) => id !== nodeId));
       setEditingNodeId(null);
     },
@@ -1318,14 +1454,18 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
           });
         });
         onUpdateMindMap(
-          (prev) => ({
-            ...prev,
-            nodes: prev.nodes.map((n) => {
+          (prev) => {
+            const nextNodes = prev.nodes.map((n) => {
               const origin = multi.origins.get(n.id);
               if (!origin) return n;
               return { ...n, x: Math.round(origin.x + dx), y: Math.round(origin.y + dy) };
-            }),
-          }),
+            });
+            return {
+              ...prev,
+              nodes: nextNodes,
+              strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, nextNodes, prev.strokes),
+            };
+          },
           { transient: true },
         );
         if (shouldEmitLive) {
@@ -1337,10 +1477,16 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
 
       onUpdateMindMap(
-        (prev) => ({
-          ...prev,
-          nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x: nextX, y: nextY } : n)),
-        }),
+        (prev) => {
+          const nextNodes = prev.nodes.map((n) =>
+            n.id === nodeId ? { ...n, x: nextX, y: nextY } : n,
+          );
+          return {
+            ...prev,
+            nodes: nextNodes,
+            strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, nextNodes, prev.strokes),
+          };
+        },
         { transient: true },
       );
       if (shouldEmitLive) {
@@ -1360,7 +1506,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       multiDragRef.current = null;
       if (moved && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
-        // Broadcast exact final resting coordinates + mark directly dragged anchor(s) as userPositioned
+        // Broadcast exact final resting coordinates + accumulate relative (offsetX, offsetY) on directly dragged node(s)
         const currentNodes = mindMapRef.current.nodes;
         const finalUpdates: { readonly id: string; readonly x: number; readonly y: number }[] = [];
         if (multi && multi.anchorId === nodeId && multi.origins.size > 1) {
@@ -1376,11 +1522,21 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
           onLiveDelta?.({ kind: 'node-move', updates: finalUpdates });
         }
         const draggedRoots = multi?.directlyDraggedIds ?? new Set<string>([nodeId]);
+        const snapNodesById = new Map(dragSnapshotRef.current.nodes.map((n) => [n.id, n]));
         onUpdateMindMap((prev) => ({
           ...prev,
-          nodes: prev.nodes.map((n) =>
-            draggedRoots.has(n.id) && !n.userPositioned ? { ...n, userPositioned: true } : n,
-          ),
+          nodes: prev.nodes.map((n) => {
+            if (!draggedRoots.has(n.id)) return n;
+            const prevNode = snapNodesById.get(n.id);
+            const deltaX = prevNode ? Math.round(n.x - prevNode.x) : 0;
+            const deltaY = prevNode ? Math.round(n.y - prevNode.y) : 0;
+            return {
+              ...n,
+              userPositioned: true,
+              offsetX: Math.round((n.offsetX ?? 0) + deltaX),
+              offsetY: Math.round((n.offsetY ?? 0) + deltaY),
+            };
+          }),
         }));
       }
       dragSnapshotRef.current = null;
@@ -2001,6 +2157,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     tool: 'brush' | 'highlighter',
     nowPerf: number,
   ) => {
+    clearStraightLineTimer();
+    straightLineAnchorRef.current = null;
+    setHoverPreview(null);
     if (e.pointerType === 'pen') {
       e.preventDefault();
       panGestureRef.current = null;
@@ -2012,12 +2171,25 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     } catch {
       // Safari/iPadOS can throw on rapid pen taps; keep drawing cleanly without aborting
     }
-    const pt = clientToWorld(e.clientX, e.clientY);
+    const rawWorld = clientToWorld(e.clientX, e.clientY);
+    const pt: StrokePoint = {
+      x: rawWorld.x,
+      y: rawWorld.y,
+      pressure: e.pressure,
+      tiltX: e.tiltX,
+      tiltY: e.tiltY,
+      t: nowPerf,
+    };
+    const isHl = tool === 'highlighter';
     const stroke: FreehandStroke = {
       id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       tool,
-      color: tool === 'brush' ? brushColor : highlighterColor,
-      size: tool === 'brush' ? brushSize : 24,
+      color: isHl ? highlighterColor : brushColor,
+      size: isHl ? penSettings.highlighterSize : penSettings.size,
+      penStyle: isHl ? undefined : penSettings.style,
+      opacity: isHl ? penSettings.highlighterOpacity : penSettings.opacity,
+      tipSharpness: isHl ? undefined : penSettings.tipSharpness,
+      pressureSensitivity: isHl ? undefined : penSettings.pressureSensitivity,
       points: [pt],
     };
     activeStrokeRef.current = stroke;
@@ -2037,6 +2209,30 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     if (e.pointerType === 'pen') {
       lastPenActivityTsRef.current = nowPerf;
+      setHoverPreview(null);
+      // Hardware stylus eraser-end / barrel button (Web Pointer button === 5 or buttons & 32):
+      // immediately erase while held down!
+      if (e.button === 5 || (e.buttons & 32) !== 0) {
+        e.preventDefault();
+        panGestureRef.current = null;
+        pinchStateRef.current = null;
+        setIsPanning(false);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        dragSnapshotRef.current = mindMapRef.current;
+        isErasingRef.current = true;
+        activeEraserPointerIdRef.current = e.pointerId;
+        activeEraserMetaRef.current = 'pen';
+        erasedDuringGestureRef.current = false;
+        const pt = clientToWorld(e.clientX, e.clientY);
+        const radius = 18 / cameraRef.current.zoom;
+        setEraserPreview({ x: pt.x, y: pt.y, radius });
+        eraseAtWorldPoint(pt.x, pt.y);
+        return;
+      }
     }
 
     // Hard palm rejection: ignore ALL touch contacts while Apple Pencil / stylus is actively drawing or erasing
@@ -2275,6 +2471,42 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
+    // Apple Pencil Hover (pen tip hovering near screen without pressing down):
+    // show local hover preview ring AND broadcast cursor so co-editing peers see where your Pencil is!
+    const isPenHovering =
+      e.pointerType === 'pen' &&
+      e.buttons === 0 &&
+      e.pressure === 0 &&
+      !activeStrokeRef.current &&
+      !isErasingRef.current;
+
+    if (isPenHovering) {
+      const hoverPt = clientToWorld(e.clientX, e.clientY);
+      const isEraserMode = activeTool === 'eraser';
+      const hoverRadius =
+        isEraserMode
+          ? 18 / cameraRef.current.zoom
+          : activeTool === 'highlighter'
+            ? penSettings.highlighterSize * 0.5
+            : Math.max(2.5, penSettings.size * 0.55);
+      setHoverPreview({
+        x: hoverPt.x,
+        y: hoverPt.y,
+        radius: hoverRadius,
+        color: activeTool === 'highlighter' ? highlighterColor : brushColor,
+        isEraser: isEraserMode,
+      });
+      if (onCursorMove && nowPerf - lastCursorEmitRef.current >= CURSOR_THROTTLE_MS) {
+        lastCursorEmitRef.current = nowPerf;
+        onCursorMove(subject.id, hoverPt.x, hoverPt.y, { activeNodeId: null, action: 'viewing' });
+      }
+      return;
+    }
+
+    if (hoverPreview !== null && (activeStrokeRef.current || isErasingRef.current || e.pointerType !== 'pen')) {
+      setHoverPreview(null);
+    }
+
     // iPadOS Safari recovery: if Safari swallowed a rapid Apple Pencil `pointerdown`
     // and delivered `pointermove` while pen tip is pressed (`buttons & 1` or `pressure > 0`),
     // start the stroke immediately instead of dropping the entire stroke!
@@ -2371,25 +2603,64 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       return;
     }
 
-    // Brush / Highlighter live stroke tracking with high-frequency getCoalescedEvents + rAF render batching
+    // Brush / Highlighter live stroke tracking with high-frequency getCoalescedEvents,
+    // pressure/tilt capture, stabilization, hold-to-snap straight line, and rAF render batching
     if (
       activeStrokeRef.current &&
       (activeStrokePointerIdRef.current === null ||
         activeStrokePointerIdRef.current === e.pointerId)
     ) {
+      const currentStroke = activeStrokeRef.current;
       const nativeEv = e.nativeEvent as PointerEvent;
+
+      // If already snapped into a GoodNotes straight line, dynamically rubber-band the end point!
+      if (currentStroke.isStraightLine && currentStroke.points.length >= 2) {
+        const rawEnd = clientToWorld(e.clientX, e.clientY);
+        const startPt = currentStroke.points[0];
+        let endX = rawEnd.x;
+        let endY = rawEnd.y;
+        // Gentle horizontal/vertical angle snap within 5 degrees for crisp highlights & underlines
+        const angle = Math.abs(Math.atan2(endY - startPt.y, endX - startPt.x));
+        if (angle < 0.085 || Math.abs(angle - Math.PI) < 0.085) {
+          endY = startPt.y;
+        } else if (Math.abs(angle - Math.PI / 2) < 0.085) {
+          endX = startPt.x;
+        }
+        const nextStroke: FreehandStroke = {
+          ...currentStroke,
+          points: [startPt, { x: endX, y: endY, pressure: e.pressure, t: nowPerf }],
+        };
+        activeStrokeRef.current = nextStroke;
+        scheduleActiveStrokeRender();
+        if (nowPerf - lastStrokeDeltaRef.current >= LIVE_STROKE_THROTTLE_MS) {
+          lastStrokeDeltaRef.current = nowPerf;
+          onLiveDelta?.({ kind: 'stroke-live', stroke: nextStroke });
+        }
+        return;
+      }
+
       const coalesced =
         typeof nativeEv.getCoalescedEvents === 'function'
           ? nativeEv.getCoalescedEvents()
           : null;
       const samples = coalesced && coalesced.length > 0 ? coalesced : [nativeEv];
       const minStep = 0.85 / cameraRef.current.zoom;
-      const currentPts = activeStrokeRef.current.points;
+      const currentPts = currentStroke.points;
       let appended: StrokePoint[] | null = null;
       let last = currentPts[currentPts.length - 1];
+      const stab = currentStroke.tool === 'brush' ? penSettings.stabilization : 0.25;
 
       for (const sample of samples) {
-        const pt = clientToWorld(sample.clientX, sample.clientY);
+        const world = clientToWorld(sample.clientX, sample.clientY);
+        const rawPt: StrokePoint = {
+          x: world.x,
+          y: world.y,
+          pressure: sample.pressure,
+          tiltX: sample.tiltX,
+          tiltY: sample.tiltY,
+          t: nowPerf,
+        };
+        const pt = stabilizeStrokePoint(last, rawPt, stab);
         if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minStep) {
           if (!appended) appended = [...currentPts];
           appended.push(pt);
@@ -2399,11 +2670,59 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
       if (appended) {
         const nextStroke: FreehandStroke = {
-          ...activeStrokeRef.current,
+          ...currentStroke,
           points: appended,
         };
         activeStrokeRef.current = nextStroke;
         scheduleActiveStrokeRender();
+
+        // GoodNotes Hold-to-Snap Straight Line timer (resets if pen keeps moving > 5px)
+        const allowAutoStraight =
+          currentStroke.tool === 'highlighter'
+            ? penSettings.highlighterAutoStraight
+            : penSettings.autoStraightLine;
+        if (allowAutoStraight && last) {
+          const anchor = straightLineAnchorRef.current;
+          if (!anchor || Math.hypot(last.x - anchor.x, last.y - anchor.y) > 5) {
+            straightLineAnchorRef.current = { x: last.x, y: last.y };
+            clearStraightLineTimer();
+            straightLineTimerRef.current = window.setTimeout(() => {
+              straightLineTimerRef.current = null;
+              const live = activeStrokeRef.current;
+              if (!live || live.isStraightLine || live.points.length < 4) return;
+              const p0 = live.points[0];
+              const pEnd = live.points[live.points.length - 1];
+              const span = Math.hypot(pEnd.x - p0.x, pEnd.y - p0.y);
+              if (span < 26) return;
+              // Ensure the stroke was reasonably straight (not a full circle or complex Chinese character)
+              let pathLen = 0;
+              for (let i = 1; i < live.points.length; i += 1) {
+                pathLen += Math.hypot(
+                  live.points[i].x - live.points[i - 1].x,
+                  live.points[i].y - live.points[i - 1].y,
+                );
+              }
+              if (pathLen > span * 1.45) return;
+
+              let endX = pEnd.x;
+              let endY = pEnd.y;
+              const angle = Math.abs(Math.atan2(endY - p0.y, endX - p0.x));
+              if (angle < 0.1 || Math.abs(angle - Math.PI) < 0.1) {
+                endY = p0.y;
+              } else if (Math.abs(angle - Math.PI / 2) < 0.1) {
+                endX = p0.x;
+              }
+              const snapped: FreehandStroke = {
+                ...live,
+                isStraightLine: true,
+                points: [p0, { ...pEnd, x: endX, y: endY }],
+              };
+              activeStrokeRef.current = snapped;
+              scheduleActiveStrokeRender();
+              onLiveDelta?.({ kind: 'stroke-live', stroke: snapped });
+            }, 440);
+          }
+        }
 
         if (nowPerf - lastStrokeDeltaRef.current >= LIVE_STROKE_THROTTLE_MS) {
           lastStrokeDeltaRef.current = nowPerf;
@@ -2476,10 +2795,19 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       (activeStrokePointerIdRef.current === null ||
         activeStrokePointerIdRef.current === e.pointerId)
     ) {
+      clearStraightLineTimer();
       let finished = activeStrokeRef.current;
       // Append final lift-off coordinate so rapid short strokes / Chinese dots are never truncated
-      if (e.type !== 'pointercancel') {
-        const endPt = clientToWorld(e.clientX, e.clientY);
+      if (e.type !== 'pointercancel' && !finished.isStraightLine) {
+        const rawEnd = clientToWorld(e.clientX, e.clientY);
+        const endPt: StrokePoint = {
+          x: rawEnd.x,
+          y: rawEnd.y,
+          pressure: e.pressure,
+          tiltX: e.tiltX,
+          tiltY: e.tiltY,
+          t: performance.now(),
+        };
         const last = finished.points[finished.points.length - 1];
         if (!last || Math.hypot(endPt.x - last.x, endPt.y - last.y) >= 0.4 / cameraRef.current.zoom) {
           finished = {
@@ -2497,9 +2825,30 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       activeStrokeMetaRef.current = null;
       setActiveStroke(null);
       onLiveDelta?.({ kind: 'stroke-live', stroke: null });
+
+      // GoodNotes Scribble-to-Erase: rapid back-and-forth scribble over existing ink erases it
+      if (penSettings.scribbleToErase && finished.tool === 'brush') {
+        const scribbleHit = detectScribbleEraseStroke(finished, mindMapRef.current.strokes);
+        if (scribbleHit && scribbleHit.hitIds.length > 0) {
+          const hitSet = new Set(scribbleHit.hitIds);
+          commitWithUndo((prev) => ({
+            ...prev,
+            strokes: prev.strokes.filter((s) => !hitSet.has(s.id)),
+          }));
+          showToast(`已塗抹擦除 ${scribbleHit.hitIds.length} 筆筆跡`);
+          return;
+        }
+      }
+
+      // Auto-bind stroke to a node if drawn over that node so it moves with the node
+      const attachedNodeId = findAttachedNodeIdForStroke(finished, mindMapRef.current.nodes);
+      const finalStroke: FreehandStroke = attachedNodeId
+        ? { ...finished, attachedNodeId }
+        : finished;
+
       commitWithUndo((prev) => ({
         ...prev,
-        strokes: [...prev.strokes, finished],
+        strokes: [...prev.strokes, finalStroke],
       }));
       return;
     }
@@ -2566,6 +2915,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         brushColor={brushColor}
         brushSize={brushSize}
         highlighterColor={highlighterColor}
+        penSettings={penSettings}
+        orbVisible={orbSettings.visible}
         strokeCount={mindMap.strokes.length}
         canUndo={undoStack.length > 0}
         zoom={camera.zoom}
@@ -2580,6 +2931,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onBackToGroup={onBackToGroup}
         onChangeTool={handleChangeTool}
         onAddCoreNode={handleAddCoreNode}
+        onRequestRearrange={() => setRearrangeConfirmOpen(true)}
         onCopySelected={handleCopySelectedNodes}
         onPasteClipboard={handlePasteClipboardNodes}
         onDeleteSelected={handleDeleteSelectedNodes}
@@ -2588,10 +2940,15 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onChangeTextColor={handleChangeTextColor}
         onChangeNodeColor={handleChangeNodeColor}
         onChangeBrushColor={setBrushColor}
-        onChangeBrushSize={setBrushSize}
+        onChangeBrushSize={(sz) => {
+          setBrushSize(sz);
+          handleUpdatePenSettings({ size: sz });
+        }}
         onChangeHighlighterColor={setHighlighterColor}
+        onUpdatePenSettings={handleUpdatePenSettings}
         stylusOnly={stylusOnly}
         onToggleStylusOnly={handleToggleStylusOnly}
+        onToggleOrbVisible={() => handleUpdateOrbSettings({ visible: !orbSettings.visible })}
         onClearStrokes={handleClearStrokes}
         onOpenInsertImage={() => setIsImageModalOpen(true)}
         onExportPdf={() => void handleExportPdf()}
@@ -2615,6 +2972,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onPointerCancel={handleCanvasPointerUp}
         onPointerLeave={() => {
           if (!isErasingRef.current) setEraserPreview(null);
+          setHoverPreview(null);
         }}
         style={{
           touchAction: 'none',
@@ -2641,15 +2999,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             isAutoFocusingCamera ? 'transition-transform duration-200 ease-out' : ''
           }`}
         >
-          {/* 1. Highlighter strokes BELOW nodes & frames (including peers' live strokes) */}
-          <FreehandInkLayer
-            strokes={mindMap.strokes}
-            activeStroke={activeStroke}
-            remoteLiveStrokes={subjectRemoteLiveStrokes}
-            layer="highlighter"
-          />
-
-          {/* 2. Canvas Image Cards (supports node <-> image relation linking!) */}
+          {/* 1. Canvas Image Cards (supports node <-> image relation linking!) */}
           {mindMap.images.map((item) => (
             <CanvasImageFrame
               key={item.id}
@@ -2682,7 +3032,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             />
           ))}
 
-          {/* 3. Parent-Child Branch Curves & Cross-Branch / Image-to-Node Relation Curves + Labels */}
+          {/* 2. Parent-Child Branch Curves & Cross-Branch / Image-to-Node Relation Curves + Labels */}
           <RelationEdgeLayer
             nodes={mindMap.nodes}
             images={mindMap.images}
@@ -2718,7 +3068,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             onRelationTransformEnd={handleRelationTransformEnd}
           />
 
-          {/* 4. Nodes Mind-Map Cards with 4-Directional '+' Expansion, Multi-Select & Live Peer Focus */}
+          {/* 3. Nodes Mind-Map Cards with 4-Directional '+' Expansion, Multi-Select & Live Peer Focus */}
           {mindMap.nodes.map((node) => {
             const nodeIsSelected = selectedNodeSet.has(node.id);
             const nodeIsDragging =
@@ -2749,6 +3099,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 onCancelEdit={handleCancelEditNode}
                 onTypingActivity={(id) => ensureNodeInTypingZone(id, false)}
                 onAddBranch={handleAddBranch}
+                onAddSibling={handleAddSibling}
                 onDeleteNode={handleDeleteNode}
                 onDragStart={handleNodeDragStart}
                 onDragMove={handleNodeDragMove}
@@ -2765,6 +3116,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             );
           })}
 
+          {/* 4. Highlighter strokes ABOVE nodes with blend mode so users can highlight text inside nodes */}
+          <FreehandInkLayer
+            strokes={mindMap.strokes}
+            activeStroke={activeStroke}
+            remoteLiveStrokes={subjectRemoteLiveStrokes}
+            layer="highlighter"
+          />
+
           {/* 4b. Live Marquee Selection Rectangle */}
           {marqueeRect && (
             <div
@@ -2779,13 +3138,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             />
           )}
 
-          {/* 5. Brush annotations ABOVE nodes (including peers' live strokes) + Eraser ring */}
+          {/* 5. Brush annotations ABOVE nodes (including peers' live strokes) + Eraser & Apple Pencil Hover ring */}
           <FreehandInkLayer
             strokes={mindMap.strokes}
             activeStroke={activeStroke}
             remoteLiveStrokes={subjectRemoteLiveStrokes}
             layer="brush"
             eraserPreview={activeTool === 'eraser' ? eraserPreview : null}
+            hoverPreview={hoverPreview}
           />
 
           {/* 6. Real Multiplayer Remote Peer Cursors (Supabase Realtime / WebSocket) */}
@@ -2904,6 +3264,66 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onImportSample={importSampleTextToMindMap}
         onApplyMindMap={handleApplyPdfMindMap}
       />
+
+      {/* Draggable Floating Apple Pencil Quick-Switch Orb */}
+      <FloatingPenOrb
+        activeTool={activeTool}
+        settings={orbSettings}
+        onChangeTool={handleChangeTool}
+        onUpdateSettings={handleUpdateOrbSettings}
+      />
+
+      {/* 1-Click Rearrange Confirmation Modal */}
+      <AnimatePresence>
+        {rearrangeConfirmOpen && (
+          <motion.div
+            key="rearrange-confirm-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="確認一鍵重新排列"
+            data-rearrange-confirm-modal="true"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
+            onClick={() => setRearrangeConfirmOpen(false)}
+            className="fixed inset-0 z-50 bg-ink/40 dark:bg-night-ink/70 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 6 }}
+              transition={{ duration: 0.18 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-2xl bg-surface dark:bg-night-slate border border-line dark:border-night-line shadow-nodes-modal p-5 space-y-4 text-ink dark:text-ink-paper-light"
+            >
+              <div className="space-y-1.5">
+                <h3 className="text-base font-bold">確定要一鍵重新排列嗎？</h3>
+                <p className="text-xs text-muted dark:text-ink-mist leading-relaxed">
+                  這會清除所有節點的手動位置微調，並將整張心智圖重新均勻展開（節點內的螢光筆與畫筆標記會自動跟著節點一起移動）。執行後仍可按「復原」還原。
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRearrangeConfirmOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold border border-line dark:border-night-border bg-paper dark:bg-night-elevated text-ink dark:text-ink-paper-light hover:opacity-90"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-rearrange-confirm-btn="true"
+                  onClick={handleConfirmRearrange}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-ink dark:bg-rootStroke text-surface dark:text-night-ink hover:opacity-90"
+                >
+                  確認重新排列
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

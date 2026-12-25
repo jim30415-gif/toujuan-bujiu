@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, CornerDownLeft, Plus, Trash2 } from 'lucide-react';
 import { APP_COPY, INK_TEXT_COLORS } from '../data/mockData';
+import { getOppositeDirection } from '../hooks/useMindMapLayout';
 import type {
   BranchDirection,
   CollaboratorPresence,
@@ -83,6 +84,7 @@ export interface MindMapNodeCardProps {
   readonly onCancelEdit: () => void;
   readonly onTypingActivity?: (nodeId: string) => void;
   readonly onAddBranch: (nodeId: string, direction: BranchDirection) => void;
+  readonly onAddSibling?: (nodeId: string) => void;
   readonly onDeleteNode: (nodeId: string) => void;
   readonly onDragStart: (nodeId: string) => void;
   readonly onDragMove: (nodeId: string, nextX: number, nextY: number) => void;
@@ -164,6 +166,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
   onCancelEdit,
   onTypingActivity,
   onAddBranch,
+  onAddSibling,
   onDeleteNode,
   onDragStart,
   onDragMove,
@@ -1102,30 +1105,44 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = ({
           </>
         )}
 
-        {/* 4-Directional Circular '+' Fan Expansion Buttons (36x36 hitbox, 26x26 visible badge) */}
+        {/* 4-Directional Circular '+' Fan Expansion Buttons (parent-facing '+' adds a sibling in the same row) */}
         {showDirectionButtons &&
-          DIRECTION_BUTTONS.map(({ dir, label, positionClass }) => (
-            <button
-              key={dir}
-              type="button"
-              aria-label={label}
-              title={label}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onAddBranch(node.id, dir);
-              }}
-              className={`absolute ${positionClass} w-9 h-9 flex z-20 transition-opacity duration-150 tactile-press ${
-                handlesVisible
-                  ? 'opacity-100 pointer-events-auto'
-                  : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto'
-              }`}
-            >
-              <span className="w-[26px] h-[26px] rounded-full bg-surface/95 dark:bg-night-elevated/95 border border-borderStrong dark:border-night-border text-ink dark:text-ink-paper-light shadow-nodes-pill hover:bg-ink hover:text-surface hover:border-ink dark:hover:bg-rootStroke dark:hover:text-night-ink dark:hover:border-rootStroke flex items-center justify-center transition-colors duration-150">
-                <Plus className="w-3.5 h-3.5 stroke-[2.4]" />
-              </span>
-            </button>
-          ))}
+          DIRECTION_BUTTONS.map(({ dir, label, positionClass }) => {
+            const isParentFacing = Boolean(
+              node.parentId &&
+                node.direction &&
+                getOppositeDirection(node.direction) === dir &&
+                onAddSibling,
+            );
+            const buttonLabel = isParentFacing ? '新增同排子節點（Ctrl+S）' : label;
+            return (
+              <button
+                key={dir}
+                type="button"
+                aria-label={buttonLabel}
+                title={buttonLabel}
+                data-sibling-add={isParentFacing ? 'true' : undefined}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isParentFacing && onAddSibling) {
+                    onAddSibling(node.id);
+                  } else {
+                    onAddBranch(node.id, dir);
+                  }
+                }}
+                className={`absolute ${positionClass} w-9 h-9 flex z-20 transition-opacity duration-150 tactile-press ${
+                  handlesVisible
+                    ? 'opacity-100 pointer-events-auto'
+                    : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto'
+                }`}
+              >
+                <span className="w-[26px] h-[26px] rounded-full bg-surface/95 dark:bg-night-elevated/95 border border-borderStrong dark:border-night-border text-ink dark:text-ink-paper-light shadow-nodes-pill hover:bg-ink hover:text-surface hover:border-ink dark:hover:bg-rootStroke dark:hover:text-night-ink dark:hover:border-rootStroke flex items-center justify-center transition-colors duration-150">
+                  <Plus className="w-3.5 h-3.5 stroke-[2.4]" />
+                </span>
+              </button>
+            );
+          })}
       </div>
     </div>
   );

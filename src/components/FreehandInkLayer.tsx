@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { INK_TEXT_COLORS } from '../data/mockData';
 import type { FreehandStroke, RemoteLiveStroke, StrokePoint } from '../types';
+import { buildVariableWidthStrokePath } from '../utils/penStrokeEngine';
 
 export interface FreehandInkLayerProps {
   readonly strokes: readonly FreehandStroke[];
@@ -11,6 +12,13 @@ export interface FreehandInkLayerProps {
     readonly x: number;
     readonly y: number;
     readonly radius: number;
+  } | null;
+  readonly hoverPreview?: {
+    readonly x: number;
+    readonly y: number;
+    readonly radius: number;
+    readonly color: string;
+    readonly isEraser?: boolean;
   } | null;
 }
 
@@ -106,6 +114,7 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
   remoteLiveStrokes = [],
   layer,
   eraserPreview = null,
+  hoverPreview = null,
 }) => {
   const renderedStrokes = useMemo(() => {
     const filtered = strokes.filter((s) => s.tool === layer);
@@ -126,8 +135,9 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
 
   const isHighlighter = layer === 'highlighter';
   const showEraser = layer === 'brush' && eraserPreview !== null;
+  const showHover = layer === 'brush' && hoverPreview !== null && !showEraser;
 
-  if (renderedStrokes.length === 0 && !showEraser) {
+  if (renderedStrokes.length === 0 && !showEraser && !showHover) {
     return null;
   }
 
@@ -145,15 +155,44 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
       }}
       className={
         isHighlighter
-          ? 'absolute overflow-visible pointer-events-none z-[5] mix-blend-multiply dark:mix-blend-screen'
+          ? 'absolute overflow-visible pointer-events-none z-[32] mix-blend-multiply dark:mix-blend-screen'
           : 'absolute overflow-visible pointer-events-none z-[35]'
       }
     >
       {renderedStrokes.map((stroke) => {
-        const pathData = pointsToSmoothSvgPath(stroke.points);
-        if (!pathData) return null;
         const isDefaultDarkInk = !isHighlighter && stroke.color === DEFAULT_INK_HEX;
         const isRemoteLive = stroke.id.startsWith('remote-live-');
+        const resolvedOpacity =
+          typeof stroke.opacity === 'number'
+            ? stroke.opacity
+            : isHighlighter
+              ? 0.85
+              : isRemoteLive
+                ? 0.88
+                : 0.94;
+
+        // Variable-width polygon rendering for GoodNotes Fountain & Brush pens
+        const variablePath = buildVariableWidthStrokePath(stroke);
+        if (variablePath) {
+          return (
+            <path
+              key={stroke.id}
+              data-remote-live-stroke={isRemoteLive ? 'true' : undefined}
+              d={variablePath}
+              fill={isDefaultDarkInk ? 'currentColor' : stroke.color}
+              stroke="none"
+              opacity={resolvedOpacity}
+              className={
+                isDefaultDarkInk
+                  ? 'text-ink-deep dark:text-ink-paper-light'
+                  : undefined
+              }
+            />
+          );
+        }
+
+        const pathData = pointsToSmoothSvgPath(stroke.points);
+        if (!pathData) return null;
 
         return (
           <path
@@ -163,9 +202,9 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
             fill="none"
             stroke={isDefaultDarkInk ? 'currentColor' : stroke.color}
             strokeWidth={stroke.size}
-            strokeLinecap="round"
+            strokeLinecap={isHighlighter ? 'butt' : 'round'}
             strokeLinejoin="round"
-            opacity={isHighlighter ? 0.85 : isRemoteLive ? 0.88 : 0.94}
+            opacity={resolvedOpacity}
             className={
               isDefaultDarkInk
                 ? 'text-ink-deep dark:text-ink-paper-light'
@@ -185,6 +224,20 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = ({
           strokeWidth={1.6}
           strokeDasharray="4 3"
           className="text-cinnabar/80 dark:text-cinnabar-soft"
+        />
+      )}
+
+      {showHover && hoverPreview && (
+        <circle
+          cx={hoverPreview.x}
+          cy={hoverPreview.y}
+          r={Math.max(2.5, hoverPreview.radius)}
+          fill={hoverPreview.isEraser ? 'none' : hoverPreview.color}
+          fillOpacity={hoverPreview.isEraser ? 0 : 0.22}
+          stroke={hoverPreview.isEraser ? 'currentColor' : hoverPreview.color}
+          strokeWidth={1.4}
+          strokeDasharray={hoverPreview.isEraser ? '3 3' : undefined}
+          className={hoverPreview.isEraser ? 'text-cinnabar/80 dark:text-cinnabar-soft' : undefined}
         />
       )}
     </svg>

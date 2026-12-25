@@ -37,6 +37,43 @@ export interface CollaboratorPresence {
   readonly lastSeen: number;
 }
 
+export type PenStyle = 'fountain' | 'ball' | 'brush';
+
+export interface PenSettings {
+  readonly style: PenStyle;
+  readonly size: number;
+  readonly presets: readonly [number, number, number];
+  readonly opacity: number; // 0.15 .. 1
+  readonly pressureSensitivity: number; // 0 .. 1
+  readonly tipSharpness: number; // 0 .. 1
+  readonly stabilization: number; // 0 .. 1
+  readonly autoStraightLine: boolean;
+  readonly scribbleToErase: boolean;
+  readonly highlighterOpacity: number; // 0.15 .. 0.85
+  readonly highlighterSize: number; // 10 .. 44
+  readonly highlighterAutoStraight: boolean;
+}
+
+export type FloatingOrbMode = 'expand' | 'toggle';
+export type QuickSwitchTool = 'select' | 'brush' | 'highlighter' | 'eraser';
+
+export interface FloatingOrbSettings {
+  readonly visible: boolean;
+  readonly mode: FloatingOrbMode;
+  readonly pair: readonly [QuickSwitchTool, QuickSwitchTool];
+  readonly x: number; // viewport ratio 0.04..0.96
+  readonly y: number; // viewport ratio 0.12..0.92
+}
+
+export interface SyncedCloudSettings {
+  readonly supabaseUrl?: string;
+  readonly supabaseAnonKey?: string;
+  readonly aiApiKey?: string;
+  readonly aiApiBaseUrl?: string;
+  readonly aiModel?: string;
+  readonly updatedAt?: number;
+}
+
 export interface MindMapNode {
   readonly id: string;
   readonly text: string;
@@ -51,6 +88,8 @@ export interface MindMapNode {
   readonly width?: number;
   readonly height?: number;
   readonly userPositioned?: boolean;
+  readonly offsetX?: number;
+  readonly offsetY?: number;
   readonly updatedBy?: string;
 }
 
@@ -84,6 +123,9 @@ export interface StrokePoint {
   readonly x: number;
   readonly y: number;
   readonly pressure?: number;
+  readonly tiltX?: number;
+  readonly tiltY?: number;
+  readonly t?: number;
 }
 
 export interface FreehandStroke {
@@ -92,6 +134,12 @@ export interface FreehandStroke {
   readonly color: string;
   readonly size: number;
   readonly points: readonly StrokePoint[];
+  readonly penStyle?: PenStyle;
+  readonly opacity?: number;
+  readonly tipSharpness?: number;
+  readonly pressureSensitivity?: number;
+  readonly attachedNodeId?: string;
+  readonly isStraightLine?: boolean;
 }
 
 export interface SubjectMindMap {

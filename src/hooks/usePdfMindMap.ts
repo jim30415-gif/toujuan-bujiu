@@ -29,6 +29,7 @@ import {
   parseHtmlToMindMap,
   parseJsonToMindMap,
 } from '../utils/structuredMindMapImport';
+import { buildVariableWidthStrokePath } from '../utils/penStrokeEngine';
 
 export interface PdfImportOptions {
   readonly serverUrl?: string;
@@ -447,22 +448,6 @@ export function usePdfMindMap() {
         ctx.translate(offsetX, offsetY);
         ctx.scale(fitScale, fitScale);
 
-        mindMap.strokes
-          .filter((s) => s.tool === 'highlighter')
-          .forEach((stroke) => {
-            if (stroke.points.length < 2) return;
-            ctx.save();
-            ctx.beginPath();
-            ctx.strokeStyle = stroke.color;
-            ctx.lineWidth = stroke.size;
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
-            stroke.points.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
-            ctx.stroke();
-            ctx.restore();
-          });
-
         for (const item of mindMap.images) {
           ctx.save();
           ctx.fillStyle = '#EFE5D1';
@@ -580,19 +565,46 @@ export function usePdfMindMap() {
           ctx.restore();
         });
 
+        // Render highlighter strokes ABOVE nodes using multiply blend so node text stays crisp
         mindMap.strokes
-          .filter((s) => s.tool === 'brush')
+          .filter((s) => s.tool === 'highlighter')
           .forEach((stroke) => {
             if (stroke.points.length < 2) return;
             ctx.save();
+            ctx.globalCompositeOperation = 'multiply';
+            ctx.globalAlpha = typeof stroke.opacity === 'number' ? stroke.opacity : 0.85;
             ctx.beginPath();
             ctx.strokeStyle = stroke.color;
             ctx.lineWidth = stroke.size;
-            ctx.lineCap = 'round';
+            ctx.lineCap = 'butt';
             ctx.lineJoin = 'round';
             ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
             stroke.points.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
             ctx.stroke();
+            ctx.restore();
+          });
+
+        // Render brush / fountain / ball strokes ABOVE nodes (with variable-width outline support)
+        mindMap.strokes
+          .filter((s) => s.tool === 'brush')
+          .forEach((stroke) => {
+            if (stroke.points.length === 0) return;
+            ctx.save();
+            ctx.globalAlpha = typeof stroke.opacity === 'number' ? stroke.opacity : 0.94;
+            const variablePath = buildVariableWidthStrokePath(stroke);
+            if (variablePath) {
+              ctx.fillStyle = stroke.color;
+              ctx.fill(new Path2D(variablePath));
+            } else if (stroke.points.length >= 2) {
+              ctx.beginPath();
+              ctx.strokeStyle = stroke.color;
+              ctx.lineWidth = stroke.size;
+              ctx.lineCap = 'round';
+              ctx.lineJoin = 'round';
+              ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
+              stroke.points.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
+              ctx.stroke();
+            }
             ctx.restore();
           });
 

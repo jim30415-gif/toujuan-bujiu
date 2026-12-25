@@ -7,6 +7,7 @@ import {
   ISLAND_SLOTS,
   JOINABLE_DIRECTORY_GROUPS,
   MAX_SUBJECT_ISLANDS,
+  pruneUntouchedLegacyDemoGroups,
   SUBJECT_BLOB_COLOR_ORDER,
 } from '../data/mockData';
 import {
@@ -276,6 +277,39 @@ function hydrateCloudState(rawCloud?: Partial<CloudSyncState>): CloudSyncState {
   };
 }
 
+function mergeSyncedCloudSettings(
+  current: CloudSyncState,
+  synced:
+    | {
+        readonly supabaseUrl?: string;
+        readonly supabaseAnonKey?: string;
+        readonly aiApiKey?: string;
+        readonly aiApiBaseUrl?: string;
+        readonly aiModel?: string;
+      }
+    | undefined,
+  preferSynced: boolean,
+): CloudSyncState {
+  if (!synced) return current;
+  const pick = (localVal: string, remoteVal?: string): string => {
+    const cleanLocal = localVal.trim();
+    const cleanRemote = (remoteVal ?? '').trim();
+    if (!cleanRemote) return cleanLocal;
+    if (preferSynced || !cleanLocal) return cleanRemote;
+    return cleanLocal;
+  };
+  const nextAiKey = pick(current.aiApiKey || current.geminiApiKey, synced.aiApiKey);
+  return {
+    ...current,
+    supabaseUrl: pick(current.supabaseUrl, synced.supabaseUrl),
+    supabaseAnonKey: pick(current.supabaseAnonKey, synced.supabaseAnonKey),
+    aiApiKey: nextAiKey,
+    geminiApiKey: nextAiKey,
+    aiApiBaseUrl: pick(current.aiApiBaseUrl, synced.aiApiBaseUrl),
+    aiModel: pick(current.aiModel, synced.aiModel),
+  };
+}
+
 function loadInitialState(): AppWorkspaceState {
   const defaultState: AppWorkspaceState = {
     ...INITIAL_WORKSPACE_STATE,
@@ -290,8 +324,9 @@ function loadInitialState(): AppWorkspaceState {
     if (!parsed || !Array.isArray(parsed.groups)) {
       return defaultState;
     }
+    const cleanedGroups = pruneUntouchedLegacyDemoGroups(parsed.groups);
     return {
-      groups: parsed.groups,
+      groups: cleanedGroups,
       cloud: hydrateCloudState(parsed.cloud),
       darkMode: Boolean(parsed.darkMode),
       updatedAt: Number(parsed.updatedAt || Date.now()),
@@ -1477,12 +1512,10 @@ export function useRealtimeSync() {
       const now = Date.now();
       const loaded = outcome.loadedWorkspace;
       const taggedDriveGroups = loaded
-        ? loaded.groups
-            .filter((g) => !g.isEmpty)
-            .map((g) => ({
-              ...g,
-              syncOrigin: 'drive' as const,
-            }))
+        ? pruneUntouchedLegacyDemoGroups(loaded.groups).map((g) => ({
+            ...g,
+            syncOrigin: 'drive' as const,
+          }))
         : null;
 
       commitState(
@@ -1503,26 +1536,27 @@ export function useRealtimeSync() {
               }
             }
           }
+          const mergedCloud = mergeSyncedCloudSettings(prev.cloud, loaded?.cloudSettings, false);
           return {
             ...prev,
             groups: nextGroups,
             darkMode:
               loaded && !currentlyLoggedInCollab ? loaded.darkMode : prev.darkMode,
             cloud: {
-              ...prev.cloud,
+              ...mergedCloud,
               mode: nextMode,
               providerName: providerNameForMode(nextMode),
-              connected: nextMode === 'personal-drive' ? true : prev.cloud.connected,
+              connected: nextMode === 'personal-drive' ? true : mergedCloud.connected,
               syncStatus: 'synced',
               lastSyncedAt: now,
               personalDrive: {
-                ...prev.cloud.personalDrive,
+                ...mergedCloud.personalDrive,
                 provider: outcome.provider,
                 connected: true,
                 accountLabel: outcome.accountLabel,
-                userName: outcome.userName ?? prev.cloud.personalDrive.userName ?? '',
-                userEmail: outcome.userEmail ?? prev.cloud.personalDrive.userEmail ?? '',
-                userAvatar: outcome.userAvatar ?? prev.cloud.personalDrive.userAvatar ?? '',
+                userName: outcome.userName ?? mergedCloud.personalDrive.userName ?? '',
+                userEmail: outcome.userEmail ?? mergedCloud.personalDrive.userEmail ?? '',
+                userAvatar: outcome.userAvatar ?? mergedCloud.personalDrive.userAvatar ?? '',
                 tokenExpiresAt: outcome.tokenExpiresAt ?? null,
                 folderName: outcome.folderName,
                 folderId: outcome.folderId,
@@ -1530,16 +1564,31 @@ export function useRealtimeSync() {
                 hasSavedFolderHandle:
                   outcome.provider === 'local-folder'
                     ? true
-                    : prev.cloud.personalDrive.hasSavedFolderHandle,
+                    : mergedCloud.personalDrive.hasSavedFolderHandle,
               },
             },
           };
         },
         true,
-        true, // Skip debounced write; if no file existed yet we write right below
+        true, // Skip debounced write; if no file existed yet or local settings need syncing we write below
       );
 
-      if (!loaded) {
+      // If Drive had no file yet, OR local device already has Supabase/AI settings that Drive backup didn't have yet, push them to Drive!
+      const localCloud = workspaceRef.current.cloud;
+      const localHasSettings = Boolean(
+        localCloud.supabaseUrl.trim() ||
+          localCloud.supabaseAnonKey.trim() ||
+          localCloud.aiApiKey.trim() ||
+          localCloud.aiApiBaseUrl.trim() ||
+          localCloud.aiModel.trim(),
+      );
+      const driveMissingSettings =
+        localHasSettings &&
+        (!loaded?.cloudSettings?.supabaseUrl && localCloud.supabaseUrl.trim() ||
+          !loaded?.cloudSettings?.supabaseAnonKey && localCloud.supabaseAnonKey.trim() ||
+          !loaded?.cloudSettings?.aiApiKey && localCloud.aiApiKey.trim());
+
+      if (!loaded || driveMissingSettings) {
         const writeRes = await saveWorkspaceToActiveDrive(workspaceRef.current);
         if (writeRes.ok && writeRes.savedAt) {
           patchWorkspace((prev) => ({
@@ -1704,9 +1753,10 @@ export function useRealtimeSync() {
       return { ok: false, error: res.error };
     }
     const payload = res.payload;
-    const driveGroups: StudyGroup[] = payload.groups
-      .filter((g) => !g.isEmpty)
-      .map((g) => ({ ...g, syncOrigin: 'drive' as const }));
+    const driveGroups: StudyGroup[] = pruneUntouchedLegacyDemoGroups(payload.groups).map((g) => ({
+      ...g,
+      syncOrigin: 'drive' as const,
+    }));
     commitState(
       (prev) => {
         const isInCollabMode = Boolean(
@@ -1718,16 +1768,17 @@ export function useRealtimeSync() {
               (g) => !g.isEmpty && !driveIds.has(g.id) && g.syncOrigin === prev.cloud.mode,
             )
           : [];
+        const mergedCloud = mergeSyncedCloudSettings(prev.cloud, payload.cloudSettings, true);
         return {
           ...prev,
           groups: ensureTrailingEmptySlip([...driveGroups, ...keptRemoteGroups]),
           darkMode: payload.darkMode,
           cloud: {
-            ...prev.cloud,
+            ...mergedCloud,
             syncStatus: 'synced',
             lastSyncedAt: Date.now(),
             personalDrive: {
-              ...prev.cloud.personalDrive,
+              ...mergedCloud.personalDrive,
               lastSavedAt: payload.savedAt,
             },
           },
@@ -2164,7 +2215,15 @@ export function useRealtimeSync() {
           };
         },
         true,
-        true,
+        !(
+          workspaceRef.current.cloud.personalDrive.connected &&
+          (patch.supabaseUrl !== undefined ||
+            patch.supabaseAnonKey !== undefined ||
+            patch.aiApiKey !== undefined ||
+            patch.geminiApiKey !== undefined ||
+            patch.aiApiBaseUrl !== undefined ||
+            patch.aiModel !== undefined)
+        ),
       );
     },
     [commitState],

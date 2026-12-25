@@ -3,6 +3,7 @@ import type {
   CloudDriveProvider,
   DriveAssetArchiveResult,
   StudyGroup,
+  SyncedCloudSettings,
 } from '../types';
 
 /**
@@ -113,6 +114,7 @@ export interface DriveWorkspaceFilePayload {
   readonly savedAt: number;
   readonly darkMode: boolean;
   readonly groups: readonly StudyGroup[];
+  readonly cloudSettings?: SyncedCloudSettings;
 }
 
 export interface BindDriveSuccess {
@@ -422,12 +424,34 @@ function sanitizeFilename(raw: string, fallbackExt: string): string {
 export function buildPortableWorkspacePayload(
   state: AppWorkspaceState,
 ): DriveWorkspaceFilePayload {
+  const supabaseUrl = state.cloud.supabaseUrl.trim();
+  const supabaseAnonKey = state.cloud.supabaseAnonKey.trim();
+  const aiApiKey = (state.cloud.aiApiKey || state.cloud.geminiApiKey || '').trim();
+  const aiApiBaseUrl = state.cloud.aiApiBaseUrl.trim();
+  const aiModel = state.cloud.aiModel.trim();
+  const hasAnyCloudSettings = Boolean(
+    supabaseUrl || supabaseAnonKey || aiApiKey || aiApiBaseUrl || aiModel,
+  );
+  const now = Date.now();
+
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     app: 'toujuan-bujiu',
-    savedAt: Date.now(),
+    savedAt: now,
     darkMode: state.darkMode,
     groups: state.groups,
+    ...(hasAnyCloudSettings
+      ? {
+          cloudSettings: {
+            ...(supabaseUrl ? { supabaseUrl } : {}),
+            ...(supabaseAnonKey ? { supabaseAnonKey } : {}),
+            ...(aiApiKey ? { aiApiKey } : {}),
+            ...(aiApiBaseUrl ? { aiApiBaseUrl } : {}),
+            ...(aiModel ? { aiModel } : {}),
+            updatedAt: now,
+          },
+        }
+      : {}),
   };
 }
 
@@ -435,12 +459,32 @@ function parseWorkspaceJson(rawText: string): DriveWorkspaceFilePayload | null {
   try {
     const parsed = JSON.parse(rawText) as Partial<DriveWorkspaceFilePayload>;
     if (!parsed || !Array.isArray(parsed.groups)) return null;
+    const rawSettings = parsed.cloudSettings;
+    const cloudSettings: SyncedCloudSettings | undefined =
+      rawSettings && typeof rawSettings === 'object'
+        ? {
+            supabaseUrl:
+              typeof rawSettings.supabaseUrl === 'string' ? rawSettings.supabaseUrl.trim() : '',
+            supabaseAnonKey:
+              typeof rawSettings.supabaseAnonKey === 'string'
+                ? rawSettings.supabaseAnonKey.trim()
+                : '',
+            aiApiKey:
+              typeof rawSettings.aiApiKey === 'string' ? rawSettings.aiApiKey.trim() : '',
+            aiApiBaseUrl:
+              typeof rawSettings.aiApiBaseUrl === 'string' ? rawSettings.aiApiBaseUrl.trim() : '',
+            aiModel: typeof rawSettings.aiModel === 'string' ? rawSettings.aiModel.trim() : '',
+            updatedAt:
+              typeof rawSettings.updatedAt === 'number' ? rawSettings.updatedAt : undefined,
+          }
+        : undefined;
     return {
       schemaVersion: Number(parsed.schemaVersion || 1),
       app: 'toujuan-bujiu',
       savedAt: Number(parsed.savedAt || Date.now()),
       darkMode: Boolean(parsed.darkMode),
       groups: parsed.groups,
+      ...(cloudSettings ? { cloudSettings } : {}),
     };
   } catch {
     return null;

@@ -4,6 +4,7 @@ import {
   BoxSelect,
   Brush,
   Check,
+  CircleDot,
   ClipboardPaste,
   CloudUpload,
   Copy,
@@ -12,6 +13,7 @@ import {
   FileDown,
   Highlighter,
   ImagePlus,
+  LayoutList,
   Link2,
   Loader2,
   LocateFixed,
@@ -20,6 +22,7 @@ import {
   PenTool,
   PlusCircle,
   RefreshCw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Undo2,
@@ -44,6 +47,7 @@ import type {
   MindMapNode,
   MindMapTool,
   PeerActionKind,
+  PenSettings,
   RemoteCursor,
 } from '../types';
 import {
@@ -75,7 +79,9 @@ export interface MindMapToolbarProps {
   readonly brushColor: string;
   readonly brushSize: number;
   readonly highlighterColor: string;
+  readonly penSettings?: PenSettings;
   readonly stylusOnly?: boolean;
+  readonly orbVisible?: boolean;
   readonly strokeCount: number;
   readonly canUndo: boolean;
   readonly zoom: number;
@@ -84,6 +90,7 @@ export interface MindMapToolbarProps {
   readonly onBackToGroup: () => void;
   readonly onChangeTool: (tool: MindMapTool) => void;
   readonly onAddCoreNode?: () => void;
+  readonly onRequestRearrange?: () => void;
   readonly onCopySelected?: () => void;
   readonly onPasteClipboard?: () => void;
   readonly onDeleteSelected?: () => void;
@@ -94,7 +101,9 @@ export interface MindMapToolbarProps {
   readonly onChangeBrushColor: (hex: string) => void;
   readonly onChangeBrushSize: (size: number) => void;
   readonly onChangeHighlighterColor: (hex: string) => void;
+  readonly onUpdatePenSettings?: (patch: Partial<PenSettings>) => void;
   readonly onToggleStylusOnly?: () => void;
+  readonly onToggleOrbVisible?: () => void;
   readonly onClearStrokes: () => void;
   readonly onOpenInsertImage: () => void;
   readonly onExportPdf: () => void;
@@ -242,7 +251,9 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   brushColor,
   brushSize,
   highlighterColor,
+  penSettings,
   stylusOnly = true,
+  orbVisible = true,
   strokeCount,
   canUndo,
   zoom,
@@ -251,6 +262,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onBackToGroup,
   onChangeTool,
   onAddCoreNode,
+  onRequestRearrange,
   onCopySelected,
   onPasteClipboard,
   onDeleteSelected,
@@ -261,7 +273,9 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onChangeBrushColor,
   onChangeBrushSize,
   onChangeHighlighterColor,
+  onUpdatePenSettings,
   onToggleStylusOnly,
+  onToggleOrbVisible,
   onClearStrokes,
   onOpenInsertImage,
   onExportPdf,
@@ -276,6 +290,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onFocusPeerCursor,
 }) => {
   const [activeColorTray, setActiveColorTray] = useState<'none' | 'text' | 'node'>('none');
+  const [showPenTuning, setShowPenTuning] = useState(false);
   const [showCollabPopover, setShowCollabPopover] = useState(false);
   const [manualSyncing, setManualSyncing] = useState(false);
   const [publishingRoom, setPublishingRoom] = useState(false);
@@ -287,6 +302,12 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   const collabTriggerRef = useRef<HTMLButtonElement | null>(null);
   const collabPopoverRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (activeTool !== 'brush' && activeTool !== 'highlighter') {
+      setShowPenTuning(false);
+    }
+  }, [activeTool]);
 
   useEffect(() => {
     return () => {
@@ -734,6 +755,39 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
               </button>
             )}
 
+            {onRequestRearrange && (
+              <button
+                type="button"
+                data-rearrange-btn="true"
+                onClick={onRequestRearrange}
+                title="一鍵重新排列整個心智圖（點擊後會再次確認）"
+                aria-label="一鍵重新排列"
+                className="inline-flex items-center gap-1 px-1.5 lg:px-2 py-1.5 rounded-xl text-xs font-medium text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated border border-transparent hover:border-line dark:hover:border-night-border transition-colors duration-150 tactile-press shrink-0"
+              >
+                <LayoutList className="w-4 h-4 text-muted dark:text-ink-mist shrink-0" />
+                <span className="hidden 2xl:inline">重排</span>
+              </button>
+            )}
+
+            {onToggleOrbVisible && (
+              <button
+                type="button"
+                data-orb-visibility-btn="true"
+                aria-pressed={orbVisible}
+                onClick={onToggleOrbVisible}
+                title={orbVisible ? '隱藏觸控筆快捷切換球' : '顯示觸控筆快捷切換球'}
+                aria-label="切換快捷球顯示"
+                className={`inline-flex items-center gap-1 px-1.5 lg:px-2 py-1.5 rounded-xl text-xs font-medium border transition-colors duration-150 tactile-press shrink-0 ${
+                  orbVisible
+                    ? 'bg-sageFill/80 dark:bg-sageStroke/20 border-sageStroke/50 text-sageStroke dark:text-highlight-celadon'
+                    : 'text-muted dark:text-ink-mist border-transparent hover:bg-paper dark:hover:bg-night-elevated hover:border-line dark:hover:border-night-border'
+                }`}
+              >
+                <CircleDot className="w-4 h-4 shrink-0" />
+                <span className="hidden 2xl:inline">快捷球</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenInsertImage}
@@ -901,157 +955,427 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
 
       {/* Contextual Sub-Bar: Brush / Highlighter / Eraser OR Text / Node Color Swatches & Color Wheel */}
       {showDrawingSubBar && (
-        <div
-          key={`subbar-${activeTool}`}
-          data-drawing-subbar={activeTool}
-          className="pointer-events-auto max-w-full flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-2xl sm:rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
-        >
-          {activeTool === 'brush' && (
-            <>
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                <span className="text-[11px] text-muted dark:text-ink-mist pr-0.5">畫筆顏色</span>
-                {INK_TEXT_COLORS.map((color) => {
-                  const isPicked = colorsMatch(brushColor, color.hex);
+        <div className="pointer-events-auto flex flex-col items-center gap-1.5 max-w-full">
+          <div
+            key={`subbar-${activeTool}`}
+            data-drawing-subbar={activeTool}
+            className="max-w-full flex flex-wrap items-center justify-center gap-2 px-3.5 py-1.5 rounded-2xl sm:rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-pill"
+          >
+            {activeTool === 'brush' && (
+              <>
+                {/* GoodNotes Pen Style Selector */}
+                {penSettings && onUpdatePenSettings && (
+                  <>
+                    <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-paper dark:bg-night-elevated border border-line dark:border-night-border">
+                      {(
+                        [
+                          { id: 'fountain', label: '鋼筆' },
+                          { id: 'ball', label: '原子筆' },
+                          { id: 'brush', label: '畫筆' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = penSettings.style === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            data-pen-style={opt.id}
+                            onClick={() => onUpdatePenSettings({ style: opt.id })}
+                            className={`px-2 py-0.5 rounded-full text-[11.5px] font-medium transition-colors ${
+                              active
+                                ? 'bg-ink text-surface dark:bg-rootStroke dark:text-night-ink'
+                                : 'text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className="hidden sm:block w-px h-4 bg-line dark:bg-night-line"
+                    />
+                  </>
+                )}
+
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  {INK_TEXT_COLORS.map((color) => {
+                    const isPicked = colorsMatch(brushColor, color.hex);
+                    return (
+                      <button
+                        key={color.id}
+                        type="button"
+                        onClick={() => onChangeBrushColor(color.hex)}
+                        title={color.name}
+                        aria-label={`畫筆顏色：${color.name}`}
+                        style={{ backgroundColor: color.hex }}
+                        className={`w-5 h-5 rounded-full transition-transform duration-150 ${
+                          isPicked
+                            ? 'ring-2 ring-offset-2 ring-rootStroke ring-offset-surface dark:ring-offset-night-slate scale-105'
+                            : 'border border-borderStrong hover:opacity-85'
+                        }`}
+                      />
+                    );
+                  })}
+                  <ColorWheelPickerPill
+                    value={colorStringToHexInput(brushColor, '#221F1D')}
+                    isCustomActive={isCustomBrushColor}
+                    displayHex={brushColor.toUpperCase()}
+                    title="開啟畫筆自訂調色盤"
+                    ariaLabel="自訂畫筆顏色調色盤"
+                    pickerTestKey="brush"
+                    onChange={onChangeBrushColor}
+                  />
+                </div>
+
+                <span
+                  aria-hidden="true"
+                  className="hidden sm:block w-px h-4 bg-line dark:bg-night-line"
+                />
+
+                {/* 3 Quick Thickness Presets + Current Size */}
+                <div className="flex items-center gap-1">
+                  {(penSettings?.presets ?? BRUSH_SIZE_OPTIONS.map((o) => o.size)).map((sz, idx) => {
+                    const isPicked = Math.abs(brushSize - sz) < 0.25;
+                    return (
+                      <button
+                        key={`preset-${idx}`}
+                        type="button"
+                        onClick={() => {
+                          onChangeBrushSize(sz);
+                          onUpdatePenSettings?.({ size: sz });
+                        }}
+                        title={`快速筆寬 ${sz}px`}
+                        className={`min-w-[30px] px-2 py-0.5 rounded-full text-[11px] font-mono tabular-nums font-medium transition-colors ${
+                          isPicked
+                            ? 'bg-ink text-surface dark:bg-rootStroke dark:text-night-ink'
+                            : 'text-muted dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated'
+                        }`}
+                      >
+                        {sz}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {penSettings && onUpdatePenSettings && (
+                  <button
+                    type="button"
+                    data-pen-tuning-toggle="true"
+                    aria-expanded={showPenTuning}
+                    onClick={() => setShowPenTuning((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs border transition-colors tactile-press ${
+                      showPenTuning
+                        ? 'bg-rootFill/80 dark:bg-rootStroke/25 border-rootStroke text-ink dark:text-ink-paper-light font-semibold'
+                        : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>微調</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            {activeTool === 'highlighter' && (
+              <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
+                <span className="text-[11px] text-muted dark:text-ink-mist">螢光</span>
+                {HIGHLIGHTER_COLORS.map((color) => {
+                  const isPicked = colorsMatch(highlighterColor, color.hex);
                   return (
                     <button
                       key={color.id}
                       type="button"
-                      onClick={() => onChangeBrushColor(color.hex)}
+                      onClick={() => onChangeHighlighterColor(color.hex)}
                       title={color.name}
-                      aria-label={`畫筆顏色：${color.name}`}
-                      style={{ backgroundColor: color.hex }}
-                      className={`w-5 h-5 rounded-full transition-transform duration-150 ${
+                      aria-label={color.name}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border ${
                         isPicked
-                          ? 'ring-2 ring-offset-2 ring-rootStroke ring-offset-surface dark:ring-offset-night-slate scale-105'
-                          : 'border border-borderStrong hover:opacity-85'
-                      }`}
-                    />
-                  );
-                })}
-                <ColorWheelPickerPill
-                  value={colorStringToHexInput(brushColor, '#221F1D')}
-                  isCustomActive={isCustomBrushColor}
-                  displayHex={brushColor.toUpperCase()}
-                  title="開啟畫筆自訂調色盤"
-                  ariaLabel="自訂畫筆顏色調色盤"
-                  pickerTestKey="brush"
-                  onChange={onChangeBrushColor}
-                />
-              </div>
-
-              <span
-                aria-hidden="true"
-                className="hidden sm:block w-px h-4 bg-line dark:bg-night-line"
-              />
-
-              <div className="flex items-center gap-1">
-                {BRUSH_SIZE_OPTIONS.map((opt) => {
-                  const isPicked = brushSize === opt.size;
-                  return (
-                    <button
-                      key={opt.label}
-                      type="button"
-                      onClick={() => onChangeBrushSize(opt.size)}
-                      className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                        isPicked
-                          ? 'bg-ink text-surface dark:bg-rootStroke dark:text-night-ink'
-                          : 'text-muted dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated'
+                          ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light font-medium'
+                          : 'border-line dark:border-night-border text-muted dark:text-ink-mist hover:border-borderStrong'
                       }`}
                     >
-                      {opt.label}
+                      <span
+                        className={`w-3.5 h-3.5 rounded-full ${color.swatchClass} border border-borderStrong`}
+                      />
+                      <span className="hidden sm:inline">{color.name}</span>
                     </button>
                   );
                 })}
+                <ColorWheelPickerPill
+                  value={colorStringToHexInput(highlighterColor, '#F7E38C')}
+                  isCustomActive={isCustomHighlighterColor}
+                  displayHex={colorStringToHexInput(highlighterColor, '#F7E38C').toUpperCase()}
+                  title="開啟螢光筆自訂調色盤"
+                  ariaLabel="自訂螢光筆顏色調色盤"
+                  pickerTestKey="highlighter"
+                  onChange={(hex) => onChangeHighlighterColor(hexToHighlighterRgba(hex, 0.52))}
+                />
+                {penSettings && onUpdatePenSettings && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdatePenSettings({
+                          highlighterAutoStraight: !penSettings.highlighterAutoStraight,
+                        })
+                      }
+                      className={`px-2.5 py-0.5 rounded-full text-xs border transition-colors tactile-press ${
+                        penSettings.highlighterAutoStraight
+                          ? 'bg-sageFill dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon font-semibold'
+                          : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist'
+                      }`}
+                      title="開啟後畫螢光筆停頓一下會自動拉成水平／斜直線"
+                    >
+                      自動拉直
+                    </button>
+                    <button
+                      type="button"
+                      data-pen-tuning-toggle="true"
+                      aria-expanded={showPenTuning}
+                      onClick={() => setShowPenTuning((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs border transition-colors tactile-press ${
+                        showPenTuning
+                          ? 'bg-rootFill/80 dark:bg-rootStroke/25 border-rootStroke text-ink dark:text-ink-paper-light font-semibold'
+                          : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      <span>微調</span>
+                    </button>
+                  </>
+                )}
               </div>
-            </>
-          )}
+            )}
 
-          {activeTool === 'highlighter' && (
-            <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
-              <span className="text-[11px] text-muted dark:text-ink-mist">螢光色調</span>
-              {HIGHLIGHTER_COLORS.map((color) => {
-                const isPicked = colorsMatch(highlighterColor, color.hex);
-                return (
-                  <button
-                    key={color.id}
-                    type="button"
-                    onClick={() => onChangeHighlighterColor(color.hex)}
-                    title={color.name}
-                    aria-label={color.name}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border ${
-                      isPicked
-                        ? 'border-rootStroke bg-rootFill/60 dark:bg-night-elevated text-ink dark:text-ink-paper-light font-medium'
-                        : 'border-line dark:border-night-border text-muted dark:text-ink-mist hover:border-borderStrong'
-                    }`}
-                  >
-                    <span
-                      className={`w-3.5 h-3.5 rounded-full ${color.swatchClass} border border-borderStrong`}
+            {activeTool === 'eraser' && (
+              <span className="text-xs text-muted dark:text-ink-mist px-1">
+                按住並滑過畫筆或螢光筆跡即可局部擦除
+              </span>
+            )}
+
+            {onToggleStylusOnly && (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="w-px h-4 bg-line dark:bg-night-line"
+                />
+                <button
+                  type="button"
+                  data-stylus-only-toggle="true"
+                  aria-pressed={stylusOnly}
+                  onClick={onToggleStylusOnly}
+                  title={
+                    stylusOnly
+                      ? '目前僅限觸控筆書寫（防手掌誤觸，手指可滑動畫布；電腦滑鼠照常）。點擊可改為允許手指書寫'
+                      : '目前允許手指與觸控筆書寫。點擊開啟「僅觸控筆」徹底防止手掌誤觸'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border transition-colors duration-150 tactile-press ${
+                    stylusOnly
+                      ? 'bg-sageFill dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon font-semibold'
+                      : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light'
+                  }`}
+                >
+                  <PenTool className="w-3 h-3" />
+                  <span>{stylusOnly ? '僅觸控筆' : '手指可畫'}</span>
+                </button>
+              </>
+            )}
+
+            {strokeCount > 0 && (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="w-px h-4 bg-line dark:bg-night-line"
+                />
+                <button
+                  type="button"
+                  onClick={onClearStrokes}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs text-danger dark:text-danger-soft hover:bg-danger/10 transition-colors duration-150 tactile-press"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  {toolsCopy.clearInk}
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* GoodNotes Fine-Tuning Panel (Brush / Highlighter) */}
+          {showPenTuning && penSettings && onUpdatePenSettings && (activeTool === 'brush' || activeTool === 'highlighter') && (
+            <div
+              data-pen-tuning-panel="true"
+              className="w-[320px] sm:w-[440px] max-w-[94vw] rounded-2xl p-3.5 bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-card text-xs text-ink dark:text-ink-paper-light space-y-2.5"
+            >
+              {activeTool === 'brush' ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2">
+                    <label className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-muted dark:text-ink-mist">筆寬</span>
+                        <span className="font-mono tabular-nums font-semibold">{penSettings.size.toFixed(1)} px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={24}
+                        step={0.5}
+                        value={penSettings.size}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          onChangeBrushSize(val);
+                          onUpdatePenSettings({ size: val });
+                        }}
+                        className="w-full accent-ink dark:accent-rootStroke"
+                      />
+                    </label>
+
+                    <label className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-muted dark:text-ink-mist">不透明度</span>
+                        <span className="font-mono tabular-nums font-semibold">{Math.round(penSettings.opacity * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={15}
+                        max={100}
+                        step={5}
+                        value={Math.round(penSettings.opacity * 100)}
+                        onChange={(e) =>
+                          onUpdatePenSettings({ opacity: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-ink dark:accent-rootStroke"
+                      />
+                    </label>
+
+                    <label className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-muted dark:text-ink-mist">筆尖尖度（筆鋒）</span>
+                        <span className="font-mono tabular-nums font-semibold">{Math.round(penSettings.tipSharpness * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={Math.round(penSettings.tipSharpness * 100)}
+                        onChange={(e) =>
+                          onUpdatePenSettings({ tipSharpness: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-ink dark:accent-rootStroke"
+                      />
+                    </label>
+
+                    <label className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-muted dark:text-ink-mist">壓力靈敏度</span>
+                        <span className="font-mono tabular-nums font-semibold">{Math.round(penSettings.pressureSensitivity * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={Math.round(penSettings.pressureSensitivity * 100)}
+                        onChange={(e) =>
+                          onUpdatePenSettings({
+                            pressureSensitivity: Number(e.target.value) / 100,
+                          })
+                        }
+                        className="w-full accent-ink dark:accent-rootStroke"
+                      />
+                    </label>
+
+                    <label className="space-y-1 sm:col-span-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-muted dark:text-ink-mist">線條防抖平滑度</span>
+                        <span className="font-mono tabular-nums font-semibold">{Math.round(penSettings.stabilization * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={Math.round(penSettings.stabilization * 100)}
+                        onChange={(e) =>
+                          onUpdatePenSettings({ stabilization: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-ink dark:accent-rootStroke"
+                      />
+                    </label>
+                  </div>
+
+                  {/* GoodNotes Gesture Switches */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-line/70 dark:border-night-line">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdatePenSettings({ autoStraightLine: !penSettings.autoStraightLine })
+                      }
+                      className={`px-2.5 py-1 rounded-full text-[11.5px] border transition-colors ${
+                        penSettings.autoStraightLine
+                          ? 'bg-sageFill dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon font-semibold'
+                          : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist'
+                      }`}
+                    >
+                      停頓自動拉直線：{penSettings.autoStraightLine ? '開' : '關'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdatePenSettings({ scribbleToErase: !penSettings.scribbleToErase })
+                      }
+                      className={`px-2.5 py-1 rounded-full text-[11.5px] border transition-colors ${
+                        penSettings.scribbleToErase
+                          ? 'bg-sageFill dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon font-semibold'
+                          : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist'
+                      }`}
+                    >
+                      來回塗抹擦除：{penSettings.scribbleToErase ? '開' : '關'}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2">
+                  <label className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-muted dark:text-ink-mist">螢光筆寬度</span>
+                      <span className="font-mono tabular-nums font-semibold">{penSettings.highlighterSize} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={10}
+                      max={44}
+                      step={2}
+                      value={penSettings.highlighterSize}
+                      onChange={(e) =>
+                        onUpdatePenSettings({ highlighterSize: Number(e.target.value) })
+                      }
+                      className="w-full accent-ink dark:accent-rootStroke"
                     />
-                    <span className="hidden sm:inline">{color.name}</span>
-                  </button>
-                );
-              })}
-              <ColorWheelPickerPill
-                value={colorStringToHexInput(highlighterColor, '#F7E38C')}
-                isCustomActive={isCustomHighlighterColor}
-                displayHex={colorStringToHexInput(highlighterColor, '#F7E38C').toUpperCase()}
-                title="開啟螢光筆自訂調色盤"
-                ariaLabel="自訂螢光筆顏色調色盤"
-                pickerTestKey="highlighter"
-                onChange={(hex) => onChangeHighlighterColor(hexToHighlighterRgba(hex, 0.52))}
-              />
+                  </label>
+                  <label className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-muted dark:text-ink-mist">螢光透明度</span>
+                      <span className="font-mono tabular-nums font-semibold">{Math.round(penSettings.highlighterOpacity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={15}
+                      max={85}
+                      step={5}
+                      value={Math.round(penSettings.highlighterOpacity * 100)}
+                      onChange={(e) =>
+                        onUpdatePenSettings({
+                          highlighterOpacity: Number(e.target.value) / 100,
+                        })
+                      }
+                      className="w-full accent-ink dark:accent-rootStroke"
+                    />
+                  </label>
+                </div>
+              )}
             </div>
-          )}
-
-          {activeTool === 'eraser' && (
-            <span className="text-xs text-muted dark:text-ink-mist px-1">
-              按住並滑過畫筆或螢光筆跡即可局部擦除
-            </span>
-          )}
-
-          {onToggleStylusOnly && (
-            <>
-              <span
-                aria-hidden="true"
-                className="w-px h-4 bg-line dark:bg-night-line"
-              />
-              <button
-                type="button"
-                data-stylus-only-toggle="true"
-                aria-pressed={stylusOnly}
-                onClick={onToggleStylusOnly}
-                title={
-                  stylusOnly
-                    ? '目前僅限觸控筆書寫（防手掌誤觸，手指可滑動畫布；電腦滑鼠照常）。點擊可改為允許手指書寫'
-                    : '目前允許手指與觸控筆書寫。點擊開啟「僅觸控筆」徹底防止手掌誤觸'
-                }
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border transition-colors duration-150 tactile-press ${
-                  stylusOnly
-                    ? 'bg-sageFill dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon font-semibold'
-                    : 'bg-paper dark:bg-night-elevated border-line dark:border-night-border text-muted dark:text-ink-mist hover:text-ink dark:hover:text-ink-paper-light'
-                }`}
-              >
-                <PenTool className="w-3 h-3" />
-                <span>{stylusOnly ? '僅觸控筆' : '手指可畫'}</span>
-              </button>
-            </>
-          )}
-
-          {strokeCount > 0 && (
-            <>
-              <span
-                aria-hidden="true"
-                className="w-px h-4 bg-line dark:bg-night-line"
-              />
-              <button
-                type="button"
-                onClick={onClearStrokes}
-                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs text-danger dark:text-danger-soft hover:bg-danger/10 transition-colors duration-150 tactile-press"
-              >
-                <Trash2 className="w-3 h-3" />
-                {toolsCopy.clearInk}
-              </button>
-            </>
           )}
         </div>
       )}
