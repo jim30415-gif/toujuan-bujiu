@@ -258,9 +258,38 @@ export const CloudSyncWidget: React.FC<CloudSyncWidgetProps> = ({
     setAiSaved(false);
     setCidSavedToast(false);
     setCopiedCallbackUrl(false);
-    // Sync modal drafts only on open
+    // Sync modal drafts on open
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
+
+  // Also sync Supabase & AI input drafts immediately when Google Drive login/reload restores
+  // cloudSettings while this modal is already open!
+  useEffect(() => {
+    if (cloud.supabaseUrl && !supabaseUrlDraft.trim()) {
+      setSupabaseUrlDraft(cloud.supabaseUrl);
+    }
+    if (cloud.supabaseAnonKey && !supabaseKeyDraft.trim()) {
+      setSupabaseKeyDraft(cloud.supabaseAnonKey);
+    }
+    const incomingAiKey = cloud.aiApiKey || cloud.geminiApiKey;
+    if (incomingAiKey && !aiKeyDraft.trim()) {
+      setAiKeyDraft(incomingAiKey);
+    }
+    if (cloud.aiApiBaseUrl && !aiBaseUrlDraft.trim()) {
+      setAiBaseUrlDraft(cloud.aiApiBaseUrl);
+    }
+    if (cloud.aiModel && !aiModelDraft.trim()) {
+      setAiModelDraft(cloud.aiModel);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    cloud.supabaseUrl,
+    cloud.supabaseAnonKey,
+    cloud.aiApiKey,
+    cloud.geminiApiKey,
+    cloud.aiApiBaseUrl,
+    cloud.aiModel,
+  ]);
 
   useEffect(() => {
     return () => {
