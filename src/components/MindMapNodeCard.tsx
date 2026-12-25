@@ -805,7 +805,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
               <textarea
                 ref={editorRef}
                 data-node-editor="true"
-                enterKeyHint="enter"
+                enterKeyHint="done"
                 value={draftText}
                 placeholder={APP_COPY.defaultRootNodeText}
                 onPointerDown={(e) => e.stopPropagation()}
@@ -835,9 +835,20 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                 }}
                 onBlur={commitEditing}
                 onKeyDown={(e) => {
+                  const keyLower = e.key.toLowerCase();
+                  if (
+                    (e.metaKey || e.ctrlKey) &&
+                    !e.altKey &&
+                    !e.shiftKey &&
+                    (keyLower === 'd' || keyLower === 's')
+                  ) {
+                    return;
+                  }
                   e.stopPropagation();
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+                      return;
+                    }
                     e.preventDefault();
                     commitEditing();
                   } else if (e.key === 'Escape') {
@@ -858,7 +869,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                 } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
                   useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
                 }`}
-                aria-label="編輯節點文字（Enter 換行，Ctrl+Enter 或點選外部完成）"
+                aria-label="編輯節點文字（Enter 完成輸出，Shift+Enter 換行）"
               />
             ) : (
               <div className="grid w-full">
@@ -876,7 +887,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                 <textarea
                   ref={editorRef}
                   data-node-editor="true"
-                  enterKeyHint="enter"
+                  enterKeyHint="done"
                   rows={1}
                   value={draftText}
                   placeholder={APP_COPY.defaultRootNodeText}
@@ -907,9 +918,20 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                   }}
                   onBlur={commitEditing}
                   onKeyDown={(e) => {
+                    const keyLower = e.key.toLowerCase();
+                    if (
+                      (e.metaKey || e.ctrlKey) &&
+                      !e.altKey &&
+                      !e.shiftKey &&
+                      (keyLower === 'd' || keyLower === 's')
+                    ) {
+                      return;
+                    }
                     e.stopPropagation();
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+                        return;
+                      }
                       e.preventDefault();
                       commitEditing();
                     } else if (e.key === 'Escape') {
@@ -930,7 +952,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                   } ${node.isRoot ? 'font-bold' : 'font-medium'} ${
                     useThemeInk && !customNodeBg ? 'text-ink dark:text-ink-paper-light' : ''
                   }`}
-                  aria-label="編輯節點文字（Enter 換行，Ctrl+Enter 或點選外部完成）"
+                  aria-label="編輯節點文字（Enter 完成輸出，Shift+Enter 換行）"
                 />
               </div>
             )
@@ -994,7 +1016,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                 if (performance.now() - lastNewlinePointerAtRef.current < 300) return;
                 insertNewlineAtCaret();
               }}
-              title="在游標處換行（Enter）"
+              title="在游標處換行（Shift+Enter）"
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-slate transition-colors duration-150 tactile-press"
             >
               <CornerDownLeft className="w-3 h-3" />
@@ -1014,7 +1036,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                 e.stopPropagation();
                 commitEditing();
               }}
-              title="完成並儲存（Ctrl+Enter 或點擊空白處）"
+              title="完成並儲存（Enter 或點擊空白處）"
               className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-ink text-surface dark:bg-rootStroke dark:text-night-ink hover:opacity-90 transition-opacity duration-150 tactile-press"
             >
               <Check className="w-3 h-3" />

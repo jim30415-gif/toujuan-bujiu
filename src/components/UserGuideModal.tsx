@@ -876,13 +876,13 @@ const UserGuideModal: React.FC<UserGuideModalProps> = ({
                         <div className="flex items-center justify-between gap-2 py-1 border-b border-line/60 dark:border-night-line/80">
                           <span className="text-muted dark:text-ink-mist">編輯文字 / 主動換行</span>
                           <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface dark:bg-night-slate border border-line dark:border-night-line text-ink dark:text-ink-paper-light">
-                            雙擊節點 / Enter
+                            雙擊節點 / Shift+Enter
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2 py-1 border-b border-line/60 dark:border-night-line/80">
                           <span className="text-muted dark:text-ink-mist">完成並保存編輯</span>
                           <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface dark:bg-night-slate border border-line dark:border-night-line text-ink dark:text-ink-paper-light">
-                            Ctrl+Enter / 點空白處
+                            Enter / 點空白處
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2 py-1 border-b border-line/60 dark:border-night-line/80">
