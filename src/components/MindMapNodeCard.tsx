@@ -84,7 +84,7 @@ export interface MindMapNodeCardProps {
   readonly onCancelEdit: () => void;
   readonly onTypingActivity?: (nodeId: string) => void;
   readonly onAddBranch: (nodeId: string, direction: BranchDirection) => void;
-  readonly onAddSibling?: (nodeId: string) => void;
+  readonly onInsertParent?: (nodeId: string) => void;
   readonly onDeleteNode: (nodeId: string) => void;
   readonly onDragStart: (nodeId: string, startClientX?: number, startClientY?: number) => void;
   readonly onDragMove: (
@@ -172,7 +172,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
   onCancelEdit,
   onTypingActivity,
   onAddBranch,
-  onAddSibling,
+  onInsertParent,
   onDeleteNode,
   onDragStart,
   onDragMove,
@@ -1150,19 +1150,19 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
           </>
         )}
 
-        {/* 4-Directional Circular '+' Fan Expansion Buttons (parent-facing '+' adds a sibling in the same row) */}
+        {/* 4-Directional Circular '+' Fan Expansion Buttons (parent-facing '+' inserts a new parent node in between) */}
         {showDirectionButtons &&
           DIRECTION_BUTTONS.map(({ dir, label, positionClass }) => {
             const isParentFacing = Boolean(
               node.parentId &&
                 node.direction &&
                 getOppositeDirection(node.direction) === dir &&
-                onAddSibling,
+                onInsertParent,
             );
-            const buttonLabel = isParentFacing ? '新增同排子節點（Ctrl+S）' : label;
+            const buttonLabel = isParentFacing ? '在中間插入新的父節點' : label;
             const triggerAdd = () => {
-              if (isParentFacing && onAddSibling) {
-                onAddSibling(node.id);
+              if (isParentFacing && onInsertParent) {
+                onInsertParent(node.id);
               } else {
                 onAddBranch(node.id, dir);
               }
@@ -1173,7 +1173,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
                 type="button"
                 aria-label={buttonLabel}
                 title={buttonLabel}
-                data-sibling-add={isParentFacing ? 'true' : undefined}
+                data-insert-parent={isParentFacing ? 'true' : undefined}
                 onPointerDown={(e) => {
                   if (e.button !== 0 && e.pointerType === 'mouse') return;
                   e.stopPropagation();

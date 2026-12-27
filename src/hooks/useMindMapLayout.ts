@@ -1054,6 +1054,136 @@ export function addBalancedBranchNode(
 }
 
 /**
+ * Inserts a brand-new intermediate parent node cleanly between `childId` and its current parent
+ * (`parent -> newParent -> child`), keeping `newParent` anchored at `child`'s incoming edge and
+ * shifting `child` plus all of its descendants rigidly outward by `newParentSize + DEPTH_GAP`.
+ */
+export function insertParentNodeBefore(
+  nodes: readonly MindMapNode[],
+  childId: string,
+  initialText?: string,
+  textColor?: string,
+  nodeColor?: string,
+): { readonly nextNodes: readonly MindMapNode[]; readonly newNodeId: string } {
+  const child = nodes.find((n) => n.id === childId);
+  if (!child || !child.parentId) {
+    return { nextNodes: nodes, newNodeId: '' };
+  }
+  const parent = nodes.find((n) => n.id === child.parentId);
+  if (!parent) {
+    return { nextNodes: nodes, newNodeId: '' };
+  }
+
+  let dir: BranchDirection = child.direction ?? 'right';
+  if (!child.direction) {
+    const dx = child.x - parent.x;
+    const dy = child.y - parent.y;
+    dir =
+      Math.abs(dx) >= Math.abs(dy)
+        ? dx >= 0
+          ? 'right'
+          : 'left'
+        : dy >= 0
+          ? 'bottom'
+          : 'top';
+  }
+
+  const newNodeId = `node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const draftNewParent: MindMapNode = {
+    id: newNodeId,
+    text: initialText ?? APP_COPY.defaultChildNodeText,
+    x: child.x,
+    y: child.y,
+    parentId: parent.id,
+    direction: dir,
+    fontSize: Math.max(16, parent.fontSize - 2),
+    textColor: textColor ?? parent.textColor,
+    ...(nodeColor ? { nodeColor } : {}),
+  };
+
+  const childBounds = estimateNodeBounds(child);
+  const newBounds = estimateNodeBounds(draftNewParent);
+  const childHalfW = childBounds.width / 2;
+  const childHalfH = childBounds.height / 2;
+  const newHalfW = newBounds.width / 2;
+  const newHalfH = newBounds.height / 2;
+
+  let newParentX = child.x;
+  let newParentY = child.y;
+  let shiftX = 0;
+  let shiftY = 0;
+
+  if (dir === 'right') {
+    newParentX = Math.round(child.x - childHalfW + newHalfW);
+    shiftX = Math.round(newBounds.width + DEPTH_GAP);
+  } else if (dir === 'left') {
+    newParentX = Math.round(child.x + childHalfW - newHalfW);
+    shiftX = -Math.round(newBounds.width + DEPTH_GAP);
+  } else if (dir === 'bottom') {
+    newParentY = Math.round(child.y - childHalfH + newHalfH);
+    shiftY = Math.round(newBounds.height + DEPTH_GAP);
+  } else {
+    newParentY = Math.round(child.y + childHalfH - newHalfH);
+    shiftY = -Math.round(newBounds.height + DEPTH_GAP);
+  }
+
+  const newParent: MindMapNode = {
+    ...draftNewParent,
+    x: newParentX,
+    y: newParentY,
+  };
+
+  const shiftedSubtreeIds = collectDescendantIds(nodes, child.id);
+  shiftedSubtreeIds.add(child.id);
+
+  // Preserve visual ordering by inserting newParent right before child in the node list
+  const updated: MindMapNode[] = [];
+  for (const n of nodes) {
+    if (n.id === child.id) {
+      updated.push(newParent);
+      updated.push({
+        ...n,
+        parentId: newNodeId,
+        direction: dir,
+        x: Math.round(n.x + shiftX),
+        y: Math.round(n.y + shiftY),
+      });
+    } else if (shiftedSubtreeIds.has(n.id)) {
+      updated.push({
+        ...n,
+        x: Math.round(n.x + shiftX),
+        y: Math.round(n.y + shiftY),
+      });
+    } else {
+      updated.push(n);
+    }
+  }
+
+  // Walk up from `parent` (grandparent levels) so orthogonal ancestor chains (e.g. bottom -> right)
+  // smoothly make room if shifting the subtree widened `parent`'s cross-axis span.
+  let nextNodes: readonly MindMapNode[] = updated;
+  let currentId: string | null = parent.id;
+  let guard = 0;
+  while (currentId && guard < 8) {
+    guard += 1;
+    const currNode = nextNodes.find((n) => n.id === currentId);
+    if (!currNode || !currNode.parentId || !currNode.direction) break;
+    nextNodes = spreadAutoSiblingsInDirection(
+      nextNodes,
+      nodes,
+      currNode.parentId,
+      currNode.direction,
+    );
+    currentId = currNode.parentId;
+  }
+
+  return {
+    nextNodes,
+    newNodeId,
+  };
+}
+
+/**
  * Full 1-click rearrange: clears manual offsets across all nodes and neatly rebalances
  * every root tree on the whiteboard without overlap.
  */

@@ -25,6 +25,7 @@ import {
   deleteNodeAndSubtree,
   deleteNodesAndSubtrees,
   estimateNodeBounds,
+  insertParentNodeBefore,
   rearrangeAllMindMapNodes,
   rearrangeSelectedMindMapNodes,
 } from '../hooks/useMindMapLayout';
@@ -1499,16 +1500,31 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const handleAddBranchRef = useRef(handleAddBranch);
   handleAddBranchRef.current = handleAddBranch;
 
-  const handleAddSibling = useCallback(
+  const handleInsertParent = useCallback(
     (nodeId: string) => {
-      const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
-      if (!target || !target.parentId) {
+      flushActiveInlineEditor();
+      const result = insertParentNodeBefore(
+        mindMapRef.current.nodes,
+        nodeId,
+        undefined,
+        defaultTextColor,
+        defaultNodeColor || undefined,
+      );
+      if (!result.newNodeId) {
         showToast('目前為核心節點，沒有前一層父節點');
         return;
       }
-      handleAddBranch(target.parentId, target.direction ?? 'right');
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: result.nextNodes,
+        strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, result.nextNodes, prev.strokes),
+      }));
+      setSelectedNodeIds([result.newNodeId]);
+      setEditingNodeId(null);
+      setSelectedRelationId(null);
+      setSelectedImageId(null);
     },
-    [handleAddBranch, showToast],
+    [commitWithUndo, defaultNodeColor, defaultTextColor, flushActiveInlineEditor, showToast],
   );
 
   const handleConfirmRearrange = useCallback(() => {
@@ -3374,7 +3390,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 onCancelEdit={handleCancelEditNode}
                 onTypingActivity={handleNodeTypingActivity}
                 onAddBranch={handleAddBranch}
-                onAddSibling={handleAddSibling}
+                onInsertParent={handleInsertParent}
                 onDeleteNode={handleDeleteNode}
                 onDragStart={handleNodeDragStart}
                 onDragMove={handleNodeDragMove}
