@@ -2433,12 +2433,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const handleChangeFontSize = useCallback(
     (nextSize: number) => {
       if (selectedNodeIdsRef.current.length === 0) {
-        if (selectedRelationId) {
-          handleUpdateRelationFontSize(selectedRelationId, nextSize);
+        const activeRelId = selectedRelationId ?? editingRelationId;
+        if (activeRelId) {
+          handleUpdateRelationFontSize(activeRelId, nextSize);
           return;
         }
-        if (selectedBranchEdgeNodeId) {
-          handleUpdateBranchEdgeFontSize(selectedBranchEdgeNodeId, nextSize);
+        const activeBranchId = selectedBranchEdgeNodeId ?? editingBranchEdgeNodeId;
+        if (activeBranchId) {
+          handleUpdateBranchEdgeFontSize(activeBranchId, nextSize);
           return;
         }
       }
@@ -2453,6 +2455,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     },
     [
       commitWithUndo,
+      editingBranchEdgeNodeId,
+      editingRelationId,
       handleUpdateBranchEdgeFontSize,
       handleUpdateRelationFontSize,
       selectedBranchEdgeNodeId,
@@ -2464,12 +2468,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     (hex: string) => {
       const normalized = normalizeHexColor(hex) ?? hex;
       if (selectedNodeIdsRef.current.length === 0) {
-        if (selectedRelationId) {
-          handleUpdateRelationColor(selectedRelationId, normalized);
+        const activeRelId = selectedRelationId ?? editingRelationId;
+        if (activeRelId) {
+          handleUpdateRelationColor(activeRelId, normalized);
           return;
         }
-        if (selectedBranchEdgeNodeId) {
-          handleUpdateBranchEdgeColor(selectedBranchEdgeNodeId, normalized);
+        const activeBranchId = selectedBranchEdgeNodeId ?? editingBranchEdgeNodeId;
+        if (activeBranchId) {
+          handleUpdateBranchEdgeColor(activeBranchId, normalized);
           return;
         }
       }
@@ -2484,6 +2490,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     },
     [
       applyCoalescedNodeStyle,
+      editingBranchEdgeNodeId,
+      editingRelationId,
       handleUpdateBranchEdgeColor,
       handleUpdateRelationColor,
       selectedBranchEdgeNodeId,
@@ -3698,6 +3706,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             selectedBranchEdgeNodeId={selectedBranchEdgeNodeId}
             editingBranchEdgeNodeId={editingBranchEdgeNodeId}
             interactive={activeTool === 'select' || activeTool === 'connect'}
+            onCanvasPanStart={handleDelegatedPanStart}
+            onCanvasPanMove={handleDelegatedPanMove}
+            onCanvasPanEnd={handleDelegatedPanEnd}
             onSelectRelation={(id) => {
               if (
                 editingNodeId ||

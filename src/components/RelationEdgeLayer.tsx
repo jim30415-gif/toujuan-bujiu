@@ -20,6 +20,9 @@ export interface RelationEdgeLayerProps {
   readonly selectedBranchEdgeNodeId?: string | null;
   readonly editingBranchEdgeNodeId?: string | null;
   readonly interactive: boolean;
+  readonly onCanvasPanStart?: (clientX: number, clientY: number) => void;
+  readonly onCanvasPanMove?: (clientX: number, clientY: number) => void;
+  readonly onCanvasPanEnd?: () => void;
   readonly onSelectRelation: (relationId: string | null) => void;
   readonly onStartEditRelation: (relationId: string) => void;
   readonly onUpdateRelationLabel: (relationId: string, nextLabel: string) => void;
@@ -60,6 +63,7 @@ const LEGACY_INK_HEX = '#1E1D1B';
 const SVG_HALF_EXTENT = 3000;
 const SVG_EXTENT = SVG_HALF_EXTENT * 2;
 const DRAG_THRESHOLD_PX = 4;
+const PAN_THRESHOLD_PX = 7;
 const DEFAULT_EDGE_FONT_SIZE = 13;
 const MIN_EDGE_FONT_SIZE = 11;
 const MAX_EDGE_FONT_SIZE = 28;
@@ -86,6 +90,16 @@ interface ActiveEdgeDrag {
   moved: boolean;
 }
 
+interface PendingTapOrPan {
+  readonly kind: 'relation' | 'branch';
+  readonly targetId: string;
+  readonly openEditorOnTap: boolean;
+  readonly pointerId: number;
+  readonly startClientX: number;
+  readonly startClientY: number;
+  panning: boolean;
+}
+
 export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   nodes,
   images = [],
@@ -98,6 +112,9 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   selectedBranchEdgeNodeId = null,
   editingBranchEdgeNodeId = null,
   interactive,
+  onCanvasPanStart,
+  onCanvasPanMove,
+  onCanvasPanEnd,
   onSelectRelation,
   onStartEditRelation,
   onUpdateRelationLabel,
@@ -143,15 +160,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   onUpdateBranchEdgeLabelRef.current = onUpdateBranchEdgeLabel;
 
   const dragRef = useRef<ActiveEdgeDrag | null>(null);
-  const pendingSelectRef = useRef<{
-    readonly kind: 'relation' | 'branch';
-    readonly targetId: string;
-    readonly openEditorOnTap?: boolean;
-    readonly pointerId: number;
-    readonly startClientX: number;
-    readonly startClientY: number;
-    moved: boolean;
-  } | null>(null);
+  const pendingTapRef = useRef<PendingTapOrPan | null>(null);
   const suppressNextClickRef = useRef<number>(0);
 
   const nodeMap = useMemo(() => {
@@ -358,6 +367,98 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
   };
 
   // ===========================================================================
+  // Reliable 1-Tap Select + Delegated Canvas Pan (never stolen by canvasRef!)
+  // ===========================================================================
+  const beginPendingTapOrPan = (
+    event: React.PointerEvent<Element>,
+    kind: 'relation' | 'branch',
+    targetId: string,
+    openEditorOnTap: boolean,
+  ) => {
+    if (!interactive) return;
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    event.stopPropagation();
+
+    try {
+      (event.currentTarget as Element & { setPointerCapture?: (id: number) => void })
+        .setPointerCapture?.(event.pointerId);
+    } catch {
+      // Laptop clickpad tap-to-click can release within same tick; proceed without aborting
+    }
+
+    pendingTapRef.current = {
+      kind,
+      targetId,
+      openEditorOnTap,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      panning: false,
+    };
+  };
+
+  const movePendingTapOrPan = (event: React.PointerEvent<Element>): boolean => {
+    const pending = pendingTapRef.current;
+    if (!pending || pending.pointerId !== event.pointerId) return false;
+    event.stopPropagation();
+
+    if (!pending.panning) {
+      const dist = Math.hypot(
+        event.clientX - pending.startClientX,
+        event.clientY - pending.startClientY,
+      );
+      if (dist >= PAN_THRESHOLD_PX) {
+        pending.panning = true;
+        onCanvasPanStart?.(pending.startClientX, pending.startClientY);
+        onCanvasPanMove?.(event.clientX, event.clientY);
+      }
+      return true;
+    }
+
+    onCanvasPanMove?.(event.clientX, event.clientY);
+    return true;
+  };
+
+  const endPendingTapOrPan = (event: React.PointerEvent<Element>): boolean => {
+    const pending = pendingTapRef.current;
+    if (!pending || pending.pointerId !== event.pointerId) return false;
+    pendingTapRef.current = null;
+    event.stopPropagation();
+
+    try {
+      const target = event.currentTarget as Element & {
+        hasPointerCapture?: (id: number) => boolean;
+        releasePointerCapture?: (id: number) => void;
+      };
+      if (target.hasPointerCapture?.(event.pointerId)) {
+        target.releasePointerCapture?.(event.pointerId);
+      }
+    } catch {
+      // Ignore release mismatch
+    }
+
+    if (pending.panning) {
+      onCanvasPanEnd?.();
+      return true;
+    }
+
+    if (event.type === 'pointerup') {
+      if (pending.kind === 'branch') {
+        onSelectBranchEdge?.(pending.targetId);
+        if (pending.openEditorOnTap) {
+          onStartEditBranchEdge?.(pending.targetId);
+        }
+      } else {
+        onSelectRelation(pending.targetId);
+        if (pending.openEditorOnTap) {
+          onStartEditRelation(pending.targetId);
+        }
+      }
+    }
+    return true;
+  };
+
+  // ===========================================================================
   // 1:1 Pointer Drag Handlers for Relation Curve, Relation Label & Branch Note
   // ===========================================================================
   const beginDrag = (
@@ -462,7 +563,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
 
     if (didMove) {
       suppressNextClickRef.current = performance.now() + 180;
-    } else if (onShortClick) {
+    } else if (event.type === 'pointerup' && onShortClick) {
       onShortClick();
     }
   };
@@ -484,21 +585,22 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
         onPointerUp={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="mt-1.5 inline-flex items-center gap-1.5 rounded-full px-2 py-1 bg-surface/95 dark:bg-night-elevated/95 border border-line dark:border-night-border shadow-nodes-pill backdrop-blur-md whitespace-nowrap"
+        className="mt-1.5 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 bg-surface/95 dark:bg-night-elevated/95 border border-line dark:border-night-border shadow-nodes-pill backdrop-blur-md whitespace-nowrap"
       >
         {onColorChange && (
-          <div className="flex items-center gap-1 pr-1 border-r border-line dark:border-night-border">
+          <div className="flex items-center gap-1 pr-1.5 border-r border-line dark:border-night-border">
             {INK_TEXT_COLORS.map((swatch) => {
               const active = resolvedColor.toUpperCase() === swatch.hex.toUpperCase();
               return (
                 <button
                   key={swatch.id}
                   type="button"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => onColorChange(swatch.hex)}
                   title={`改為${swatch.name}`}
                   aria-label={`改為${swatch.name}`}
                   style={{ backgroundColor: swatch.hex }}
-                  className={`w-3.5 h-3.5 rounded-full border transition-transform duration-150 ${
+                  className={`w-4 h-4 rounded-full border transition-transform duration-150 ${
                     active
                       ? 'scale-125 ring-2 ring-rootStroke border-surface dark:border-night-ink'
                       : 'border-ink/20 dark:border-ink-paper-light/25 hover:scale-110'
@@ -527,31 +629,40 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
             <button
               type="button"
               disabled={resolvedSize <= MIN_EDGE_FONT_SIZE}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onFontSizeChange(clampEdgeFontSize(resolvedSize - 2))}
               title="縮小備註字體"
               aria-label="縮小備註字體"
               className="w-5 h-5 rounded-full flex items-center justify-center hover:bg-paper dark:hover:bg-night-slate disabled:opacity-35 transition-colors"
             >
-              <Minus className="w-2.5 h-2.5" />
+              <Minus className="w-3 h-3" />
             </button>
-            <span className="text-[11px] font-semibold tabular-nums min-w-[20px] text-center select-none">
+            <span className="text-[11px] font-semibold tabular-nums min-w-[22px] text-center select-none">
               {resolvedSize}
             </span>
             <button
               type="button"
               disabled={resolvedSize >= MAX_EDGE_FONT_SIZE}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onFontSizeChange(clampEdgeFontSize(resolvedSize + 2))}
               title="放大備註字體"
               aria-label="放大備註字體"
               className="w-5 h-5 rounded-full flex items-center justify-center hover:bg-paper dark:hover:bg-night-slate disabled:opacity-35 transition-colors"
             >
-              <Plus className="w-2.5 h-2.5" />
+              <Plus className="w-3 h-3" />
             </button>
           </div>
         )}
       </div>
     );
   };
+
+  const hasActiveEdgeSelection = Boolean(
+    selectedRelationId ||
+      editingRelationId ||
+      selectedBranchEdgeNodeId ||
+      editingBranchEdgeNodeId,
+  );
 
   return (
     <>
@@ -568,7 +679,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
         }}
         className="absolute overflow-visible pointer-events-none z-[12]"
       >
-        {/* Parent-to-child smooth Nodes connector curves (interactive: click to add/edit branch note) */}
+        {/* Parent-to-child smooth Nodes connector curves (interactive: single-click to add/select branch note) */}
         {branchEdges.map(({ id, child, geom, labelDistFromMid, isHighlighted }) => {
           const isEdgeSelected =
             selectedBranchEdgeNodeId === child.id || editingBranchEdgeNodeId === child.id;
@@ -602,61 +713,23 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                 />
               )}
 
-              {/* Wide invisible click target along parent-child line so users can add/select branch notes */}
+              {/* Wide invisible click target along parent-child line (1-click select/add, drag pans canvas) */}
               {interactive && onSelectBranchEdge && (
                 <path
                   d={geom.path}
                   fill="none"
                   stroke="transparent"
-                  strokeWidth={18}
+                  strokeWidth={20}
                   className="pointer-events-auto cursor-pointer"
-                  onPointerDown={(e) => {
-                    if (e.button !== 0 && e.pointerType === 'mouse') return;
-                    // Do NOT stopPropagation on down so dragging across a branch line pans the canvas smoothly!
-                    pendingSelectRef.current = {
-                      kind: 'branch',
-                      targetId: child.id,
-                      openEditorOnTap: !hasLabel,
-                      pointerId: e.pointerId,
-                      startClientX: e.clientX,
-                      startClientY: e.clientY,
-                      moved: false,
-                    };
-                  }}
+                  onPointerDown={(e) => beginPendingTapOrPan(e, 'branch', child.id, !hasLabel)}
                   onPointerMove={(e) => {
-                    const pending = pendingSelectRef.current;
-                    if (pending && pending.pointerId === e.pointerId && !pending.moved) {
-                      if (
-                        Math.hypot(
-                          e.clientX - pending.startClientX,
-                          e.clientY - pending.startClientY,
-                        ) >= 6
-                      ) {
-                        pending.moved = true;
-                      }
-                    }
+                    movePendingTapOrPan(e);
                   }}
                   onPointerUp={(e) => {
-                    const pending = pendingSelectRef.current;
-                    if (
-                      pending &&
-                      pending.kind === 'branch' &&
-                      pending.pointerId === e.pointerId
-                    ) {
-                      pendingSelectRef.current = null;
-                      if (!pending.moved) {
-                        e.stopPropagation();
-                        onSelectBranchEdge(child.id);
-                        if (pending.openEditorOnTap) {
-                          onStartEditBranchEdge?.(child.id);
-                        }
-                      }
-                    }
+                    endPendingTapOrPan(e);
                   }}
                   onPointerCancel={(e) => {
-                    if (pendingSelectRef.current?.pointerId === e.pointerId) {
-                      pendingSelectRef.current = null;
-                    }
+                    endPendingTapOrPan(e);
                   }}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
@@ -697,29 +770,6 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                       : 'text-borderStrong dark:text-night-border'
                 }
               />
-
-              {/* Subtle '+' affordance on hover when an empty branch line has no note yet */}
-              {interactive && !hasLabel && isEdgeHovered && !isEdgeSelected && (
-                <g
-                  transform={`translate(${geom.midX}, ${geom.midY})`}
-                  className="pointer-events-none"
-                >
-                  <circle
-                    r={8}
-                    fill="var(--nodes-surface)"
-                    stroke={customStroke ?? 'currentColor'}
-                    strokeWidth={1.6}
-                    className={customStroke ? undefined : 'text-rootStroke'}
-                  />
-                  <path
-                    d="M -3.5 0 L 3.5 0 M 0 -3.5 L 0 3.5"
-                    stroke={customStroke ?? 'currentColor'}
-                    strokeWidth={1.6}
-                    strokeLinecap="round"
-                    className={customStroke ? undefined : 'text-rootStroke'}
-                  />
-                </g>
-              )}
             </g>
           );
         })}
@@ -760,7 +810,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   />
                 )}
 
-                {/* Wide invisible hit target: click to select; once selected, drag to bend/reposition */}
+                {/* Wide invisible hit target: 1-tap select (drag pans canvas); once selected, drag bends curve */}
                 {interactive && (
                   <path
                     d={geom.path}
@@ -776,52 +826,21 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                     }
                     onPointerDown={(e) => {
                       if (!isSelected) {
-                        pendingSelectRef.current = {
-                          kind: 'relation',
-                          targetId: relation.id,
-                          pointerId: e.pointerId,
-                          startClientX: e.clientX,
-                          startClientY: e.clientY,
-                          moved: false,
-                        };
+                        beginPendingTapOrPan(e, 'relation', relation.id, false);
                         return;
                       }
                       beginDrag(e, 'curve', relation.id, geom.controlOffsetX, geom.controlOffsetY);
                     }}
                     onPointerMove={(e) => {
-                      const pending = pendingSelectRef.current;
-                      if (pending && pending.pointerId === e.pointerId && !pending.moved) {
-                        if (
-                          Math.hypot(
-                            e.clientX - pending.startClientX,
-                            e.clientY - pending.startClientY,
-                          ) >= 6
-                        ) {
-                          pending.moved = true;
-                        }
-                      }
+                      if (movePendingTapOrPan(e)) return;
                       moveDrag(e);
                     }}
                     onPointerUp={(e) => {
-                      const pending = pendingSelectRef.current;
-                      if (
-                        pending &&
-                        pending.kind === 'relation' &&
-                        pending.pointerId === e.pointerId
-                      ) {
-                        pendingSelectRef.current = null;
-                        if (!pending.moved) {
-                          e.stopPropagation();
-                          onSelectRelation(relation.id);
-                        }
-                        return;
-                      }
+                      if (endPendingTapOrPan(e)) return;
                       endDrag(e);
                     }}
                     onPointerCancel={(e) => {
-                      if (pendingSelectRef.current?.pointerId === e.pointerId) {
-                        pendingSelectRef.current = null;
-                      }
+                      if (endPendingTapOrPan(e)) return;
                       endDrag(e);
                     }}
                     onClick={(e) => e.stopPropagation()}
@@ -923,9 +942,61 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
         )}
       </svg>
 
-      {/* Interactive Independently Draggable Branch Notes & Relation Labels */}
-      <div className="absolute left-0 top-0 pointer-events-none z-[26]">
-        {/* 1. Parent-Child Branch Line Notes */}
+      {/* Interactive Branch Midpoint Add Hotspots, Branch Notes & Relation Labels (z-[35] when active so never blocked by node hover bridges!) */}
+      <div
+        className={`absolute left-0 top-0 pointer-events-none ${
+          hasActiveEdgeSelection ? 'z-[35]' : 'z-[31]'
+        }`}
+      >
+        {/* 1a. Midpoint 1-click '+' hotspot on empty parent-child lines (sits above node hover bridge at z-[31], clear of node '+' buttons) */}
+        {interactive &&
+          onSelectBranchEdge &&
+          branchEdges.map(({ child, geom }) => {
+            const hasLabel = Boolean(child.branchLabel && child.branchLabel.trim().length > 0);
+            const isSelected = selectedBranchEdgeNodeId === child.id;
+            const isEditing = editingBranchEdgeNodeId === child.id;
+            if (hasLabel || isSelected || isEditing) return null;
+            const isHovered = hoveredBranchChildId === child.id;
+
+            return (
+              <button
+                key={`branch-hotspot-${child.id}`}
+                type="button"
+                data-branch-add-note={child.id}
+                aria-label="在父子連線中間添加備註"
+                title="點擊在連線中間添加備註"
+                style={{
+                  transform: `translate3d(${geom.midX}px, ${geom.midY}px, 0) translate(-50%, -50%)`,
+                }}
+                onPointerEnter={() => setHoveredBranchChildId(child.id)}
+                onPointerLeave={() =>
+                  setHoveredBranchChildId((prev) => (prev === child.id ? null : prev))
+                }
+                onPointerDown={(e) => beginPendingTapOrPan(e, 'branch', child.id, true)}
+                onPointerMove={(e) => {
+                  movePendingTapOrPan(e);
+                }}
+                onPointerUp={(e) => {
+                  endPendingTapOrPan(e);
+                }}
+                onPointerCancel={(e) => {
+                  endPendingTapOrPan(e);
+                }}
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto absolute left-0 top-0 w-6 h-6 rounded-full flex items-center justify-center cursor-pointer"
+              >
+                <span
+                  className={`w-4 h-4 rounded-full bg-surface/95 dark:bg-night-elevated/95 border border-rootStroke text-rootStroke shadow-sm flex items-center justify-center transition-opacity duration-150 ${
+                    isHovered ? 'opacity-100 scale-100' : 'opacity-0 scale-90'
+                  }`}
+                >
+                  <Plus className="w-2.5 h-2.5 stroke-[2.6]" />
+                </span>
+              </button>
+            );
+          })}
+
+        {/* 1b. Parent-Child Branch Line Notes */}
         {branchEdges.map(({ child, geom }) => {
           const isEditing = editingBranchEdgeNodeId === child.id;
           const isSelected = selectedBranchEdgeNodeId === child.id;
@@ -944,8 +1015,8 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                 transform: `translate3d(${geom.labelX}px, ${geom.labelY}px, 0) translate(-50%, -50%)`,
               }}
               className={`absolute left-0 top-0 flex flex-col items-center ${
-                interactive ? 'pointer-events-auto' : 'pointer-events-none'
-              }`}
+                isSelected || isEditing ? 'z-20' : 'z-10'
+              } ${interactive ? 'pointer-events-auto' : 'pointer-events-none'}`}
               onPointerEnter={() => setHoveredBranchChildId(child.id)}
               onPointerLeave={() => {
                 if (!isDraggingLabel) {
@@ -966,57 +1037,26 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   return;
                 }
                 if (!isSelected) {
-                  pendingSelectRef.current = {
-                    kind: 'branch',
-                    targetId: child.id,
-                    openEditorOnTap: !hasLabel,
-                    pointerId: e.pointerId,
-                    startClientX: e.clientX,
-                    startClientY: e.clientY,
-                    moved: false,
-                  };
+                  beginPendingTapOrPan(e, 'branch', child.id, !hasLabel);
                   return;
                 }
                 beginDrag(e, 'branch-label', child.id, geom.labelOffsetX, geom.labelOffsetY);
               }}
               onPointerMove={(e) => {
                 if (isEditing) return;
-                const pending = pendingSelectRef.current;
-                if (pending && pending.pointerId === e.pointerId && !pending.moved) {
-                  if (
-                    Math.hypot(
-                      e.clientX - pending.startClientX,
-                      e.clientY - pending.startClientY,
-                    ) >= 6
-                  ) {
-                    pending.moved = true;
-                  }
-                }
+                if (movePendingTapOrPan(e)) return;
                 moveDrag(e);
               }}
               onPointerUp={(e) => {
                 if (isEditing) return;
-                const pending = pendingSelectRef.current;
-                if (pending && pending.kind === 'branch' && pending.pointerId === e.pointerId) {
-                  pendingSelectRef.current = null;
-                  if (!pending.moved) {
-                    e.stopPropagation();
-                    onSelectBranchEdge?.(child.id);
-                    if (pending.openEditorOnTap) {
-                      onStartEditBranchEdge?.(child.id);
-                    }
-                  }
-                  return;
-                }
+                if (endPendingTapOrPan(e)) return;
                 endDrag(e, () => {
                   onSelectBranchEdge?.(child.id);
                   onStartEditBranchEdge?.(child.id);
                 });
               }}
               onPointerCancel={(e) => {
-                if (pendingSelectRef.current?.pointerId === e.pointerId) {
-                  pendingSelectRef.current = null;
-                }
+                if (endPendingTapOrPan(e)) return;
                 if (!isEditing) endDrag(e);
               }}
               onDoubleClick={(e) => {
@@ -1074,7 +1114,18 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                       draftBranchLabelRef.current = next;
                       setDraftBranchLabel(next);
                     }}
-                    onBlur={() => commitBranchDraft(child.id)}
+                    onBlur={(e) => {
+                      const nextFocused = e.relatedTarget as HTMLElement | null;
+                      if (nextFocused?.closest('[data-edge-style-bar="true"]')) {
+                        // Keep editor/selection alive when interacting with the native color picker
+                        const trimmed = (branchInputRef.current?.value ?? draftBranchLabelRef.current).trim();
+                        if (trimmed) {
+                          onUpdateBranchEdgeLabel?.(child.id, trimmed);
+                        }
+                        return;
+                      }
+                      commitBranchDraft(child.id);
+                    }}
                     onKeyDown={(e) => {
                       e.stopPropagation();
                       if (e.key === 'Enter') {
@@ -1108,7 +1159,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                           ? 'text-ink dark:text-ink-paper-light'
                           : ''
                     }`}
-                    title="點擊編輯備註，選取後按住拖曳可調整位置"
+                    title="點擊選取後可改顏色、字體大小、拖曳位置或再點編輯備註"
                   >
                     {hasLabel ? child.branchLabel : BRANCH_LABEL_PLACEHOLDER}
                   </span>
@@ -1136,8 +1187,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
               </div>
 
               {interactive &&
-                isSelected &&
-                !isEditing &&
+                (isSelected || isEditing) &&
                 renderInlineStyleBar(
                   child.branchColor,
                   fontSize,
@@ -1170,8 +1220,8 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                 transform: `translate3d(${geom.labelX}px, ${geom.labelY}px, 0) translate(-50%, -50%)`,
               }}
               className={`absolute left-0 top-0 flex flex-col items-center ${
-                interactive ? 'pointer-events-auto' : 'pointer-events-none'
-              }`}
+                isSelected || isEditing ? 'z-20' : 'z-10'
+              } ${interactive ? 'pointer-events-auto' : 'pointer-events-none'}`}
               onPointerEnter={() => setHoveredRelationId(relation.id)}
               onPointerLeave={() => {
                 if (!isDraggingLabel) {
@@ -1191,56 +1241,28 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                   e.stopPropagation();
                   return;
                 }
-                // Anti-misclick: if NOT selected yet, let canvas handle any drag/pan smoothly;
-                // only record a pending tap so a clean tap selects without dragging or opening editor.
+                // 1-click select with delegated canvas pan on drag (never stolen by canvasRef)
                 if (!isSelected) {
-                  pendingSelectRef.current = {
-                    kind: 'relation',
-                    targetId: relation.id,
-                    pointerId: e.pointerId,
-                    startClientX: e.clientX,
-                    startClientY: e.clientY,
-                    moved: false,
-                  };
+                  beginPendingTapOrPan(e, 'relation', relation.id, false);
                   return;
                 }
                 beginDrag(e, 'label', relation.id, geom.labelOffsetX, geom.labelOffsetY);
               }}
               onPointerMove={(e) => {
                 if (isEditing) return;
-                const pending = pendingSelectRef.current;
-                if (pending && pending.pointerId === e.pointerId && !pending.moved) {
-                  if (
-                    Math.hypot(
-                      e.clientX - pending.startClientX,
-                      e.clientY - pending.startClientY,
-                    ) >= 6
-                  ) {
-                    pending.moved = true;
-                  }
-                }
+                if (movePendingTapOrPan(e)) return;
                 moveDrag(e);
               }}
               onPointerUp={(e) => {
                 if (isEditing) return;
-                const pending = pendingSelectRef.current;
-                if (pending && pending.kind === 'relation' && pending.pointerId === e.pointerId) {
-                  pendingSelectRef.current = null;
-                  if (!pending.moved) {
-                    e.stopPropagation();
-                    onSelectRelation(relation.id);
-                  }
-                  return;
-                }
+                if (endPendingTapOrPan(e)) return;
                 endDrag(e, () => {
                   onSelectRelation(relation.id);
                   onStartEditRelation(relation.id);
                 });
               }}
               onPointerCancel={(e) => {
-                if (pendingSelectRef.current?.pointerId === e.pointerId) {
-                  pendingSelectRef.current = null;
-                }
+                if (endPendingTapOrPan(e)) return;
                 if (!isEditing) endDrag(e);
               }}
               onDoubleClick={(e) => {
@@ -1301,7 +1323,17 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
                       setDraftLabel(next);
                       onTypingRelationActivity?.(relation.id);
                     }}
-                    onBlur={() => commitDraft(relation.id)}
+                    onBlur={(e) => {
+                      const nextFocused = e.relatedTarget as HTMLElement | null;
+                      if (nextFocused?.closest('[data-edge-style-bar="true"]')) {
+                        const trimmed = (inputRef.current?.value ?? draftLabelRef.current).trim();
+                        if (trimmed) {
+                          onUpdateRelationLabel(relation.id, trimmed);
+                        }
+                        return;
+                      }
+                      commitDraft(relation.id);
+                    }}
                     onKeyDown={(e) => {
                       e.stopPropagation();
                       if (e.key === 'Enter') {
@@ -1364,8 +1396,7 @@ export const RelationEdgeLayer: React.FC<RelationEdgeLayerProps> = ({
               </div>
 
               {interactive &&
-                isSelected &&
-                !isEditing &&
+                (isSelected || isEditing) &&
                 renderInlineStyleBar(
                   relation.color,
                   fontSize,
