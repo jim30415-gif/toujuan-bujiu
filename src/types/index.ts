@@ -90,6 +90,11 @@ export interface MindMapNode {
   readonly userPositioned?: boolean;
   readonly offsetX?: number;
   readonly offsetY?: number;
+  readonly branchLabel?: string;
+  readonly branchColor?: string;
+  readonly branchFontSize?: number;
+  readonly branchLabelOffsetX?: number;
+  readonly branchLabelOffsetY?: number;
   readonly updatedBy?: string;
 }
 
@@ -100,6 +105,7 @@ export interface MindMapRelation {
   readonly label: string;
   readonly curveOffset: number;
   readonly color: string;
+  readonly fontSize?: number;
   readonly controlOffsetX?: number;
   readonly controlOffsetY?: number;
   readonly labelOffsetX?: number;

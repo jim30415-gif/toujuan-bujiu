@@ -244,6 +244,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const [resizingNodeId, setResizingNodeId] = useState<string | null>(null);
   const [selectedRelationId, setSelectedRelationId] = useState<string | null>(null);
   const [editingRelationId, setEditingRelationId] = useState<string | null>(null);
+  const [selectedBranchEdgeNodeId, setSelectedBranchEdgeNodeId] = useState<string | null>(null);
+  const [editingBranchEdgeNodeId, setEditingBranchEdgeNodeId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
   const [marqueeRect, setMarqueeRect] = useState<MarqueeWorldRect | null>(null);
@@ -347,6 +349,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       activeEl &&
       (activeEl.dataset.nodeEditor === 'true' ||
         activeEl.dataset.relationEditor === 'true' ||
+        activeEl.dataset.branchLabelEditor === 'true' ||
         activeEl.dataset.captionEditor === 'true')
     ) {
       activeEl.blur();
@@ -1288,8 +1291,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         setConnectSourceId(null);
         setEditingNodeId(null);
         setEditingRelationId(null);
+        setEditingBranchEdgeNodeId(null);
         setSelectedNodeIds([]);
         setSelectedRelationId(null);
+        setSelectedBranchEdgeNodeId(null);
         setSelectedImageId(null);
         setMarqueeRect(null);
         if (activeTool !== 'select') {
@@ -1309,6 +1314,22 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             relations: prev.relations.filter((r) => r.id !== selectedRelationId),
           }));
           setSelectedRelationId(null);
+        } else if (selectedBranchEdgeNodeId) {
+          e.preventDefault();
+          commitWithUndo((prev) => ({
+            ...prev,
+            nodes: prev.nodes.map((n) => {
+              if (n.id !== selectedBranchEdgeNodeId) return n;
+              const {
+                branchLabel: _bl,
+                branchLabelOffsetX: _bx,
+                branchLabelOffsetY: _by,
+                ...rest
+              } = n;
+              return rest;
+            }),
+          }));
+          setSelectedBranchEdgeNodeId(null);
         } else if (selectedImageId) {
           e.preventDefault();
           commitWithUndo((prev) => ({
@@ -1333,6 +1354,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     handleDeleteSelectedNodes,
     handlePasteClipboardNodes,
     handleUndo,
+    selectedBranchEdgeNodeId,
     selectedImageId,
     selectedRelationId,
     showToast,
@@ -1342,6 +1364,22 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const selectedNode = useMemo(
     () => (selectedNodeId ? mindMap.nodes.find((n) => n.id === selectedNodeId) ?? null : null),
     [mindMap.nodes, selectedNodeId],
+  );
+
+  const selectedRelation = useMemo(
+    () =>
+      selectedRelationId
+        ? mindMap.relations.find((r) => r.id === selectedRelationId) ?? null
+        : null,
+    [mindMap.relations, selectedRelationId],
+  );
+
+  const selectedBranchEdgeNode = useMemo(
+    () =>
+      selectedBranchEdgeNodeId
+        ? mindMap.nodes.find((n) => n.id === selectedBranchEdgeNodeId) ?? null
+        : null,
+    [mindMap.nodes, selectedBranchEdgeNodeId],
   );
 
   const connectSourceLabel = useMemo(() => {
@@ -1362,6 +1400,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       setConnectSourceId(null);
       setEditingNodeId(null);
       setEditingRelationId(null);
+      setEditingBranchEdgeNodeId(null);
+      setSelectedBranchEdgeNodeId(null);
       setMarqueeRect(null);
       if (tool !== 'eraser') {
         setEraserPreview(null);
@@ -1381,6 +1421,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         flushActiveInlineEditor();
         setEditingRelationId(null);
       }
+      if (editingBranchEdgeNodeId) {
+        flushActiveInlineEditor();
+        setEditingBranchEdgeNodeId(null);
+      }
       if (additive) {
         setSelectedNodeIds((prev) =>
           prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
@@ -1390,6 +1434,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         setSelectedNodeIds([nodeId]);
       }
       setSelectedRelationId(null);
+      setSelectedBranchEdgeNodeId(null);
       setSelectedImageId(null);
       const selectedTarget = mindMapRef.current.nodes.find((n) => n.id === nodeId);
       if (selectedTarget && onCursorMove) {
@@ -1399,13 +1444,21 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         });
       }
     },
-    [editingNodeId, editingRelationId, flushActiveInlineEditor, onCursorMove, subject.id],
+    [
+      editingBranchEdgeNodeId,
+      editingNodeId,
+      editingRelationId,
+      flushActiveInlineEditor,
+      onCursorMove,
+      subject.id,
+    ],
   );
 
   const handleStartEditNode = useCallback(
     (nodeId: string) => {
       if (editingNodeId && editingNodeId !== nodeId) flushActiveInlineEditor();
       if (editingRelationId) flushActiveInlineEditor();
+      if (editingBranchEdgeNodeId) flushActiveInlineEditor();
       const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
       if (target) {
         editTextSnapshotRef.current = {
@@ -1416,10 +1469,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         };
       }
       setEditingRelationId(null);
+      setEditingBranchEdgeNodeId(null);
+      setSelectedBranchEdgeNodeId(null);
       setSelectedNodeIds([nodeId]);
       setEditingNodeId(nodeId);
     },
-    [editingNodeId, editingRelationId, flushActiveInlineEditor],
+    [editingBranchEdgeNodeId, editingNodeId, editingRelationId, flushActiveInlineEditor],
   );
 
   const handleLiveNodeTextChange = useCallback(
@@ -2225,6 +2280,132 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [commitWithUndo, editingRelationId, selectedRelationId],
   );
 
+  const handleUpdateRelationColor = useCallback(
+    (relationId: string, color: string) => {
+      const normalized = normalizeHexColor(color) ?? color;
+      commitWithUndo((prev) => ({
+        ...prev,
+        relations: prev.relations.map((r) =>
+          r.id === relationId ? { ...r, color: normalized } : r,
+        ),
+      }));
+    },
+    [commitWithUndo],
+  );
+
+  const handleUpdateRelationFontSize = useCallback(
+    (relationId: string, nextSize: number) => {
+      const clamped = Math.max(11, Math.min(28, Math.round(nextSize)));
+      commitWithUndo((prev) => ({
+        ...prev,
+        relations: prev.relations.map((r) =>
+          r.id === relationId ? { ...r, fontSize: clamped } : r,
+        ),
+      }));
+    },
+    [commitWithUndo],
+  );
+
+  // Parent-child branch line note & style callbacks
+  const handleUpdateBranchEdgeLabel = useCallback(
+    (childNodeId: string, nextLabel: string) => {
+      const trimmed = nextLabel.trim();
+      const existing = mindMapRef.current.nodes.find((n) => n.id === childNodeId);
+      if (!existing) return;
+      const prevLabel = (existing.branchLabel ?? '').trim();
+      if (prevLabel === trimmed) {
+        if (!trimmed && selectedBranchEdgeNodeId === childNodeId) {
+          setSelectedBranchEdgeNodeId(null);
+        }
+        return;
+      }
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) => {
+          if (n.id !== childNodeId) return n;
+          if (!trimmed) {
+            const {
+              branchLabel: _bl,
+              branchLabelOffsetX: _bx,
+              branchLabelOffsetY: _by,
+              ...rest
+            } = n;
+            return rest;
+          }
+          return { ...n, branchLabel: trimmed };
+        }),
+      }));
+      if (!trimmed && selectedBranchEdgeNodeId === childNodeId) {
+        setSelectedBranchEdgeNodeId(null);
+      }
+    },
+    [commitWithUndo, selectedBranchEdgeNodeId],
+  );
+
+  const handleClearBranchEdgeLabel = useCallback(
+    (childNodeId: string) => {
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) => {
+          if (n.id !== childNodeId) return n;
+          const {
+            branchLabel: _bl,
+            branchLabelOffsetX: _bx,
+            branchLabelOffsetY: _by,
+            ...rest
+          } = n;
+          return rest;
+        }),
+      }));
+      if (selectedBranchEdgeNodeId === childNodeId) setSelectedBranchEdgeNodeId(null);
+      if (editingBranchEdgeNodeId === childNodeId) setEditingBranchEdgeNodeId(null);
+    },
+    [commitWithUndo, editingBranchEdgeNodeId, selectedBranchEdgeNodeId],
+  );
+
+  const handleUpdateBranchEdgeLabelOffset = useCallback(
+    (childNodeId: string, labelOffsetX: number, labelOffsetY: number) => {
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            n.id === childNodeId
+              ? { ...n, branchLabelOffsetX: labelOffsetX, branchLabelOffsetY: labelOffsetY }
+              : n,
+          ),
+        }),
+        { transient: true },
+      );
+    },
+    [onUpdateMindMap],
+  );
+
+  const handleUpdateBranchEdgeColor = useCallback(
+    (childNodeId: string, color: string) => {
+      const normalized = normalizeHexColor(color) ?? color;
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) =>
+          n.id === childNodeId ? { ...n, branchColor: normalized } : n,
+        ),
+      }));
+    },
+    [commitWithUndo],
+  );
+
+  const handleUpdateBranchEdgeFontSize = useCallback(
+    (childNodeId: string, nextSize: number) => {
+      const clamped = Math.max(11, Math.min(28, Math.round(nextSize)));
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) =>
+          n.id === childNodeId ? { ...n, branchFontSize: clamped } : n,
+        ),
+      }));
+    },
+    [commitWithUndo],
+  );
+
   // Typography & node card color callbacks (apply across ALL multi-selected nodes with coalesced undo!)
   const applyCoalescedNodeStyle = useCallback(
     (kind: 'text' | 'node', updater: (prev: SubjectMindMap) => SubjectMindMap) => {
@@ -2251,6 +2432,16 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleChangeFontSize = useCallback(
     (nextSize: number) => {
+      if (selectedNodeIdsRef.current.length === 0) {
+        if (selectedRelationId) {
+          handleUpdateRelationFontSize(selectedRelationId, nextSize);
+          return;
+        }
+        if (selectedBranchEdgeNodeId) {
+          handleUpdateBranchEdgeFontSize(selectedBranchEdgeNodeId, nextSize);
+          return;
+        }
+      }
       setDefaultFontSize(nextSize);
       const ids = selectedNodeIdsRef.current;
       if (ids.length === 0) return;
@@ -2260,12 +2451,28 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         nodes: prev.nodes.map((n) => (idSet.has(n.id) ? { ...n, fontSize: nextSize } : n)),
       }));
     },
-    [commitWithUndo],
+    [
+      commitWithUndo,
+      handleUpdateBranchEdgeFontSize,
+      handleUpdateRelationFontSize,
+      selectedBranchEdgeNodeId,
+      selectedRelationId,
+    ],
   );
 
   const handleChangeTextColor = useCallback(
     (hex: string) => {
       const normalized = normalizeHexColor(hex) ?? hex;
+      if (selectedNodeIdsRef.current.length === 0) {
+        if (selectedRelationId) {
+          handleUpdateRelationColor(selectedRelationId, normalized);
+          return;
+        }
+        if (selectedBranchEdgeNodeId) {
+          handleUpdateBranchEdgeColor(selectedBranchEdgeNodeId, normalized);
+          return;
+        }
+      }
       setDefaultTextColor(normalized);
       const ids = selectedNodeIdsRef.current;
       if (ids.length === 0) return;
@@ -2275,7 +2482,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         nodes: prev.nodes.map((n) => (idSet.has(n.id) ? { ...n, textColor: normalized } : n)),
       }));
     },
-    [applyCoalescedNodeStyle],
+    [
+      applyCoalescedNodeStyle,
+      handleUpdateBranchEdgeColor,
+      handleUpdateRelationColor,
+      selectedBranchEdgeNodeId,
+      selectedRelationId,
+    ],
   );
 
   const handleChangeNodeColor = useCallback(
@@ -2867,6 +3080,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       setEditingNodeId(null);
       setSelectedRelationId(null);
       setEditingRelationId(null);
+      setSelectedBranchEdgeNodeId(null);
+      setEditingBranchEdgeNodeId(null);
       setSelectedImageId(null);
       if (!e.shiftKey) {
         setSelectedNodeIds([]);
@@ -2880,6 +3095,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     setEditingNodeId(null);
     setSelectedRelationId(null);
     setEditingRelationId(null);
+    setSelectedBranchEdgeNodeId(null);
+    setEditingBranchEdgeNodeId(null);
     setSelectedImageId(null);
     setIsAutoFocusingCamera(false);
 
@@ -3335,8 +3552,18 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         selectedNode={selectedNode}
         selectedCount={selectedNodeIds.length}
         canPaste={hasClipboardNodes}
-        defaultFontSize={defaultFontSize}
-        defaultTextColor={defaultTextColor}
+        defaultFontSize={
+          selectedRelation
+            ? (selectedRelation.fontSize ?? 13)
+            : selectedBranchEdgeNode
+              ? (selectedBranchEdgeNode.branchFontSize ?? 13)
+              : defaultFontSize
+        }
+        defaultTextColor={
+          selectedRelation
+            ? selectedRelation.color
+            : selectedBranchEdgeNode?.branchColor || defaultTextColor
+        }
         defaultNodeColor={defaultNodeColor}
         brushColor={brushColor}
         brushSize={brushSize}
@@ -3468,22 +3695,34 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             selectedNodeIds={selectedNodeIds}
             selectedRelationId={selectedRelationId}
             editingRelationId={editingRelationId}
+            selectedBranchEdgeNodeId={selectedBranchEdgeNodeId}
+            editingBranchEdgeNodeId={editingBranchEdgeNodeId}
             interactive={activeTool === 'select' || activeTool === 'connect'}
             onSelectRelation={(id) => {
-              if (editingNodeId || (editingRelationId && editingRelationId !== id)) {
+              if (
+                editingNodeId ||
+                editingBranchEdgeNodeId ||
+                (editingRelationId && editingRelationId !== id)
+              ) {
                 flushActiveInlineEditor();
               }
               setSelectedRelationId(id);
+              setSelectedBranchEdgeNodeId(null);
+              setEditingBranchEdgeNodeId(null);
               setSelectedNodeIds([]);
               setSelectedImageId(null);
               setEditingNodeId(null);
             }}
             onStartEditRelation={(id) => {
-              if (editingNodeId) flushActiveInlineEditor();
+              if (editingNodeId || editingBranchEdgeNodeId) flushActiveInlineEditor();
               setEditingNodeId(null);
+              setEditingBranchEdgeNodeId(null);
+              setSelectedBranchEdgeNodeId(null);
               setEditingRelationId(id);
             }}
             onUpdateRelationLabel={handleUpdateRelationLabel}
+            onUpdateRelationColor={handleUpdateRelationColor}
+            onUpdateRelationFontSize={handleUpdateRelationFontSize}
             onFinishEditRelation={() => setEditingRelationId(null)}
             onTypingRelationActivity={(id) => ensureRelationInTypingZone(id, false)}
             onDeleteRelation={handleDeleteRelation}
@@ -3492,6 +3731,35 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             onResetRelationControl={handleResetRelationControl}
             onUpdateRelationLabelOffset={handleUpdateRelationLabelOffset}
             onRelationTransformEnd={handleRelationTransformEnd}
+            onSelectBranchEdge={(childId) => {
+              if (
+                editingNodeId ||
+                editingRelationId ||
+                (editingBranchEdgeNodeId && editingBranchEdgeNodeId !== childId)
+              ) {
+                flushActiveInlineEditor();
+              }
+              setSelectedBranchEdgeNodeId(childId);
+              setSelectedRelationId(null);
+              setEditingRelationId(null);
+              setSelectedNodeIds([]);
+              setSelectedImageId(null);
+              setEditingNodeId(null);
+            }}
+            onStartEditBranchEdge={(childId) => {
+              if (editingNodeId || editingRelationId) flushActiveInlineEditor();
+              setEditingNodeId(null);
+              setEditingRelationId(null);
+              setSelectedRelationId(null);
+              setSelectedBranchEdgeNodeId(childId);
+              setEditingBranchEdgeNodeId(childId);
+            }}
+            onUpdateBranchEdgeLabel={handleUpdateBranchEdgeLabel}
+            onFinishEditBranchEdge={() => setEditingBranchEdgeNodeId(null)}
+            onClearBranchEdgeLabel={handleClearBranchEdgeLabel}
+            onUpdateBranchEdgeLabelOffset={handleUpdateBranchEdgeLabelOffset}
+            onUpdateBranchEdgeColor={handleUpdateBranchEdgeColor}
+            onUpdateBranchEdgeFontSize={handleUpdateBranchEdgeFontSize}
           />
 
           {/* 3. Nodes Mind-Map Cards with 4-Directional '+' Expansion, Multi-Select & Live Peer Focus */}

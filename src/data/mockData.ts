@@ -384,7 +384,7 @@ export const NODE_CARD_COLORS: readonly NodeCardColorOption[] = [
   { id: 'charcoal', name: '深炭墨', hex: '#2E2A27' },
 ];
 
-export const FONT_SIZE_OPTIONS: readonly number[] = [14, 16, 18, 22, 26, 32, 36];
+export const FONT_SIZE_OPTIONS: readonly number[] = [12, 14, 16, 18, 20, 22, 26, 32, 36];
 
 export const BRUSH_SIZE_OPTIONS: readonly { readonly label: string; readonly size: number }[] = [
   { label: '細筆', size: 2.5 },

@@ -993,6 +993,26 @@ function spreadAutoSiblingsInDirection(
   });
 }
 
+const DEFAULT_BRANCH_FONT_SIZE = 18;
+
+/**
+ * Resolves the initial font size for a newly created child node:
+ * - If the parent is a core/root node with a larger title font (e.g. 24px), step down once
+ *   to a readable branch size (e.g. 20px, never below 18px).
+ * - For all non-root child nodes, inherit the parent's exact fontSize so deeper branches
+ *   do NOT keep shrinking smaller and smaller at every level.
+ */
+export function resolveChildFontSize(parent: MindMapNode): number {
+  const parentSize = parent.fontSize || DEFAULT_BRANCH_FONT_SIZE;
+  if (parent.isRoot || parent.parentId === null) {
+    if (parentSize > DEFAULT_BRANCH_FONT_SIZE) {
+      return Math.max(DEFAULT_BRANCH_FONT_SIZE, parentSize - 4);
+    }
+    return parentSize;
+  }
+  return parentSize;
+}
+
 /**
  * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left').
  * Differentially expands siblings and ancestors so fresh trees stay symmetric while manually
@@ -1020,7 +1040,7 @@ export function addBalancedBranchNode(
     y: parent.y,
     parentId,
     direction,
-    fontSize: Math.max(16, parent.fontSize - 2),
+    fontSize: resolveChildFontSize(parent),
     textColor: textColor ?? parent.textColor,
     ...(nodeColor ? { nodeColor } : {}),
   };
@@ -1108,7 +1128,7 @@ export function insertParentNodeBefore(
     y: child.y,
     parentId: parent.id,
     direction: dir,
-    fontSize: Math.max(16, parent.fontSize - 2),
+    fontSize: resolveChildFontSize(parent),
     textColor: textColor ?? parent.textColor,
     ...(nodeColor ? { nodeColor } : {}),
   };
@@ -1559,25 +1579,97 @@ export function deleteNodeAndSubtree(
 }
 
 /**
- * Computes a calligraphic tapered-feeling cubic Bezier path between parent and child.
+ * Computes a calligraphic tapered-feeling cubic Bezier path and exact visible-gap midpoint
+ * between parent and child so inline branch notes sit cleanly centered between the two cards.
  */
-export function getBranchBezierPath(parent: MindMapNode, child: MindMapNode): string {
+export function getBranchBezierGeometry(
+  parent: MindMapNode,
+  child: MindMapNode,
+): {
+  readonly path: string;
+  readonly midX: number;
+  readonly midY: number;
+  readonly labelX: number;
+  readonly labelY: number;
+  readonly labelOffsetX: number;
+  readonly labelOffsetY: number;
+} {
   const dx = child.x - parent.x;
   const dy = child.y - parent.y;
+  const isVertical = child.direction === 'top' || child.direction === 'bottom';
 
-  if (child.direction === 'top' || child.direction === 'bottom') {
-    const cp1x = parent.x;
-    const cp1y = parent.y + dy * 0.52;
-    const cp2x = child.x;
-    const cp2y = child.y - dy * 0.45;
-    return `M ${parent.x} ${parent.y} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${child.x} ${child.y}`;
+  let cp1x: number;
+  let cp1y: number;
+  let cp2x: number;
+  let cp2y: number;
+
+  if (isVertical) {
+    cp1x = parent.x;
+    cp1y = parent.y + dy * 0.52;
+    cp2x = child.x;
+    cp2y = child.y - dy * 0.45;
+  } else {
+    cp1x = parent.x + dx * 0.48;
+    cp1y = parent.y;
+    cp2x = child.x - dx * 0.44;
+    cp2y = child.y;
   }
 
-  const cp1x = parent.x + dx * 0.48;
-  const cp1y = parent.y;
-  const cp2x = child.x - dx * 0.44;
-  const cp2y = child.y;
-  return `M ${parent.x} ${parent.y} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${child.x} ${child.y}`;
+  const path = `M ${parent.x} ${parent.y} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${child.x} ${child.y}`;
+
+  // Pick t in [0.22, 0.78] so the midpoint sits dead-center in the open visual gap
+  // between parent and child cards even when one card is much wider/taller than the other.
+  const parentBounds = estimateNodeBounds(parent);
+  const childBounds = estimateNodeBounds(child);
+  let t = 0.5;
+  if (!isVertical && Math.abs(dx) > 12) {
+    const sign = dx >= 0 ? 1 : -1;
+    const visStart = parent.x + sign * (parentBounds.width / 2);
+    const visEnd = child.x - sign * (childBounds.width / 2);
+    const targetX = (visStart + visEnd) / 2;
+    t = Math.max(0.22, Math.min(0.78, (targetX - parent.x) / dx));
+  } else if (isVertical && Math.abs(dy) > 12) {
+    const sign = dy >= 0 ? 1 : -1;
+    const visStart = parent.y + sign * (parentBounds.height / 2);
+    const visEnd = child.y - sign * (childBounds.height / 2);
+    const targetY = (visStart + visEnd) / 2;
+    t = Math.max(0.22, Math.min(0.78, (targetY - parent.y) / dy));
+  }
+
+  const mt = 1 - t;
+  const midX = Number(
+    (
+      mt * mt * mt * parent.x +
+      3 * mt * mt * t * cp1x +
+      3 * mt * t * t * cp2x +
+      t * t * t * child.x
+    ).toFixed(1),
+  );
+  const midY = Number(
+    (
+      mt * mt * mt * parent.y +
+      3 * mt * mt * t * cp1y +
+      3 * mt * t * t * cp2y +
+      t * t * t * child.y
+    ).toFixed(1),
+  );
+
+  const labelOffsetX = typeof child.branchLabelOffsetX === 'number' ? child.branchLabelOffsetX : 0;
+  const labelOffsetY = typeof child.branchLabelOffsetY === 'number' ? child.branchLabelOffsetY : 0;
+
+  return {
+    path,
+    midX,
+    midY,
+    labelX: Number((midX + labelOffsetX).toFixed(1)),
+    labelY: Number((midY + labelOffsetY).toFixed(1)),
+    labelOffsetX,
+    labelOffsetY,
+  };
+}
+
+export function getBranchBezierPath(parent: MindMapNode, child: MindMapNode): string {
+  return getBranchBezierGeometry(parent, child).path;
 }
 
 export interface RelationEndpoint {

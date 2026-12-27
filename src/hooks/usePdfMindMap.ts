@@ -13,7 +13,7 @@ import {
 } from '../services/collabClient';
 import {
   estimateNodeBounds,
-  getBranchBezierPath,
+  getBranchBezierGeometry,
   getRelationCurveGeometry,
   layoutOutlineToMindMap,
   type OutlineSection,
@@ -475,12 +475,20 @@ export function usePdfMindMap() {
           if (!node.parentId) return;
           const parent = nodeMap.get(node.parentId);
           if (!parent) return;
-          const pathStr = getBranchBezierPath(parent, node);
-          const p2d = new Path2D(pathStr);
+          const geom = getBranchBezierGeometry(parent, node);
+          const p2d = new Path2D(geom.path);
           ctx.save();
-          ctx.strokeStyle = 'rgba(92, 72, 39, 0.55)';
+          ctx.strokeStyle = node.branchColor || 'rgba(92, 72, 39, 0.55)';
           ctx.lineWidth = 2.4;
           ctx.stroke(p2d);
+          if (node.branchLabel && node.branchLabel.trim()) {
+            const labelFontSize = node.branchFontSize || 13;
+            ctx.fillStyle = node.branchColor || '#5C4827';
+            ctx.font = `${labelFontSize}px ${pdfFontStack}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(node.branchLabel.trim(), geom.labelX, geom.labelY);
+          }
           ctx.restore();
         });
 
@@ -496,9 +504,11 @@ export function usePdfMindMap() {
           ctx.stroke(new Path2D(geom.path));
           ctx.setLineDash([]);
           if (rel.label) {
+            const relFontSize = rel.fontSize || 14;
             ctx.fillStyle = rel.color || '#B33A2B';
-            ctx.font = `15px ${pdfFontStack}`;
+            ctx.font = `${relFontSize}px ${pdfFontStack}`;
             ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
             ctx.fillText(rel.label, geom.labelX, geom.labelY);
           }
           ctx.restore();
