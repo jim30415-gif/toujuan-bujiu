@@ -823,8 +823,14 @@ function spreadAutoSiblingsInDirection(
     const newItem = afterMeasured.find((m) => m.node.id === newlyAddedId);
     const basePos = nextBases.get(newlyAddedId)!;
     if (newItem) {
-      const newHalfW = newItem.bounds.width / 2;
-      const newHalfH = newItem.bounds.height / 2;
+      const newSubMinX = newItem.subtree.minX;
+      const newSubMaxX = newItem.subtree.maxX;
+      const newSubMinY = newItem.subtree.minY;
+      const newSubMaxY = newItem.subtree.maxY;
+      const newSubCenterOffsetX = (newSubMinX + newSubMaxX) / 2;
+      const newSubCenterOffsetY = (newSubMinY + newSubMaxY) / 2;
+      const newSubHalfW = (newSubMaxX - newSubMinX) / 2;
+      const newSubHalfH = (newSubMaxY - newSubMinY) / 2;
 
       let candidateX = Math.round(basePos.x);
       let candidateY = Math.round(basePos.y);
@@ -834,15 +840,19 @@ function spreadAutoSiblingsInDirection(
         const lastTarget = targets.get(lastExisting.node.id);
         if (lastTarget) {
           if (isHorizontal) {
-            candidateY = Math.round(lastTarget.y + lastExisting.subtree.maxY + FAN_GAP + newHalfH);
+            candidateY = Math.round(
+              lastTarget.y + lastExisting.subtree.maxY + FAN_GAP - newSubMinY,
+            );
           } else {
-            candidateX = Math.round(lastTarget.x + lastExisting.subtree.maxX + FAN_GAP + newHalfW);
+            candidateX = Math.round(
+              lastTarget.x + lastExisting.subtree.maxX + FAN_GAP - newSubMinX,
+            );
           }
         }
       }
 
       // Collect all collision boxes: every non-group obstacle + every existing sibling & descendant
-      // at their post-delta positions so the newly added node never overlaps anything in 2D.
+      // at their post-delta positions so the newly added (or reparented) subtree never overlaps anything.
       const movedGroupIds = new Set<string>();
       const existingDeltaById = new Map<string, { readonly dx: number; readonly dy: number }>();
       for (const item of afterMeasured) {
@@ -865,7 +875,7 @@ function spreadAutoSiblingsInDirection(
       }[] = [];
 
       for (const n of afterNodes) {
-        if (n.id === newlyAddedId) continue;
+        if (n.id === newlyAddedId || newItem.subtree.descendantIds.has(n.id)) continue;
         const b = estimateNodeBounds(n);
         if (!movedGroupIds.has(n.id)) {
           collisionBoxes.push({ x: n.x, y: n.y, halfW: b.width / 2, halfH: b.height / 2 });
@@ -883,10 +893,12 @@ function spreadAutoSiblingsInDirection(
       const PAD_X = 20;
       const PAD_Y = 18;
       const hitsObstacle = (cx: number, cy: number): boolean => {
+        const subCx = cx + newSubCenterOffsetX;
+        const subCy = cy + newSubCenterOffsetY;
         for (const box of collisionBoxes) {
           if (
-            Math.abs(box.x - cx) < box.halfW + newHalfW + PAD_X &&
-            Math.abs(box.y - cy) < box.halfH + newHalfH + PAD_Y
+            Math.abs(box.x - subCx) < box.halfW + newSubHalfW + PAD_X &&
+            Math.abs(box.y - subCy) < box.halfH + newSubHalfH + PAD_Y
           ) {
             return true;
           }
@@ -896,8 +908,8 @@ function spreadAutoSiblingsInDirection(
 
       if (hitsObstacle(candidateX, candidateY)) {
         const fanStep = isHorizontal
-          ? Math.max(72, newItem.bounds.height + FAN_GAP)
-          : Math.max(180, newItem.bounds.width + FAN_GAP);
+          ? Math.max(72, newSubHalfH * 2 + FAN_GAP)
+          : Math.max(180, newSubHalfW * 2 + FAN_GAP);
         const depthStep = isHorizontal
           ? Math.max(180, newItem.bounds.width + DEPTH_GAP)
           : Math.max(78, newItem.bounds.height + FAN_GAP);
@@ -1180,6 +1192,123 @@ export function insertParentNodeBefore(
   return {
     nextNodes,
     newNodeId,
+  };
+}
+
+/**
+ * Detaches a child node from its parent so it (together with its existing child subtree)
+ * becomes an independent floating branch at its exact current coordinates.
+ */
+export function detachNodeFromParent(
+  nodes: readonly MindMapNode[],
+  nodeId: string,
+): readonly MindMapNode[] {
+  const target = nodes.find((n) => n.id === nodeId);
+  if (!target || !target.parentId) return nodes;
+  return nodes.map((n) => {
+    if (n.id !== nodeId) return n;
+    const { offsetX: _ox, offsetY: _oy, ...rest } = n;
+    return {
+      ...rest,
+      parentId: null,
+      direction: null,
+      userPositioned: true,
+    };
+  });
+}
+
+/**
+ * Re-attaches one or more top-level dragged nodes (with their entire descendant subtrees)
+ * onto `targetParentId` in `direction`, preventing cycles and smoothly placing each attached
+ * subtree beside `targetParentId` without overlapping existing siblings or ancestors.
+ */
+export function reparentNodesOntoTarget(
+  nodes: readonly MindMapNode[],
+  nodeIds: readonly string[],
+  targetParentId: string,
+  direction: BranchDirection,
+): { readonly nextNodes: readonly MindMapNode[]; readonly reparentedIds: readonly string[] } {
+  const targetParent = nodes.find((n) => n.id === targetParentId);
+  if (!targetParent || nodeIds.length === 0) {
+    return { nextNodes: nodes, reparentedIds: [] };
+  }
+
+  // Only reparent top-level roots within `nodeIds` (skip children whose ancestor is also in `nodeIds`)
+  const requestedSet = new Set(nodeIds);
+  const topLevelIds: string[] = [];
+  for (const id of nodeIds) {
+    if (id === targetParentId) continue;
+    const node = nodes.find((n) => n.id === id);
+    if (!node) continue;
+    let cursorParent = node.parentId;
+    let hasSelectedAncestor = false;
+    const guardSeen = new Set<string>();
+    while (cursorParent && !guardSeen.has(cursorParent)) {
+      guardSeen.add(cursorParent);
+      if (requestedSet.has(cursorParent)) {
+        hasSelectedAncestor = true;
+        break;
+      }
+      cursorParent = nodes.find((n) => n.id === cursorParent)?.parentId ?? null;
+    }
+    if (hasSelectedAncestor) continue;
+
+    // Cycle check: never attach a node onto one of its own descendants
+    const descendants = collectDescendantIds(nodes, id);
+    if (descendants.has(targetParentId)) continue;
+
+    topLevelIds.push(id);
+  }
+
+  if (topLevelIds.length === 0) {
+    return { nextNodes: nodes, reparentedIds: [] };
+  }
+
+  let currentNodes: readonly MindMapNode[] = nodes;
+  for (const movingId of topLevelIds) {
+    const beforeNodes = currentNodes;
+    const withReparented: readonly MindMapNode[] = currentNodes.map((n) => {
+      if (n.id !== movingId) return n;
+      const { offsetX: _ox, offsetY: _oy, ...rest } = n;
+      return {
+        ...rest,
+        parentId: targetParentId,
+        direction,
+        isRoot: false,
+      };
+    });
+
+    // Place the attached subtree cleanly beside `targetParentId` in `direction`
+    // while shifting existing siblings and ancestors differentially without snapping.
+    let expanded = spreadAutoSiblingsInDirection(
+      withReparented,
+      beforeNodes,
+      targetParentId,
+      direction,
+      movingId,
+    );
+
+    let ancId: string | null = targetParentId;
+    let guard = 0;
+    while (ancId && guard < 8) {
+      guard += 1;
+      const currNode = expanded.find((n) => n.id === ancId);
+      if (!currNode || !currNode.parentId || !currNode.direction) break;
+      expanded = spreadAutoSiblingsInDirection(
+        expanded,
+        beforeNodes,
+        currNode.parentId,
+        currNode.direction,
+      );
+      ancId = currNode.parentId;
+    }
+
+    currentNodes = expanded;
+  }
+
+  return {
+    nextNodes: currentNodes,
+    reparentedIds: topLevelIds,
   };
 }
 

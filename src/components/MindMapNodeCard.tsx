@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, CornerDownLeft, Plus, Trash2 } from 'lucide-react';
+import { Check, CornerDownLeft, Link2, Plus, Trash2, Unlink2 } from 'lucide-react';
 import { APP_COPY, INK_TEXT_COLORS } from '../data/mockData';
 import { getOppositeDirection } from '../hooks/useMindMapLayout';
 import type {
@@ -85,7 +85,10 @@ export interface MindMapNodeCardProps {
   readonly onTypingActivity?: (nodeId: string) => void;
   readonly onAddBranch: (nodeId: string, direction: BranchDirection) => void;
   readonly onInsertParent?: (nodeId: string) => void;
+  readonly onDetachNode?: (nodeId: string) => void;
   readonly onDeleteNode: (nodeId: string) => void;
+  readonly isReparentTarget?: boolean;
+  readonly reparentDirection?: BranchDirection | null;
   readonly onDragStart: (nodeId: string, startClientX?: number, startClientY?: number) => void;
   readonly onDragMove: (
     nodeId: string,
@@ -173,7 +176,10 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
   onTypingActivity,
   onAddBranch,
   onInsertParent,
+  onDetachNode,
   onDeleteNode,
+  isReparentTarget = false,
+  reparentDirection = null,
   onDragStart,
   onDragMove,
   onDragEnd,
@@ -772,6 +778,36 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
           </div>
         )}
 
+        {/* Reparent Drop-Target Indicator Pill */}
+        {isReparentTarget && (
+          <div
+            data-reparent-target-pill="true"
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 z-40"
+          >
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rootStroke text-night-ink shadow-nodes-pill whitespace-nowrap">
+              <Link2 className="w-3 h-3" />
+              <span>鬆開接為子節點</span>
+            </span>
+          </div>
+        )}
+
+        {/* Reparent Side Dot showing which side the dropped node will attach to */}
+        {isReparentTarget && reparentDirection && (
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute z-40 w-3 h-3 rounded-full bg-rootStroke ring-2 ring-surface dark:ring-night-ink shadow-sm ${
+              reparentDirection === 'right'
+                ? 'top-1/2 -right-2 -translate-y-1/2'
+                : reparentDirection === 'left'
+                  ? 'top-1/2 -left-2 -translate-y-1/2'
+                  : reparentDirection === 'top'
+                    ? '-top-2 left-1/2 -translate-x-1/2'
+                    : '-bottom-2 left-1/2 -translate-x-1/2'
+            }`}
+          />
+        )}
+
         {/* Main Nodes Mind-Map Card */}
         <div
           ref={cardRef}
@@ -781,6 +817,7 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
           data-node-color={customNodeBg ?? ''}
           data-node-width={hasCustomWidth ? String(node.width) : ''}
           data-node-height={hasCustomHeight ? String(node.height) : ''}
+          data-reparent-target={isReparentTarget ? 'true' : undefined}
           aria-label={`心智圖節點：${node.text}`}
           aria-selected={isSelected}
           style={cardInlineStyle}
@@ -796,12 +833,16 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
               onStartEdit(node.id);
             }
           }}
-          className={`relative rounded-node transition-[background-color,border-color,box-shadow] duration-150 ${
+          className={`relative rounded-node transition-[background-color,border-color,box-shadow,transform] duration-150 ${
             hasCustomWidth ? '' : 'w-max max-w-[280px]'
           } ${
             hasCustomHeight ? 'flex items-center justify-center overflow-hidden' : ''
           } ${cardSurfaceClasses} ${selectionClasses} ${
-            !isSelected && remotePeerAccent ? remotePeerAccent.ring : ''
+            isReparentTarget
+              ? 'ring-2 ring-rootStroke ring-offset-2 ring-offset-paper dark:ring-offset-night-paper scale-[1.03]'
+              : ''
+          } ${
+            !isSelected && !isReparentTarget && remotePeerAccent ? remotePeerAccent.ring : ''
           } ${cursorClass} ${
             isInteractive ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
@@ -1059,6 +1100,32 @@ export const MindMapNodeCard: React.FC<MindMapNodeCardProps> = React.memo(({
           >
             {node.width} × {node.height}
           </span>
+        )}
+
+        {/* Discreet Detach Button diagonally top-left on child nodes to sever parent link cleanly */}
+        {Boolean(node.parentId) &&
+          onDetachNode &&
+          isSelected &&
+          !isMultiSelected &&
+          !isEditing &&
+          !isResizing &&
+          activeTool === 'select' && (
+          <button
+            type="button"
+            data-node-detach-btn="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDetachNode(node.id);
+            }}
+            aria-label="斷開與父節點的連接"
+            title="斷開與父節點的連接（拖曳至其他節點上可重新接續）"
+            className="pointer-events-auto absolute -top-10 -left-8 w-8 h-8 flex items-center justify-center z-30 tactile-press"
+          >
+            <span className="w-7 h-7 rounded-full bg-surface dark:bg-night-elevated border border-rootStroke/60 text-ink dark:text-rootStroke shadow-nodes-pill hover:bg-rootStroke hover:text-night-ink hover:border-rootStroke flex items-center justify-center transition-colors duration-150">
+              <Unlink2 className="w-3.5 h-3.5" />
+            </span>
+          </button>
         )}
 
         {/* Discreet Delete Button positioned diagonally outside to prevent misclicks near '+' add buttons */}

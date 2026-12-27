@@ -24,10 +24,12 @@ import {
   collectDescendantIds,
   deleteNodeAndSubtree,
   deleteNodesAndSubtrees,
+  detachNodeFromParent,
   estimateNodeBounds,
   insertParentNodeBefore,
   rearrangeAllMindMapNodes,
   rearrangeSelectedMindMapNodes,
+  reparentNodesOntoTarget,
 } from '../hooks/useMindMapLayout';
 import { usePdfMindMap } from '../hooks/usePdfMindMap';
 import { compressImageDataUrlForSupabase } from '../services/cloudDriveService';
@@ -231,6 +233,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const [selectedNodeIds, setSelectedNodeIds] = useState<readonly string[]>([]);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [reparentTarget, setReparentTarget] = useState<{
+    readonly targetId: string;
+    readonly direction: BranchDirection;
+  } | null>(null);
+  const reparentTargetRef = useRef<{
+    readonly targetId: string;
+    readonly direction: BranchDirection;
+  } | null>(null);
   const [resizingNodeId, setResizingNodeId] = useState<string | null>(null);
   const [selectedRelationId, setSelectedRelationId] = useState<string | null>(null);
   const [editingRelationId, setEditingRelationId] = useState<string | null>(null);
@@ -1055,8 +1065,6 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     const nextPasteCount = payload.pasteCount + 1;
     writeMindMapClipboard({ ...payload, pasteCount: nextPasteCount });
 
-    const current = mindMapRef.current;
-    const existingIds = new Set(current.nodes.map((n) => n.id));
     const cam = cameraRef.current;
     const now = Date.now();
     const idMap = new Map<string, string>();
@@ -1066,12 +1074,26 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     });
 
     const isSameSubject = payload.sourceSubjectId === subject.id;
+    const avgX = payload.nodes.reduce((sum, n) => sum + n.x, 0) / payload.nodes.length;
+    const avgY = payload.nodes.reduce((sum, n) => sum + n.y, 0) / payload.nodes.length;
+
+    // Paste near source if still visible on screen; otherwise paste right at current viewport center
+    const canvasRect = canvasRef.current?.getBoundingClientRect();
+    let isSourceVisible = isSameSubject;
+    if (isSameSubject && canvasRect) {
+      const screenX = avgX * cam.zoom + cam.panX + canvasRect.width / 2;
+      const screenY = avgY * cam.zoom + cam.panY + canvasRect.height / 2;
+      isSourceVisible =
+        screenX >= 40 &&
+        screenX <= canvasRect.width - 40 &&
+        screenY >= 64 &&
+        screenY <= canvasRect.height - 40;
+    }
+
     let deltaX = nextPasteCount * 48;
     let deltaY = nextPasteCount * 48;
 
-    if (!isSameSubject) {
-      const avgX = payload.nodes.reduce((sum, n) => sum + n.x, 0) / payload.nodes.length;
-      const avgY = payload.nodes.reduce((sum, n) => sum + n.y, 0) / payload.nodes.length;
+    if (!isSourceVisible) {
       const worldCenterX = -cam.panX / cam.zoom;
       const worldCenterY = -cam.panY / cam.zoom;
       const stagger = (nextPasteCount - 1) * 44;
@@ -1079,21 +1101,21 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       deltaY = worldCenterY - avgY + stagger;
     }
 
+    // Preserve internal parent-child links inside the copied selection,
+    // while ALWAYS detaching top-level pasted nodes from their old uncopied parent!
     const pastedNodes: MindMapNode[] = payload.nodes.map((n) => {
       const newId = idMap.get(n.id)!;
-      let nextParentId: string | null = null;
-      if (n.parentId && idMap.has(n.parentId)) {
-        nextParentId = idMap.get(n.parentId)!;
-      } else if (isSameSubject && n.parentId && existingIds.has(n.parentId)) {
-        nextParentId = n.parentId;
-      }
-      const nextIsRoot = nextParentId === null ? true : false;
+      const nextParentId: string | null =
+        n.parentId && idMap.has(n.parentId) ? idMap.get(n.parentId)! : null;
+      const nextIsRoot = nextParentId === null ? Boolean(n.isRoot) : false;
+      const { offsetX: _ox, offsetY: _oy, ...rest } = n;
       return {
-        ...n,
+        ...rest,
         id: newId,
         parentId: nextParentId,
         isRoot: nextIsRoot,
         direction: nextParentId ? n.direction : null,
+        userPositioned: true,
         x: Math.round(n.x + deltaX),
         y: Math.round(n.y + deltaY),
       };
@@ -1124,7 +1146,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     setSelectedRelationId(null);
     setSelectedImageId(null);
     setActiveTool('select');
-    showToast(`已貼上 ${pastedNodes.length} 個節點`);
+    showToast(`已貼上 ${pastedNodes.length} 個獨立節點（可拖曳至其他節點上接續）`);
     return true;
   }, [commitWithUndo, showToast, subject.id]);
 
@@ -1527,6 +1549,20 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [commitWithUndo, defaultNodeColor, defaultTextColor, flushActiveInlineEditor, showToast],
   );
 
+  const handleDetachNode = useCallback(
+    (nodeId: string) => {
+      flushActiveInlineEditor();
+      const target = mindMapRef.current.nodes.find((n) => n.id === nodeId);
+      if (!target || !target.parentId) return;
+      commitWithUndo((prev) => ({
+        ...prev,
+        nodes: detachNodeFromParent(prev.nodes, nodeId),
+      }));
+      showToast('已斷開父節點連接，可直接拖曳到其他節點上接續');
+    },
+    [commitWithUndo, flushActiveInlineEditor, showToast],
+  );
+
   const handleConfirmRearrange = useCallback(() => {
     flushActiveInlineEditor();
     setRearrangeConfirmOpen(false);
@@ -1574,6 +1610,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       setDraggingNodeId(nodeId);
       setIsAutoFocusingCamera(false);
       stopEdgeAutoPan();
+      reparentTargetRef.current = null;
+      setReparentTarget(null);
 
       const anchorNode = current.nodes.find((n) => n.id === nodeId);
       if (!anchorNode) {
@@ -1618,6 +1656,64 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     },
     [stopEdgeAutoPan],
   );
+
+  const updateReparentTargetAtWorld = useCallback((worldX: number, worldY: number) => {
+    const multi = multiDragRef.current;
+    if (!multi) {
+      if (reparentTargetRef.current !== null) {
+        reparentTargetRef.current = null;
+        setReparentTarget(null);
+      }
+      return;
+    }
+
+    const currentNodes = mindMapRef.current.nodes;
+    const anchorNode = currentNodes.find((n) => n.id === multi.anchorId);
+    const existingParentId =
+      multi.directlyDraggedIds.size === 1 ? anchorNode?.parentId ?? null : null;
+
+    let bestTarget: { readonly targetId: string; readonly direction: BranchDirection } | null = null;
+    let bestDistSq = Infinity;
+
+    for (const cand of currentNodes) {
+      // Never reparent onto self, any dragged descendant, or its own existing parent
+      if (multi.origins.has(cand.id)) continue;
+      if (existingParentId && cand.id === existingParentId) continue;
+
+      const b = estimateNodeBounds(cand);
+      const halfW = b.width / 2;
+      const halfH = b.height / 2;
+      const dx = worldX - cand.x;
+      const dy = worldY - cand.y;
+
+      if (Math.abs(dx) <= halfW + 8 && Math.abs(dy) <= halfH + 8) {
+        const distSq = dx * dx + dy * dy;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          const nx = dx / Math.max(24, halfW);
+          const ny = dy / Math.max(20, halfH);
+          let dir: BranchDirection;
+          if (Math.hypot(nx, ny) < 0.35) {
+            dir = cand.direction ?? 'right';
+          } else if (Math.abs(nx) >= Math.abs(ny)) {
+            dir = nx >= 0 ? 'right' : 'left';
+          } else {
+            dir = ny >= 0 ? 'bottom' : 'top';
+          }
+          bestTarget = { targetId: cand.id, direction: dir };
+        }
+      }
+    }
+
+    const prev = reparentTargetRef.current;
+    if (
+      prev?.targetId !== bestTarget?.targetId ||
+      prev?.direction !== bestTarget?.direction
+    ) {
+      reparentTargetRef.current = bestTarget;
+      setReparentTarget(bestTarget);
+    }
+  }, []);
 
   const applyDraggedNodePosition = useCallback(
     (nodeId: string, nextX: number, nextY: number) => {
@@ -1756,6 +1852,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               d.anchorOriginY + (curClientY - d.startClientY - panDeltaY) / nextCam.zoom,
             );
             applyDraggedNodePosition(d.anchorId, resolvedX, resolvedY);
+            const ptrWorld = clientToWorld(curClientX, curClientY);
+            updateReparentTargetAtWorld(ptrWorld.x, ptrWorld.y);
           }
         }
 
@@ -1766,9 +1864,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     },
     [
       applyDraggedNodePosition,
+      clientToWorld,
       computeEdgeAutoPanVelocity,
       stopEdgeAutoPan,
       updateMarqueeSelectionAtClient,
+      updateReparentTargetAtWorld,
     ],
   );
 
@@ -1798,22 +1898,58 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
           );
         }
         syncEdgeAutoPan('node-drag', clientX, clientY);
+        const ptrWorld = clientToWorld(clientX, clientY);
+        updateReparentTargetAtWorld(ptrWorld.x, ptrWorld.y);
+      } else {
+        updateReparentTargetAtWorld(resolvedX, resolvedY);
       }
 
       applyDraggedNodePosition(nodeId, resolvedX, resolvedY);
     },
-    [applyDraggedNodePosition, syncEdgeAutoPan],
+    [applyDraggedNodePosition, clientToWorld, syncEdgeAutoPan, updateReparentTargetAtWorld],
   );
 
   const handleNodeDragEnd = useCallback(
     (nodeId: string, moved: boolean) => {
       stopEdgeAutoPan();
       const multi = multiDragRef.current;
+      const dropTarget = reparentTargetRef.current;
+      reparentTargetRef.current = null;
+      setReparentTarget(null);
       setDraggingNodeId(null);
       setDraggingNodeIds(new Set());
       multiDragRef.current = null;
       if (moved && dragSnapshotRef.current) {
         pushUndoSnapshot(dragSnapshotRef.current);
+        const draggedRoots = multi?.directlyDraggedIds ?? new Set<string>([nodeId]);
+
+        // If dropped directly onto another valid node, attach as child subtree cleanly
+        if (dropTarget) {
+          const currentNodes = mindMapRef.current.nodes;
+          const result = reparentNodesOntoTarget(
+            currentNodes,
+            Array.from(draggedRoots),
+            dropTarget.targetId,
+            dropTarget.direction,
+          );
+          if (result.reparentedIds.length > 0) {
+            const targetLabel =
+              currentNodes.find((n) => n.id === dropTarget.targetId)?.text || '目標節點';
+            onUpdateMindMap((prev) => ({
+              ...prev,
+              nodes: result.nextNodes,
+              strokes: syncAttachedStrokesWithMovedNodes(prev.nodes, result.nextNodes, prev.strokes),
+            }));
+            showToast(
+              result.reparentedIds.length === 1
+                ? `已將節點接至「${targetLabel.slice(0, 14)}」`
+                : `已將 ${result.reparentedIds.length} 個節點接至「${targetLabel.slice(0, 14)}」`,
+            );
+            dragSnapshotRef.current = null;
+            return;
+          }
+        }
+
         // Broadcast exact final resting coordinates + accumulate relative (offsetX, offsetY) on directly dragged node(s)
         const currentNodes = mindMapRef.current.nodes;
         const finalUpdates: { readonly id: string; readonly x: number; readonly y: number }[] = [];
@@ -1829,7 +1965,6 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         if (finalUpdates.length > 0) {
           onLiveDelta?.({ kind: 'node-move', updates: finalUpdates });
         }
-        const draggedRoots = multi?.directlyDraggedIds ?? new Set<string>([nodeId]);
         const snapNodesById = new Map(dragSnapshotRef.current.nodes.map((n) => [n.id, n]));
         onUpdateMindMap((prev) => ({
           ...prev,
@@ -1849,7 +1984,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
       dragSnapshotRef.current = null;
     },
-    [onLiveDelta, onUpdateMindMap, pushUndoSnapshot, stopEdgeAutoPan],
+    [onLiveDelta, onUpdateMindMap, pushUndoSnapshot, showToast, stopEdgeAutoPan],
   );
 
   const handleNodeResizeStart = useCallback((nodeId: string) => {
@@ -3391,7 +3526,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 onTypingActivity={handleNodeTypingActivity}
                 onAddBranch={handleAddBranch}
                 onInsertParent={handleInsertParent}
+                onDetachNode={handleDetachNode}
                 onDeleteNode={handleDeleteNode}
+                isReparentTarget={reparentTarget?.targetId === node.id}
+                reparentDirection={
+                  reparentTarget?.targetId === node.id ? reparentTarget.direction : null
+                }
                 onDragStart={handleNodeDragStart}
                 onDragMove={handleNodeDragMove}
                 onDragEnd={handleNodeDragEnd}
