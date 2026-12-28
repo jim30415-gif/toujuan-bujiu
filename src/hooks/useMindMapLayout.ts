@@ -2114,13 +2114,25 @@ export function appendImportedMindMap(
     })),
   }));
 
-  const importedRootIds = remappedNodes.filter((n) => n.parentId === null).map((n) => n.id);
-  const focusCenter = importBounds
+  const importedRoots = remappedNodes.filter((n) => n.parentId === null);
+  const importedRootIds = importedRoots.map((n) => n.id);
+  const primaryRoot = importedRoots[0];
+  const isRightwardTree =
+    Boolean(primaryRoot) &&
+    remappedNodes.length >= 4 &&
+    remappedNodes.every((n) => n.parentId === null || n.direction === 'right');
+
+  const focusCenter = isRightwardTree && primaryRoot
     ? {
-        x: Math.round((importBounds.minX + importBounds.maxX) * 0.5 + dx),
-        y: Math.round((importBounds.minY + importBounds.maxY) * 0.5 + dy),
+        x: Math.round(primaryRoot.x + 260),
+        y: Math.round(primaryRoot.y),
       }
-    : { x: 0, y: 0 };
+    : importBounds
+      ? {
+          x: Math.round((importBounds.minX + importBounds.maxX) * 0.5 + dx),
+          y: Math.round((importBounds.minY + importBounds.maxY) * 0.5 + dy),
+        }
+      : { x: 0, y: 0 };
 
   const nextMindMap: SubjectMindMap = isPristineBlank
     ? {
