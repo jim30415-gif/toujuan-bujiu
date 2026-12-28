@@ -304,9 +304,17 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
       const cleaned = rawCode.trim().replace(/^#/, '').toUpperCase();
       if (!cleaned || joiningRoom) return;
 
-      // Direct match among existing real groups (even if hidden from recent list)
+      // Direct match among existing real groups — when signed into Supabase/Backend co-editing,
+      // only skip remote lookup if this room is ALREADY synced to the remote collab server.
+      const isCollabSignedIn = Boolean(
+        cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'),
+      );
+      const remoteOrigin = cloud.mode === 'backend' ? 'backend' : 'supabase';
       const directMatch = latestGroupsRef.current.find(
-        (g) => !g.isEmpty && g.code.toUpperCase() === cleaned,
+        (g) =>
+          !g.isEmpty &&
+          g.code.toUpperCase() === cleaned &&
+          (!isCollabSignedIn || g.syncOrigin === remoteOrigin),
       );
       if (directMatch) {
         enterExistingGroup(directMatch);
@@ -334,7 +342,7 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
         setJoiningRoom(false);
       }
     },
-    [joiningRoom, enterExistingGroup, onJoinGroupByCode, showToast],
+    [cloud.mode, cloud.user, joiningRoom, enterExistingGroup, onJoinGroupByCode, showToast],
   );
 
   const handleOpenCreateModal = useCallback(() => {
@@ -1040,6 +1048,12 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
                         filteredRooms.map((item, idx) => {
                           const isActive = idx === activeIndex;
                           const memberCount = item.group.members.length;
+                          const isCollabSignedIn = Boolean(
+                            cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'),
+                          );
+                          const remoteOrigin = cloud.mode === 'backend' ? 'backend' : 'supabase';
+                          const isSyncedCollab =
+                            isCollabSignedIn && item.group.syncOrigin === remoteOrigin;
                           return (
                             <div
                               key={item.group.id}
@@ -1065,7 +1079,23 @@ export const LandingScrollPage: React.FC<LandingScrollPageProps> = ({
                                   {item.group.name}
                                 </span>
                               </div>
-                              <div className="flex items-center gap-2.5 shrink-0">
+                              <div className="flex items-center gap-2 shrink-0">
+                                {isCollabSignedIn && (
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium ${
+                                      isSyncedCollab
+                                        ? 'bg-pine-jade/12 text-pine-jade dark:text-highlight-celadon'
+                                        : 'bg-mineral-cyan/12 text-mineral-cyan dark:text-highlight-celadon'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full ${
+                                        isSyncedCollab ? 'bg-pine-jade' : 'bg-mineral-cyan'
+                                      }`}
+                                    />
+                                    <span>{isSyncedCollab ? '共編房' : '進房自動共編'}</span>
+                                  </span>
+                                )}
                                 {memberCount > 0 && (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-sageStroke dark:text-highlight-celadon">
                                     <span className="w-1.5 h-1.5 rounded-full bg-sageStroke" />

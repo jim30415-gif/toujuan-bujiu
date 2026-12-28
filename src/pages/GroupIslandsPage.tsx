@@ -28,6 +28,7 @@ import type {
   AuthActionResult,
   CloudConfigPatch,
   CloudSyncState,
+  CollaboratorPresence,
   RoomIconKey,
   StudyGroup,
   SubjectBlobColorKey,
@@ -39,6 +40,8 @@ export interface GroupIslandsPageProps {
   readonly group: StudyGroup;
   readonly groups?: readonly StudyGroup[];
   readonly cloud: CloudSyncState;
+  readonly onlineMembers?: readonly CollaboratorPresence[];
+  readonly autoConnectingToCollab?: boolean;
   readonly darkMode: boolean;
   readonly onBackToLanding: () => void;
   readonly onAddSubject: (
@@ -215,6 +218,8 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
   group,
   groups,
   cloud,
+  onlineMembers = [],
+  autoConnectingToCollab = false,
   darkMode,
   onBackToLanding,
   onAddSubject,
@@ -1236,21 +1241,72 @@ export const GroupIslandsPage: React.FC<GroupIslandsPageProps> = ({
             </>
           )}
 
-          {canQuickPublishRoom && (
-            <button
-              type="button"
-              data-publish-room-btn="true"
-              disabled={publishingRoom}
-              onClick={() => void handleQuickPublishRoom()}
-              title="將此個人房間（含所有科目心智圖）上傳至共編書庫"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-mineral-cyan text-xuan-elevated text-[11.5px] font-semibold hover:opacity-90 disabled:opacity-55 transition-opacity shrink-0 cursor-pointer tactile-press"
-            >
-              <CloudUpload className="w-3.5 h-3.5 shrink-0" />
-              <span className="sm:hidden">{publishingRoom ? '上傳中' : '上傳'}</span>
-              <span className="hidden sm:inline">
-                {publishingRoom ? '上傳中⋯' : '上傳至共編'}
+          {/* Live Room Collab / Local Status Indicator */}
+          {isCollabSignedIn ? (
+            autoConnectingToCollab ? (
+              <span
+                data-room-collab-badge="connecting"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-gold-radiant/15 text-ink dark:text-gold-radiant text-[11.5px] font-medium shrink-0"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-gold-radiant animate-pulse" />
+                <span>進入共編中⋯</span>
               </span>
-            </button>
+            ) : isRoomSyncedToCollab && cloud.realtimeStatus === 'connected' ? (
+              <span
+                data-room-collab-badge="live"
+                title="已在即時共編房內，所有變動即時同步給夥伴並背景備份至本機"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-pine-jade/12 text-pine-jade dark:text-highlight-celadon text-[11.5px] font-medium shrink-0 tabular-nums"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-pine-jade" />
+                <span>
+                  共編中
+                  {onlineMembers.length > 0 ? ` · ${onlineMembers.length} 人` : ''}
+                </span>
+              </span>
+            ) : isRoomSyncedToCollab && cloud.realtimeStatus === 'connecting' ? (
+              <span
+                data-room-collab-badge="connecting"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-gold-radiant/15 text-ink dark:text-gold-radiant text-[11.5px] font-medium shrink-0"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-gold-radiant animate-pulse" />
+                <span>連線共編⋯</span>
+              </span>
+            ) : isRoomSyncedToCollab ? (
+              <button
+                type="button"
+                data-room-collab-badge="reconnecting"
+                onClick={onTriggerCloudSync}
+                title="點此重新同步共編房間"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cinnabar/12 text-cinnabar text-[11.5px] font-medium hover:opacity-85 transition-opacity shrink-0 cursor-pointer"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-cinnabar animate-pulse" />
+                <span>重連共編</span>
+              </button>
+            ) : canQuickPublishRoom ? (
+              <button
+                type="button"
+                data-publish-room-btn="true"
+                disabled={publishingRoom}
+                onClick={() => void handleQuickPublishRoom()}
+                title="自動連線未完成，點此重試連上即時共編"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-mineral-cyan text-xuan-elevated text-[11.5px] font-semibold hover:opacity-90 disabled:opacity-55 transition-opacity shrink-0 cursor-pointer tactile-press"
+              >
+                <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                <span>{publishingRoom ? '連線中⋯' : '連上共編'}</span>
+              </button>
+            ) : null
+          ) : (
+            <span
+              data-room-collab-badge="local"
+              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-paper dark:bg-night-elevated text-muted dark:text-ink-mist text-[11px] font-medium shrink-0"
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  cloud.personalDrive.connected ? 'bg-pine-jade' : 'bg-ink-mist'
+                }`}
+              />
+              <span>{cloud.personalDrive.connected ? '個人雲端' : '本機'}</span>
+            </span>
           )}
         </div>
       </div>

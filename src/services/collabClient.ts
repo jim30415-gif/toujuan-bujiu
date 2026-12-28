@@ -2268,16 +2268,20 @@ export async function supabaseJoinGroup(
   code: string,
 ): Promise<StudyGroup> {
   const base = normalizeSupabaseUrl(supabaseUrl);
-  const rpcRes = await fetch(`${base}/rest/v1/rpc/join_study_group_by_code`, {
-    method: 'POST',
-    headers: supabaseHeaders(anonKey, user.token),
-    body: JSON.stringify({
-      p_code: code.trim().toUpperCase(),
-      p_display_name: user.displayName,
-      p_seal_char: user.sealChar,
-      p_accent_token: user.accentToken,
-    }),
-  });
+  const rpcRes = await fetchWithTimeout(
+    `${base}/rest/v1/rpc/join_study_group_by_code`,
+    {
+      method: 'POST',
+      headers: supabaseHeaders(anonKey, user.token),
+      body: JSON.stringify({
+        p_code: code.trim().toUpperCase(),
+        p_display_name: user.displayName,
+        p_seal_char: user.sealChar,
+        p_accent_token: user.accentToken,
+      }),
+    },
+    8000,
+  );
   if (!rpcRes.ok) {
     throw new Error(await parseErrorMessage(rpcRes, '無法透過代碼加入 Supabase 群組'));
   }
@@ -2789,6 +2793,46 @@ export async function supabaseFetchSubject(
       updatedAt: Number(row.updated_at || Date.now()),
       mindMap: row.mind_map_json || createBlankSubjectMindMap(),
     };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches all subjects belonging to a single Supabase group so entering a room hub
+ * immediately displays teammates' newest subjects and mind-map edits without manual syncing.
+ */
+export async function supabaseFetchGroupSubjects(
+  supabaseUrl: string,
+  anonKey: string,
+  token: string,
+  groupId: string,
+): Promise<readonly SubjectIsland[] | null> {
+  const base = normalizeSupabaseUrl(supabaseUrl);
+  if (!base || !anonKey.trim() || !token || !groupId) return null;
+  try {
+    const res = await fetchWithTimeout(
+      `${base}/rest/v1/study_subjects?group_id=eq.${encodeURIComponent(groupId)}&select=*&order=created_at.asc`,
+      {
+        method: 'GET',
+        headers: supabaseHeaders(anonKey, token),
+      },
+      7000,
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as SupabaseSubjectRow[];
+    if (!Array.isArray(rows)) return null;
+    return rows
+      .filter((row) => Boolean(row && row.id))
+      .map((row) => ({
+        id: row.id,
+        name: row.name,
+        variantIndex: Number(row.variant_index || 0),
+        position: { x: Number(row.pos_x || 50), y: Number(row.pos_y || 46) },
+        createdAt: Number(row.created_at || Date.now()),
+        updatedAt: Number(row.updated_at || Date.now()),
+        mindMap: row.mind_map_json || createBlankSubjectMindMap(),
+      }));
   } catch {
     return null;
   }

@@ -70,6 +70,7 @@ export interface SubjectMindMapPageProps {
   readonly subject: SubjectIsland;
   readonly cloud: CloudSyncState;
   readonly onlineMembers?: readonly CollaboratorPresence[];
+  readonly autoConnectingToCollab?: boolean;
   readonly remoteCursors?: readonly RemoteCursor[];
   readonly remoteLiveStrokes?: readonly RemoteLiveStroke[];
   readonly selfClientId?: string;
@@ -203,6 +204,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   subject,
   cloud,
   onlineMembers = [],
+  autoConnectingToCollab = false,
   remoteCursors = [],
   remoteLiveStrokes = [],
   selfClientId,
@@ -3551,6 +3553,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         groupName={group.name}
         groupCode={group.code}
         isRoomSyncedToCollab={isRoomSyncedToCollab}
+        autoConnectingToCollab={autoConnectingToCollab}
         selfClientId={selfClientId}
         cloud={cloud}
         members={group.members}

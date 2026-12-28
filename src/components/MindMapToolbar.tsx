@@ -64,6 +64,7 @@ export interface MindMapToolbarProps {
   readonly groupName: string;
   readonly groupCode?: string;
   readonly isRoomSyncedToCollab?: boolean;
+  readonly autoConnectingToCollab?: boolean;
   readonly selfClientId?: string;
   readonly cloud: CloudSyncState;
   readonly members: readonly CollaboratorPresence[];
@@ -236,6 +237,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   groupName,
   groupCode,
   isRoomSyncedToCollab = false,
+  autoConnectingToCollab = false,
   selfClientId,
   cloud,
   members,
@@ -543,7 +545,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   };
 
   const syncDotClass =
-    manualSyncing || cloud.syncStatus === 'syncing' || realtimeConnecting
+    manualSyncing || autoConnectingToCollab || cloud.syncStatus === 'syncing' || realtimeConnecting
       ? 'bg-gold-radiant animate-pulse'
       : realtimeLive || (cloud.mode === 'personal-drive' && cloud.personalDrive.connected)
         ? 'bg-pine-jade'
@@ -554,17 +556,19 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
             : 'bg-ink-mist';
 
   const shortStatusLabel =
-    isCollabSignedIn && !isRoomSyncedToCollab
-      ? '未上傳共編'
-      : realtimeLive
-        ? `${resolvedOnlineMembers.length} 人在線`
-        : realtimeConnecting
-          ? '連線中⋯'
-          : cloud.mode === 'personal-drive' && cloud.personalDrive.connected
-            ? '個人雲端'
-            : isCollabSignedIn
-              ? '重連中'
-              : '本機模式';
+    autoConnectingToCollab
+      ? '進入共編中⋯'
+      : isCollabSignedIn && !isRoomSyncedToCollab
+        ? '同步共編中'
+        : realtimeLive
+          ? `共編 · ${resolvedOnlineMembers.length} 人`
+          : realtimeConnecting
+            ? '連線共編⋯'
+            : cloud.mode === 'personal-drive' && cloud.personalDrive.connected
+              ? '個人雲端'
+              : isCollabSignedIn
+                ? '重連中'
+                : '本機模式';
 
   return (
     <header
@@ -1654,22 +1658,30 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
                   data-popover-realtime-status="true"
                   className="text-xs font-semibold text-ink dark:text-ink-paper-light truncate"
                 >
-                  {isCollabSignedIn && !isRoomSyncedToCollab
-                    ? '此房間尚未上傳至即時共編'
-                    : realtimeLive
-                      ? '即時共編連線中'
-                      : realtimeConnecting
-                        ? '正在建立即時連線⋯'
-                        : isCollabSignedIn
-                          ? '即時連線中斷 · 自動重連中'
-                          : cloud.mode === 'personal-drive' && cloud.personalDrive.connected
-                            ? '個人 Google 雲端硬碟備份'
-                            : '本機單人模式'}
+                  {autoConnectingToCollab
+                    ? '正在自動進入共編房間⋯'
+                    : isCollabSignedIn && !isRoomSyncedToCollab
+                      ? '正在同步房間至即時共編'
+                      : realtimeLive
+                        ? '已在即時共編房內'
+                        : realtimeConnecting
+                          ? '正在建立即時連線⋯'
+                          : isCollabSignedIn
+                            ? '即時連線中斷 · 自動重連中'
+                            : cloud.mode === 'personal-drive' && cloud.personalDrive.connected
+                              ? '個人 Google 雲端硬碟備份'
+                              : '本機單人模式'}
                 </span>
               </div>
               <p className="text-[11px] text-muted dark:text-ink-mist font-mono tabular-nums">
                 最近同步：{formatSyncClock(cloud.lastSyncedAt)}
               </p>
+              {realtimeLive && (
+                <p className="text-[10.5px] text-pine-jade dark:text-highlight-celadon leading-snug">
+                  編輯即時同步至共編房，並背景備份至本機
+                  {cloud.personalDrive.connected ? '與雲端硬碟' : ''}
+                </p>
+              )}
             </div>
 
             <button
@@ -1682,11 +1694,11 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
             </button>
           </div>
 
-          {/* Unsynced Room Quick Publish Banner */}
-          {isCollabSignedIn && !isRoomSyncedToCollab && onPublishRoomToCollab && (
+          {/* Unsynced Room Fallback Retry Banner (only if auto-connect did not finish yet) */}
+          {isCollabSignedIn && !isRoomSyncedToCollab && !autoConnectingToCollab && onPublishRoomToCollab && (
             <div className="rounded-xl bg-rootFill/60 dark:bg-rootStroke/15 border border-rootStroke/45 p-2.5 space-y-2">
               <p className="text-[11px] text-ink dark:text-ink-paper-light leading-relaxed">
-                此房間目前僅存個人空間，上傳後即可與夥伴即時看到彼此游標與編輯動作。
+                自動連線至共編房尚未完成，您可點此立即重試將此空間連上即時共編。
               </p>
               <button
                 type="button"
@@ -1696,7 +1708,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
                 className="w-full inline-flex items-center justify-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-lg bg-mineral-cyan text-xuan-elevated text-xs font-semibold hover:opacity-90 disabled:opacity-55 transition-opacity tactile-press"
               >
                 <CloudUpload className="w-3.5 h-3.5 shrink-0" />
-                <span>{publishingRoom ? '上傳至共編中⋯' : '立即上傳此房間至即時共編'}</span>
+                <span>{publishingRoom ? '連線共編中⋯' : '重試連線至即時共編'}</span>
               </button>
             </div>
           )}

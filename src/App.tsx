@@ -58,6 +58,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
     remoteCursors,
     remoteLiveStrokes,
     onlineMembers,
+    autoConnectingRoomId,
+    lastRemappedRoom,
     selfClientId,
     broadcastCursor,
     broadcastLiveDelta,
@@ -71,9 +73,21 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeSubjectId, setActiveSubjectId] = useState<string | null>(null);
 
+  // Synchronously resolve remapped room ID on the exact render frame a local room auto-links to Supabase
+  const effectiveGroupId =
+    lastRemappedRoom && activeGroupId === lastRemappedRoom.fromId
+      ? lastRemappedRoom.toId
+      : activeGroupId;
+
+  useEffect(() => {
+    if (lastRemappedRoom && activeGroupId === lastRemappedRoom.fromId) {
+      setActiveGroupId(lastRemappedRoom.toId);
+    }
+  }, [activeGroupId, lastRemappedRoom]);
+
   const activeGroup = useMemo(
-    () => workspace.groups.find((g) => g.id === activeGroupId) ?? null,
-    [workspace.groups, activeGroupId],
+    () => workspace.groups.find((g) => g.id === effectiveGroupId) ?? null,
+    [workspace.groups, effectiveGroupId],
   );
 
   const activeSubject = useMemo(
@@ -82,8 +96,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
   );
 
   useEffect(() => {
-    setActiveRoom(activeGroupId, activeSubjectId, activeSubject?.name ?? null);
-  }, [activeGroupId, activeSubjectId, activeSubject?.name, setActiveRoom]);
+    setActiveRoom(effectiveGroupId, activeSubjectId, activeSubject?.name ?? null);
+  }, [effectiveGroupId, activeSubjectId, activeSubject?.name, setActiveRoom]);
 
   // If the currently viewed group or subject disappeared remotely, gracefully step back
   useEffect(() => {
@@ -142,57 +156,57 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
       updater: (prev: SubjectMindMap) => SubjectMindMap,
       options?: { readonly transient?: boolean },
     ) => {
-      if (!activeGroupId || !activeSubjectId) return;
-      updateSubjectMindMap(activeGroupId, activeSubjectId, updater, options);
+      if (!effectiveGroupId || !activeSubjectId) return;
+      updateSubjectMindMap(effectiveGroupId, activeSubjectId, updater, options);
     },
-    [activeGroupId, activeSubjectId, updateSubjectMindMap],
+    [effectiveGroupId, activeSubjectId, updateSubjectMindMap],
   );
 
   const handleActiveLiveDelta = useCallback(
     (delta: MindMapLiveDelta) => {
-      if (!activeGroupId || !activeSubjectId) return;
-      broadcastLiveDelta(activeGroupId, activeSubjectId, delta);
+      if (!effectiveGroupId || !activeSubjectId) return;
+      broadcastLiveDelta(effectiveGroupId, activeSubjectId, delta);
     },
-    [activeGroupId, activeSubjectId, broadcastLiveDelta],
+    [effectiveGroupId, activeSubjectId, broadcastLiveDelta],
   );
 
   const handleActivePeerActivity = useCallback(
     (activity: { readonly activeNodeId?: string | null; readonly action?: PeerActionKind }) => {
-      if (!activeGroupId) return;
-      updatePeerActivity(activeGroupId, activeSubjectId, {
+      if (!effectiveGroupId) return;
+      updatePeerActivity(effectiveGroupId, activeSubjectId, {
         subjectName: activeSubject?.name ?? null,
         activeNodeId: activity.activeNodeId,
         action: activity.action,
       });
     },
-    [activeGroupId, activeSubject?.name, activeSubjectId, updatePeerActivity],
+    [effectiveGroupId, activeSubject?.name, activeSubjectId, updatePeerActivity],
   );
 
   const handleActiveEditingNode = useCallback(
     (nodeId: string | null) => {
-      setLocalEditingNode(activeGroupId, activeSubjectId, nodeId);
+      setLocalEditingNode(effectiveGroupId, activeSubjectId, nodeId);
     },
-    [activeGroupId, activeSubjectId, setLocalEditingNode],
+    [effectiveGroupId, activeSubjectId, setLocalEditingNode],
   );
 
   const handleManualSyncActiveSubject = useCallback(async (): Promise<{
     readonly ok: boolean;
     readonly message: string;
   }> => {
-    if (!activeGroupId || !activeSubjectId) {
+    if (!effectiveGroupId || !activeSubjectId) {
       return { ok: false, message: '目前未開啟白板' };
     }
-    return syncActiveSubjectNow(activeGroupId, activeSubjectId);
-  }, [activeGroupId, activeSubjectId, syncActiveSubjectNow]);
+    return syncActiveSubjectNow(effectiveGroupId, activeSubjectId);
+  }, [effectiveGroupId, activeSubjectId, syncActiveSubjectNow]);
 
   const handlePublishActiveRoomToCollab = useCallback(async (): Promise<{
     readonly ok: boolean;
     readonly message: string;
   }> => {
-    if (!activeGroupId) {
+    if (!effectiveGroupId) {
       return { ok: false, message: '目前未開啟共編空間' };
     }
-    const res = await uploadGroupsToCollab({ groupIds: [activeGroupId] });
+    const res = await uploadGroupsToCollab({ groupIds: [effectiveGroupId] });
     if (res.ok && res.groups && res.groups.length > 0) {
       const first = res.groups[0];
       if (first.originalId !== first.id) {
@@ -207,7 +221,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
       ok: false,
       message: res.error || '上傳至即時共編失敗，請檢查 Supabase 連線與登入狀態。',
     };
-  }, [activeGroupId, handleActiveGroupRemapped, uploadGroupsToCollab]);
+  }, [effectiveGroupId, handleActiveGroupRemapped, uploadGroupsToCollab]);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -258,7 +272,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
 
           {view === 'group' && activeGroup && (
             <motion.div
-              key={`scene-group-${activeGroup.id}`}
+              key="scene-group"
               className="absolute inset-0 z-10 w-full h-full"
               initial={{ opacity: 0, transform: 'scale3d(0.985, 0.985, 1)' }}
               animate={{ opacity: 1, transform: 'scale3d(1, 1, 1)' }}
@@ -269,6 +283,8 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 group={activeGroup}
                 groups={workspace.groups}
                 cloud={workspace.cloud}
+                onlineMembers={onlineMembers}
+                autoConnectingToCollab={autoConnectingRoomId === activeGroup.id}
                 darkMode={workspace.darkMode}
                 onBackToLanding={handleBackToLanding}
                 onAddSubject={addSubjectIsland}
@@ -318,6 +334,7 @@ export const App: React.FC<AppProps> = ({ initialView = 'landing' }) => {
                 subject={activeSubject}
                 cloud={workspace.cloud}
                 onlineMembers={onlineMembers}
+                autoConnectingToCollab={autoConnectingRoomId === activeGroup.id}
                 remoteCursors={remoteCursors}
                 remoteLiveStrokes={remoteLiveStrokes}
                 selfClientId={selfClientId}
