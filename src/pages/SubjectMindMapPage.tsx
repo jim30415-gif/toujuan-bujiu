@@ -21,6 +21,7 @@ import {
 import {
   addBalancedBranchNode,
   addCoreRootNode,
+  appendImportedMindMap,
   collectDescendantIds,
   deleteNodeAndSubtree,
   deleteNodesAndSubtrees,
@@ -2736,14 +2737,35 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const handleApplyPdfMindMap = useCallback(
     (generated: SubjectMindMap, sourceTitle: string) => {
-      commitWithUndo(() => generated);
-      setCamera(INITIAL_CAMERA);
-      setSelectedNodeIds([]);
+      const result = appendImportedMindMap(mindMapRef.current, generated);
+      commitWithUndo(() => result.nextMindMap);
+      if (result.replacedEmptyCanvas) {
+        setCamera(INITIAL_CAMERA);
+      } else {
+        const cam = cameraRef.current;
+        if (autoFocusTimerRef.current !== null) {
+          window.clearTimeout(autoFocusTimerRef.current);
+        }
+        setIsAutoFocusingCamera(true);
+        setCamera((prev) => ({
+          ...prev,
+          panX: Math.round(-result.focusCenter.x * cam.zoom),
+          panY: Math.round(-result.focusCenter.y * cam.zoom),
+        }));
+        autoFocusTimerRef.current = window.setTimeout(() => {
+          setIsAutoFocusingCamera(false);
+          autoFocusTimerRef.current = null;
+        }, 280);
+      }
+      setSelectedNodeIds(result.importedRootIds.length > 0 ? [...result.importedRootIds] : []);
       setSelectedRelationId(null);
       setSelectedImageId(null);
       setActiveTool('select');
+      const shortTitle = sourceTitle.slice(0, 14);
       showToast(
-        `已套用「${sourceTitle.slice(0, 14)}」：${generated.nodes.length} 節點、${generated.relations.length} 條關聯線`,
+        result.replacedEmptyCanvas
+          ? `已匯入「${shortTitle}」：${generated.nodes.length} 節點、${generated.relations.length} 條關聯線`
+          : `已新增獨立心智圖「${shortTitle}」：+${generated.nodes.length} 節點、+${generated.relations.length} 條關聯線`,
       );
     },
     [commitWithUndo, showToast],

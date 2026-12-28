@@ -467,7 +467,7 @@ export const PdfImportModal: React.FC<PdfImportModalProps> = ({
                   </div>
 
                   <p className="text-xs text-muted dark:text-ink-mist">
-                    套用後將以四向均勻散開構圖呈現在目前白板（可用工具列「復原」鍵回到原本畫布）。
+                    匯入後將以獨立一串心智圖加入目前白板空白處，不會覆蓋既有筆記（亦可用工具列「復原」鍵取消）。
                   </p>
 
                   <div className="flex items-center justify-between gap-2 pt-1">

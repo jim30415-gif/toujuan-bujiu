@@ -335,7 +335,7 @@ export const APP_COPY = {
       uploadCta: '選擇 PDF 檔案',
       orTrySample: '或直接試用內建範例文件',
       generatingLabel: '正在解析內容、梳理結構並生成節點⋯',
-      applyBtn: '套用至目前白板',
+      applyBtn: '加入目前白板',
     },
     exportSuccessToast: '已匯出高解析心智圖 PDF',
   },

@@ -1968,3 +1968,178 @@ export function layoutOutlineToMindMap(
     strokes: [],
   };
 }
+
+interface WorldRect {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+function computeMindMapWorldBounds(map: SubjectMindMap): WorldRect | null {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const node of map.nodes) {
+    const { width, height } = estimateNodeBounds(node);
+    const halfW = width * 0.5;
+    const halfH = height * 0.5;
+    if (node.x - halfW < minX) minX = node.x - halfW;
+    if (node.x + halfW > maxX) maxX = node.x + halfW;
+    if (node.y - halfH < minY) minY = node.y - halfH;
+    if (node.y + halfH > maxY) maxY = node.y + halfH;
+  }
+
+  for (const img of map.images ?? []) {
+    const halfW = Math.max(40, img.width || 200) * 0.5;
+    const halfH = Math.max(40, img.height || 140) * 0.5;
+    if (img.x - halfW < minX) minX = img.x - halfW;
+    if (img.x + halfW > maxX) maxX = img.x + halfW;
+    if (img.y - halfH < minY) minY = img.y - halfH;
+    if (img.y + halfH > maxY) maxY = img.y + halfH;
+  }
+
+  for (const stroke of map.strokes ?? []) {
+    for (const pt of stroke.points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  return { minX, maxX, minY, maxY };
+}
+
+/**
+ * Appends an imported mind map (PDF / JSON / HTML) onto the current whiteboard as an
+ * independent tree in clear canvas space, preserving every existing node, relation, image,
+ * and handwritten stroke. Only replaces the untouched default blank placeholder canvas.
+ */
+export function appendImportedMindMap(
+  existing: SubjectMindMap,
+  generated: SubjectMindMap,
+): {
+  readonly nextMindMap: SubjectMindMap;
+  readonly importedRootIds: readonly string[];
+  readonly focusCenter: { readonly x: number; readonly y: number };
+  readonly replacedEmptyCanvas: boolean;
+} {
+  const existingNodes = existing.nodes ?? [];
+  const existingRelations = existing.relations ?? [];
+  const existingImages = existing.images ?? [];
+  const existingStrokes = existing.strokes ?? [];
+
+  const isPristineBlank =
+    existingRelations.length === 0 &&
+    existingImages.length === 0 &&
+    existingStrokes.length === 0 &&
+    (existingNodes.length === 0 ||
+      (existingNodes.length === 1 &&
+        !existingNodes[0].parentId &&
+        (existingNodes[0].text.trim() === '' ||
+          existingNodes[0].text.trim() === APP_COPY.defaultRootNodeText)));
+
+  const batchPrefix = `imp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const nodeIdMap = new Map<string, string>();
+  const imageIdMap = new Map<string, string>();
+
+  generated.nodes.forEach((node, idx) => {
+    nodeIdMap.set(node.id, `${batchPrefix}-n${idx}`);
+  });
+  (generated.images ?? []).forEach((img, idx) => {
+    imageIdMap.set(img.id, `${batchPrefix}-img${idx}`);
+  });
+
+  const entityIdMap = new Map<string, string>([...nodeIdMap, ...imageIdMap]);
+
+  const existingBounds = isPristineBlank ? null : computeMindMapWorldBounds(existing);
+  const importBounds = computeMindMapWorldBounds(generated);
+
+  let dx = 0;
+  let dy = 0;
+  if (existingBounds && importBounds) {
+    const existingCenterX = (existingBounds.minX + existingBounds.maxX) * 0.5;
+    const importCenterX = (importBounds.minX + importBounds.maxX) * 0.5;
+    dx = Math.round(existingCenterX - importCenterX);
+    dy = Math.round(existingBounds.maxY + 160 - importBounds.minY);
+  }
+
+  const remappedNodes: MindMapNode[] = generated.nodes.map((node) => {
+    const mappedId = nodeIdMap.get(node.id) ?? `${batchPrefix}-${node.id}`;
+    const mappedParentId =
+      node.parentId && nodeIdMap.has(node.parentId) ? nodeIdMap.get(node.parentId)! : null;
+    return {
+      ...node,
+      id: mappedId,
+      parentId: mappedParentId,
+      isRoot: mappedParentId === null ? true : node.isRoot,
+      x: Math.round(node.x + dx),
+      y: Math.round(node.y + dy),
+    };
+  });
+
+  const remappedImages = (generated.images ?? []).map((img) => ({
+    ...img,
+    id: imageIdMap.get(img.id) ?? `${batchPrefix}-${img.id}`,
+    x: Math.round(img.x + dx),
+    y: Math.round(img.y + dy),
+  }));
+
+  const remappedRelations: MindMapRelation[] = (generated.relations ?? [])
+    .map((rel, idx) => {
+      const nextSource = entityIdMap.get(rel.sourceId);
+      const nextTarget = entityIdMap.get(rel.targetId);
+      if (!nextSource || !nextTarget) return null;
+      return {
+        ...rel,
+        id: `${batchPrefix}-r${idx}`,
+        sourceId: nextSource,
+        targetId: nextTarget,
+      };
+    })
+    .filter((rel): rel is MindMapRelation => rel !== null);
+
+  const remappedStrokes = (generated.strokes ?? []).map((stroke, idx) => ({
+    ...stroke,
+    id: `${batchPrefix}-s${idx}`,
+    attachedNodeId: stroke.attachedNodeId ? nodeIdMap.get(stroke.attachedNodeId) : undefined,
+    points: stroke.points.map((pt) => ({
+      ...pt,
+      x: Number((pt.x + dx).toFixed(2)),
+      y: Number((pt.y + dy).toFixed(2)),
+    })),
+  }));
+
+  const importedRootIds = remappedNodes.filter((n) => n.parentId === null).map((n) => n.id);
+  const focusCenter = importBounds
+    ? {
+        x: Math.round((importBounds.minX + importBounds.maxX) * 0.5 + dx),
+        y: Math.round((importBounds.minY + importBounds.maxY) * 0.5 + dy),
+      }
+    : { x: 0, y: 0 };
+
+  const nextMindMap: SubjectMindMap = isPristineBlank
+    ? {
+        nodes: remappedNodes,
+        relations: remappedRelations,
+        images: remappedImages,
+        strokes: remappedStrokes,
+      }
+    : {
+        nodes: [...existingNodes, ...remappedNodes],
+        relations: [...existingRelations, ...remappedRelations],
+        images: [...existingImages, ...remappedImages],
+        strokes: [...existingStrokes, ...remappedStrokes],
+      };
+
+  return {
+    nextMindMap,
+    importedRootIds,
+    focusCenter,
+    replacedEmptyCanvas: isPristineBlank,
+  };
+}
