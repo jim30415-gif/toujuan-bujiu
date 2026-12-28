@@ -1408,6 +1408,46 @@ function supabaseHeaders(anonKey: string, token?: string): Record<string, string
   return headers;
 }
 
+class NetworkOfflineOrTimeoutError extends Error {
+  readonly isNetworkOrTimeout = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'NetworkOfflineOrTimeoutError';
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 9000,
+): Promise<Response> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new NetworkOfflineOrTimeoutError('目前離線，已暫停雲端請求');
+  }
+  if (init.keepalive) {
+    return await fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer =
+    typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      throw new NetworkOfflineOrTimeoutError('網路請求逾時');
+    }
+    throw err;
+  } finally {
+    if (typeof window !== 'undefined') {
+      window.clearTimeout(timer as number);
+    } else {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function sanitizeAvatarUrl(url?: unknown): string | undefined {
   const s = typeof url === 'string' ? url.trim() : '';
   return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s.slice(0, 512) : undefined;
@@ -1944,9 +1984,9 @@ async function fetchSupabaseGroups(
   const headers = supabaseHeaders(anonKey, token);
 
   const [groupsRes, membersRes, subjectsRes] = await Promise.all([
-    fetch(`${base}/rest/v1/study_groups?select=*&order=created_at.asc`, { headers }),
-    fetch(`${base}/rest/v1/study_group_members?select=*&order=joined_at.asc`, { headers }),
-    fetch(`${base}/rest/v1/study_subjects?select=*&order=created_at.asc`, { headers }),
+    fetchWithTimeout(`${base}/rest/v1/study_groups?select=*&order=created_at.asc`, { headers }, 9000),
+    fetchWithTimeout(`${base}/rest/v1/study_group_members?select=*&order=joined_at.asc`, { headers }, 9000),
+    fetchWithTimeout(`${base}/rest/v1/study_subjects?select=*&order=created_at.asc`, { headers }, 9000),
   ]);
 
   if (!groupsRes.ok) {
@@ -2262,21 +2302,25 @@ export async function supabaseAddSubject(
 ): Promise<SubjectIsland> {
   const base = normalizeSupabaseUrl(supabaseUrl);
   const slot = subject.position || ISLAND_SLOTS[0];
-  const res = await fetch(`${base}/rest/v1/study_subjects`, {
-    method: 'POST',
-    headers: { ...supabaseHeaders(anonKey, token), Prefer: 'return=representation' },
-    body: JSON.stringify({
-      id: subject.id,
-      group_id: groupId,
-      name: subject.name,
-      variant_index: subject.variantIndex,
-      pos_x: slot.x,
-      pos_y: slot.y,
-      mind_map_json: subject.mindMap,
-      created_at: subject.createdAt,
-      updated_at: subject.updatedAt,
-    }),
-  });
+  const res = await fetchWithTimeout(
+    `${base}/rest/v1/study_subjects`,
+    {
+      method: 'POST',
+      headers: { ...supabaseHeaders(anonKey, token), Prefer: 'return=representation' },
+      body: JSON.stringify({
+        id: subject.id,
+        group_id: groupId,
+        name: subject.name,
+        variant_index: subject.variantIndex,
+        pos_x: slot.x,
+        pos_y: slot.y,
+        mind_map_json: subject.mindMap,
+        created_at: subject.createdAt,
+        updated_at: subject.updatedAt,
+      }),
+    },
+    8000,
+  );
   if (!res.ok) {
     const err = new Error(await parseErrorMessage(res, '新增 Supabase 科目失敗')) as Error & {
       status?: number;
@@ -2301,7 +2345,7 @@ export async function supabaseSaveMindMap(
   const headers = keepalive
     ? supabaseHeaders(anonKey, token)
     : { ...supabaseHeaders(anonKey, token), Prefer: 'return=representation' };
-  const res = await fetch(
+  const res = await fetchWithTimeout(
     `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}&group_id=eq.${encodeURIComponent(groupId)}`,
     {
       method: 'PATCH',
@@ -2312,9 +2356,14 @@ export async function supabaseSaveMindMap(
         updated_at: updatedAt,
       }),
     },
+    8000,
   );
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, '儲存 Supabase 心智圖失敗'));
+    const err = new Error(await parseErrorMessage(res, '儲存 Supabase 心智圖失敗')) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   if (!keepalive) {
     try {
@@ -2337,15 +2386,19 @@ export async function supabaseSaveSubjectPosition(
   position: { readonly x: number; readonly y: number },
 ): Promise<void> {
   const base = normalizeSupabaseUrl(supabaseUrl);
-  await fetch(`${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`, {
-    method: 'PATCH',
-    headers: supabaseHeaders(anonKey, user.token),
-    body: JSON.stringify({
-      pos_x: Number(position.x.toFixed(2)),
-      pos_y: Number(position.y.toFixed(2)),
-      updated_at: Date.now(),
-    }),
-  }).catch(() => undefined);
+  await fetchWithTimeout(
+    `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`,
+    {
+      method: 'PATCH',
+      headers: supabaseHeaders(anonKey, user.token),
+      body: JSON.stringify({
+        pos_x: Number(position.x.toFixed(2)),
+        pos_y: Number(position.y.toFixed(2)),
+        updated_at: Date.now(),
+      }),
+    },
+    7000,
+  ).catch(() => undefined);
 }
 
 export async function supabaseUpdateGroup(
@@ -2360,11 +2413,15 @@ export async function supabaseUpdateGroup(
   if (patch.name !== undefined) body.name = patch.name;
   if (patch.sealText !== undefined) body.seal_text = patch.sealText;
   if (Object.keys(body).length === 0) return;
-  await fetch(`${base}/rest/v1/study_groups?id=eq.${encodeURIComponent(groupId)}`, {
-    method: 'PATCH',
-    headers: supabaseHeaders(anonKey, user.token),
-    body: JSON.stringify(body),
-  }).catch(() => undefined);
+  await fetchWithTimeout(
+    `${base}/rest/v1/study_groups?id=eq.${encodeURIComponent(groupId)}`,
+    {
+      method: 'PATCH',
+      headers: supabaseHeaders(anonKey, user.token),
+      body: JSON.stringify(body),
+    },
+    8000,
+  ).catch(() => undefined);
 }
 
 export async function supabaseUpdateSubjectMeta(
@@ -2378,11 +2435,15 @@ export async function supabaseUpdateSubjectMeta(
   const body: Record<string, unknown> = { updated_at: Date.now() };
   if (patch.name !== undefined) body.name = patch.name;
   if (typeof patch.variantIndex === 'number') body.variant_index = patch.variantIndex;
-  await fetch(`${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`, {
-    method: 'PATCH',
-    headers: supabaseHeaders(anonKey, user.token),
-    body: JSON.stringify(body),
-  }).catch(() => undefined);
+  await fetchWithTimeout(
+    `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`,
+    {
+      method: 'PATCH',
+      headers: supabaseHeaders(anonKey, user.token),
+      body: JSON.stringify(body),
+    },
+    8000,
+  ).catch(() => undefined);
 }
 
 export async function supabaseDeleteSubject(
@@ -2392,10 +2453,14 @@ export async function supabaseDeleteSubject(
   subjectId: string,
 ): Promise<void> {
   const base = normalizeSupabaseUrl(supabaseUrl);
-  await fetch(`${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`, {
-    method: 'DELETE',
-    headers: supabaseHeaders(anonKey, user.token),
-  }).catch(() => undefined);
+  await fetchWithTimeout(
+    `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}`,
+    {
+      method: 'DELETE',
+      headers: supabaseHeaders(anonKey, user.token),
+    },
+    8000,
+  ).catch(() => undefined);
 }
 
 function generateUniqueCollabCode(): string {
@@ -2665,11 +2730,15 @@ export async function supabaseRefreshAccessToken(
   const base = normalizeSupabaseUrl(supabaseUrl);
   if (!base || !anonKey.trim() || !refreshToken.trim()) return null;
   try {
-    const res = await fetch(`${base}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: supabaseHeaders(anonKey),
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
+    const res = await fetchWithTimeout(
+      `${base}/auth/v1/token?grant_type=refresh_token`,
+      {
+        method: 'POST',
+        headers: supabaseHeaders(anonKey),
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      },
+      8000,
+    );
     if (!res.ok) return null;
     const data = (await res.json()) as {
       access_token?: string;
@@ -2699,12 +2768,13 @@ export async function supabaseFetchSubject(
   const base = normalizeSupabaseUrl(supabaseUrl);
   if (!base || !anonKey.trim() || !token || !subjectId) return null;
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${base}/rest/v1/study_subjects?id=eq.${encodeURIComponent(subjectId)}&select=*&limit=1`,
       {
         method: 'GET',
         headers: supabaseHeaders(anonKey, token),
       },
+      7000,
     );
     if (!res.ok) return null;
     const rows = (await res.json()) as SupabaseSubjectRow[];
@@ -2818,6 +2888,27 @@ export function createSupabaseRealtimeConnection(
   }
   client.connect();
 
+  /**
+   * Prevents `@supabase/realtime-js` from silently falling back to HTTP POST `/realtime/v1/api/broadcast`
+   * on every 60ms cursor/stroke frame when the WebSocket is disconnected, offline, or backpressured.
+   * On poor Wi-Fi / cellular, those HTTP fallback storms exhaust Safari's 6-connection limit and freeze the page.
+   */
+  const canSendOverLiveSocket = (): boolean => {
+    if (closed || !roomChannel || !roomSubscribed) return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    if (!client.isConnected() || roomChannel.state !== 'joined') return false;
+    const rawConn = (
+      client as unknown as {
+        readonly conn?: { readonly readyState?: number; readonly bufferedAmount?: number } | null;
+      }
+    ).conn;
+    if (rawConn) {
+      if (typeof rawConn.readyState === 'number' && rawConn.readyState !== 1) return false;
+      if (typeof rawConn.bufferedAmount === 'number' && rawConn.bufferedAmount > 65536) return false;
+    }
+    return true;
+  };
+
   const buildPresenceSignature = () =>
     `${currentGroupId ?? ''}|${currentSubjectId ?? ''}|${currentSubjectName ?? ''}|${currentActiveNodeId ?? ''}|${currentAction}`;
 
@@ -2836,7 +2927,7 @@ export function createSupabaseRealtimeConnection(
   });
 
   const flushTrackSelfPresence = (force = false) => {
-    if (closed || !roomChannel || !roomSubscribed || !currentGroupId) return;
+    if (!currentGroupId || !canSendOverLiveSocket() || !roomChannel) return;
     const nextSig = buildPresenceSignature();
     if (!force && nextSig === lastTrackedSignature) return;
     lastTrackAt = Date.now();
@@ -2845,7 +2936,7 @@ export function createSupabaseRealtimeConnection(
   };
 
   const scheduleTrackSelfPresence = (immediate = false, force = false) => {
-    if (closed || !roomChannel || !roomSubscribed || !currentGroupId) return;
+    if (!currentGroupId || !canSendOverLiveSocket()) return;
     if (!force && buildPresenceSignature() === lastTrackedSignature) return;
     const elapsed = Date.now() - lastTrackAt;
     if (immediate || elapsed >= 220) {
@@ -3225,6 +3316,7 @@ export function createSupabaseRealtimeConnection(
   // Auto-recover silently after iPad/Safari wake, tab focus, or brief Wi-Fi drop
   const ensureSocketAndChannelLive = (forceRebind = false) => {
     if (closed || !currentGroupId) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const isHealthy =
       !forceRebind &&
       client.isConnected() &&
@@ -3292,6 +3384,7 @@ export function createSupabaseRealtimeConnection(
     typeof window !== 'undefined'
       ? window.setInterval(() => {
           if (closed || !currentGroupId) return;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
           if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
           if (!client.isConnected() || !roomSubscribed || roomChannel?.state !== 'joined') {
             ensureSocketAndChannelLive(false);
@@ -3322,32 +3415,34 @@ export function createSupabaseRealtimeConnection(
       }
     },
     sendCursor(groupId, subjectId, x, y, activity) {
-      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      if (currentGroupId !== groupId || !canSendOverLiveSocket() || !roomChannel) return;
       if (activity?.activeNodeId !== undefined) {
         currentActiveNodeId = activity.activeNodeId;
       }
       if (activity?.action !== undefined) {
         currentAction = activity.action;
       }
-      void roomChannel.send({
-        type: 'broadcast',
-        event: 'cursor_move',
-        payload: {
-          clientId,
-          userId: user.id,
-          name: user.displayName,
-          sealChar: user.sealChar,
-          accentToken: user.accentToken,
-          avatarUrl: user.avatarUrl || undefined,
-          groupId,
-          subjectId: subjectId || currentSubjectId,
-          x: Number(x.toFixed(1)),
-          y: Number(y.toFixed(1)),
-          activeNodeId: currentActiveNodeId,
-          action: currentAction,
-          updatedAt: Date.now(),
-        },
-      });
+      void roomChannel
+        .send({
+          type: 'broadcast',
+          event: 'cursor_move',
+          payload: {
+            clientId,
+            userId: user.id,
+            name: user.displayName,
+            sealChar: user.sealChar,
+            accentToken: user.accentToken,
+            avatarUrl: user.avatarUrl || undefined,
+            groupId,
+            subjectId: subjectId || currentSubjectId,
+            x: Number(x.toFixed(1)),
+            y: Number(y.toFixed(1)),
+            activeNodeId: currentActiveNodeId,
+            action: currentAction,
+            updatedAt: Date.now(),
+          },
+        })
+        .catch(() => undefined);
     },
     sendPeerActivity(groupId, subjectId, activity) {
       if (currentGroupId !== groupId) return;
@@ -3372,81 +3467,91 @@ export function createSupabaseRealtimeConnection(
       scheduleTrackSelfPresence(false, false);
     },
     sendLiveDelta(groupId, subjectId, delta) {
-      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
-      void roomChannel.send({
-        type: 'broadcast',
-        event: 'mindmap_delta',
-        payload: {
-          clientId,
-          userId: user.id,
-          name: user.displayName,
-          accentToken: user.accentToken,
-          groupId,
-          subjectId,
-          delta,
-          updatedAt: Date.now(),
-        },
-      });
+      if (currentGroupId !== groupId || !canSendOverLiveSocket() || !roomChannel) return;
+      void roomChannel
+        .send({
+          type: 'broadcast',
+          event: 'mindmap_delta',
+          payload: {
+            clientId,
+            userId: user.id,
+            name: user.displayName,
+            accentToken: user.accentToken,
+            groupId,
+            subjectId,
+            delta,
+            updatedAt: Date.now(),
+          },
+        })
+        .catch(() => undefined);
     },
     sendMindMapPatch(groupId, subjectId, mindMap) {
-      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
+      if (currentGroupId !== groupId || !canSendOverLiveSocket() || !roomChannel) return;
       const prepared = stripHeavyImagesForBroadcast(mindMap);
       if (prepared.tooLarge) {
-        void roomChannel.send({
+        void roomChannel
+          .send({
+            type: 'broadcast',
+            event: 'mindmap_sync_hint',
+            payload: {
+              clientId,
+              groupId,
+              subjectId,
+              updatedAt: Date.now(),
+            },
+          })
+          .catch(() => undefined);
+        return;
+      }
+      void roomChannel
+        .send({
+          type: 'broadcast',
+          event: 'mindmap_patch',
+          payload: {
+            clientId,
+            userId: user.id,
+            name: user.displayName,
+            sealChar: user.sealChar,
+            groupId,
+            subjectId,
+            mindMap: prepared.mindMap,
+            strippedImageIds: prepared.strippedImageIds,
+            updatedAt: Date.now(),
+          },
+        })
+        .catch(() => undefined);
+    },
+    sendMindMapSyncHint(groupId, subjectId, updatedAt) {
+      if (currentGroupId !== groupId || !canSendOverLiveSocket() || !roomChannel) return;
+      void roomChannel
+        .send({
           type: 'broadcast',
           event: 'mindmap_sync_hint',
           payload: {
             clientId,
             groupId,
             subjectId,
-            updatedAt: Date.now(),
+            updatedAt,
           },
-        });
-        return;
-      }
-      void roomChannel.send({
-        type: 'broadcast',
-        event: 'mindmap_patch',
-        payload: {
-          clientId,
-          userId: user.id,
-          name: user.displayName,
-          sealChar: user.sealChar,
-          groupId,
-          subjectId,
-          mindMap: prepared.mindMap,
-          strippedImageIds: prepared.strippedImageIds,
-          updatedAt: Date.now(),
-        },
-      });
-    },
-    sendMindMapSyncHint(groupId, subjectId, updatedAt) {
-      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
-      void roomChannel.send({
-        type: 'broadcast',
-        event: 'mindmap_sync_hint',
-        payload: {
-          clientId,
-          groupId,
-          subjectId,
-          updatedAt,
-        },
-      });
+        })
+        .catch(() => undefined);
     },
     sendSubjectChange(groupId, action, payload) {
-      if (!roomChannel || !roomSubscribed || currentGroupId !== groupId) return;
-      void roomChannel.send({
-        type: 'broadcast',
-        event: 'subject_changed',
-        payload: {
-          clientId,
-          groupId,
-          action,
-          subject: payload.subject,
-          subjectId: payload.subjectId,
-          updatedAt: Date.now(),
-        },
-      });
+      if (currentGroupId !== groupId || !canSendOverLiveSocket() || !roomChannel) return;
+      void roomChannel
+        .send({
+          type: 'broadcast',
+          event: 'subject_changed',
+          payload: {
+            clientId,
+            groupId,
+            action,
+            subject: payload.subject,
+            subjectId: payload.subjectId,
+            updatedAt: Date.now(),
+          },
+        })
+        .catch(() => undefined);
     },
     updateAuth(nextToken) {
       if (!nextToken || nextToken === currentToken) return;

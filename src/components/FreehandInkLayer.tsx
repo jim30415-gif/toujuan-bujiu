@@ -198,6 +198,7 @@ export const FreehandInkLayer: React.FC<FreehandInkLayerProps> = React.memo(({
               data-remote-live-stroke={isRemoteLive ? 'true' : undefined}
               d={variablePath}
               fill={isDefaultDarkInk ? 'currentColor' : stroke.color}
+              fillRule="nonzero"
               stroke="none"
               opacity={resolvedOpacity}
               className={

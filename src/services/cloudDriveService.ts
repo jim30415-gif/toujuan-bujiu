@@ -36,7 +36,7 @@ const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 const GOOGLE_DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const GOOGLE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const GOOGLE_APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata openid email profile';
-const CLOUD_FETCH_TIMEOUT_MS = 15000;
+const CLOUD_FETCH_TIMEOUT_MS = 9000;
 const OAUTH_POPUP_TIMEOUT_MS = 90000;
 const MAX_APPDATA_PAYLOAD_BYTES = 4.6 * 1024 * 1024;
 
@@ -671,6 +671,9 @@ async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = CLOUD_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('目前處於離線狀態，已暫停雲端同步。');
+  }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {

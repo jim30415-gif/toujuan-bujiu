@@ -116,17 +116,37 @@ export function buildVariableWidthStrokePath(stroke: FreehandStroke): string | n
   const style = stroke.penStyle ?? 'ball';
   if (style === 'ball') return null;
 
-  const pts = stroke.points;
-  if (pts.length === 0) return '';
+  const rawPts = stroke.points;
+  if (rawPts.length === 0) return '';
 
   const baseSize = Math.max(1, stroke.size);
   const sensitivity = Math.max(0, Math.min(1, stroke.pressureSensitivity ?? 0.65));
   const sharpness = Math.max(0, Math.min(1, stroke.tipSharpness ?? 0.6));
 
+  // Deduplicate near-coincident jitter samples so normals never spin wildly on micro-steps
+  const minStepDist = Math.max(0.45, baseSize * 0.14);
+  const pts: StrokePoint[] = [rawPts[0]];
+  for (let i = 1; i < rawPts.length - 1; i += 1) {
+    const prev = pts[pts.length - 1];
+    if (Math.hypot(rawPts[i].x - prev.x, rawPts[i].y - prev.y) >= minStepDist) {
+      pts.push(rawPts[i]);
+    }
+  }
+  if (rawPts.length > 1) {
+    const lastRaw = rawPts[rawPts.length - 1];
+    const lastKept = pts[pts.length - 1];
+    if (Math.hypot(lastRaw.x - lastKept.x, lastRaw.y - lastKept.y) >= 0.15) {
+      pts.push(lastRaw);
+    }
+  }
+
+  const circleSubpath = (cx: number, cy: number, r: number): string =>
+    `M ${(cx - r).toFixed(1)} ${cy.toFixed(1)} a ${r.toFixed(1)} ${r.toFixed(1)} 0 1 0 ${(r * 2).toFixed(1)} 0 a ${r.toFixed(1)} ${r.toFixed(1)} 0 1 0 ${(-r * 2).toFixed(1)} 0 Z`;
+
   if (pts.length === 1) {
     const p = pts[0];
     const r = Math.max(0.8, baseSize * 0.5);
-    return `M ${(p.x - r).toFixed(1)} ${p.y.toFixed(1)} a ${r.toFixed(1)} ${r.toFixed(1)} 0 1 0 ${(r * 2).toFixed(1)} 0 a ${r.toFixed(1)} ${r.toFixed(1)} 0 1 0 ${(-r * 2).toFixed(1)} 0 Z`;
+    return circleSubpath(p.x, p.y, r);
   }
 
   // Compute cumulative arc length for clean start/end tapering
@@ -168,7 +188,8 @@ export function buildVariableWidthStrokePath(stroke: FreehandStroke): string | n
 
     const minRatio = style === 'brush' ? 0.22 : 0.42;
     const maxRatio = style === 'brush' ? 1.55 : 1.28;
-    const pressureCurve = minRatio + (maxRatio - minRatio) * Math.pow(rawPressure, style === 'brush' ? 0.85 : 1.0);
+    const pressureCurve =
+      minRatio + (maxRatio - minRatio) * Math.pow(rawPressure, style === 'brush' ? 0.85 : 1.0);
     const modulated = 1 + (pressureCurve - 1) * sensitivity;
 
     // Start & end tip taper based on `tipSharpness`
@@ -189,48 +210,125 @@ export function buildVariableWidthStrokePath(stroke: FreehandStroke): string | n
     radii.push(smoothedR);
   }
 
-  const leftPts: Array<{ x: number; y: number }> = [];
-  const rightPts: Array<{ x: number; y: number }> = [];
-
-  for (let i = 0; i < pts.length; i += 1) {
-    const prev = pts[Math.max(0, i - 1)];
-    const next = pts[Math.min(pts.length - 1, i + 1)];
-    let dx = next.x - prev.x;
-    let dy = next.y - prev.y;
-    const len = Math.hypot(dx, dy) || 1;
-    dx /= len;
-    dy /= len;
-    const nx = -dy;
-    const ny = dx;
-    const r = radii[i];
-    leftPts.push({ x: pts[i].x + nx * r, y: pts[i].y + ny * r });
-    rightPts.push({ x: pts[i].x - nx * r, y: pts[i].y - ny * r });
+  // Split into clean sub-runs at sharp turns (dot < 0.2, i.e. > ~78 deg turns/hooks) so every
+  // sub-run maintains strictly positive winding with zero bow-tie self-intersection holes!
+  const segDirs: Array<{ readonly dx: number; readonly dy: number }> = [];
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const vx = pts[i + 1].x - pts[i].x;
+    const vy = pts[i + 1].y - pts[i].y;
+    const len = Math.hypot(vx, vy) || 1;
+    segDirs.push({ dx: vx / len, dy: vy / len });
   }
 
-  // Build smooth closed outline polygon
-  const parts: string[] = [];
-  parts.push(`M ${leftPts[0].x.toFixed(1)} ${leftPts[0].y.toFixed(1)}`);
-  for (let i = 1; i < leftPts.length - 1; i += 1) {
-    const mx = (leftPts[i].x + leftPts[i + 1].x) / 2;
-    const my = (leftPts[i].y + leftPts[i + 1].y) / 2;
-    parts.push(`Q ${leftPts[i].x.toFixed(1)} ${leftPts[i].y.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`);
+  const runs: Array<{ readonly start: number; readonly end: number }> = [];
+  let runStart = 0;
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const prevDir = segDirs[i - 1];
+    const nextDir = segDirs[i];
+    const dot = prevDir.dx * nextDir.dx + prevDir.dy * nextDir.dy;
+    if (dot < 0.2) {
+      runs.push({ start: runStart, end: i });
+      runStart = i;
+    }
   }
-  const lastL = leftPts[leftPts.length - 1];
-  const lastP = pts[pts.length - 1];
-  const lastR = rightPts[rightPts.length - 1];
-  parts.push(`L ${lastL.x.toFixed(1)} ${lastL.y.toFixed(1)}`);
-  // Rounded end cap
-  parts.push(`Q ${lastP.x.toFixed(1)} ${lastP.y.toFixed(1)}, ${lastR.x.toFixed(1)} ${lastR.y.toFixed(1)}`);
+  runs.push({ start: runStart, end: pts.length - 1 });
 
-  for (let i = rightPts.length - 2; i >= 1; i -= 1) {
-    const mx = (rightPts[i].x + rightPts[i - 1].x) / 2;
-    const my = (rightPts[i].y + rightPts[i - 1].y) / 2;
-    parts.push(`Q ${rightPts[i].x.toFixed(1)} ${rightPts[i].y.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`);
+  const allSubpaths: string[] = [];
+
+  for (const run of runs) {
+    const count = run.end - run.start + 1;
+    if (count < 2) continue;
+
+    const leftPts: Array<{ x: number; y: number }> = [];
+    const rightPts: Array<{ x: number; y: number }> = [];
+
+    for (let k = 0; k < count; k += 1) {
+      const idx = run.start + k;
+      let dx: number;
+      let dy: number;
+      if (k === 0) {
+        dx = segDirs[idx].dx;
+        dy = segDirs[idx].dy;
+      } else if (k === count - 1) {
+        dx = segDirs[idx - 1].dx;
+        dy = segDirs[idx - 1].dy;
+      } else {
+        const dIn = segDirs[idx - 1];
+        const dOut = segDirs[idx];
+        dx = dIn.dx + dOut.dx;
+        dy = dIn.dy + dOut.dy;
+        const len = Math.hypot(dx, dy);
+        if (len > 1e-4) {
+          dx /= len;
+          dy /= len;
+        } else {
+          dx = dOut.dx;
+          dy = dOut.dy;
+        }
+      }
+      // Outward left & right normals (clockwise positive winding when going left forward, right backward)
+      const nx = -dy;
+      const ny = dx;
+      const r = radii[idx];
+      let lx = pts[idx].x + nx * r;
+      let ly = pts[idx].y + ny * r;
+      let rx = pts[idx].x - nx * r;
+      let ry = pts[idx].y - ny * r;
+
+      // Clamp inner-edge backtracking on tight bends so neither side folds over itself into a hole
+      if (k > 0) {
+        const seg = segDirs[idx - 1];
+        const prevL = leftPts[k - 1];
+        const prevR = rightPts[k - 1];
+        if ((lx - prevL.x) * seg.dx + (ly - prevL.y) * seg.dy < 0) {
+          lx = prevL.x;
+          ly = prevL.y;
+        }
+        if ((rx - prevR.x) * seg.dx + (ry - prevR.y) * seg.dy < 0) {
+          rx = prevR.x;
+          ry = prevR.y;
+        }
+      }
+
+      leftPts.push({ x: lx, y: ly });
+      rightPts.push({ x: rx, y: ry });
+    }
+
+    const parts: string[] = [];
+    const firstL = leftPts[0];
+    const lastL = leftPts[leftPts.length - 1];
+    const firstR = rightPts[0];
+    const lastR = rightPts[rightPts.length - 1];
+    const rStart = radii[run.start];
+    const rEnd = radii[run.end];
+
+    parts.push(`M ${firstL.x.toFixed(1)} ${firstL.y.toFixed(1)}`);
+    for (let k = 1; k < leftPts.length - 1; k += 1) {
+      const mx = (leftPts[k].x + leftPts[k + 1].x) / 2;
+      const my = (leftPts[k].y + leftPts[k + 1].y) / 2;
+      parts.push(`Q ${leftPts[k].x.toFixed(1)} ${leftPts[k].y.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`);
+    }
+    parts.push(`L ${lastL.x.toFixed(1)} ${lastL.y.toFixed(1)}`);
+    // Semicircular end cap (always sweeps around the tip, never concave!)
+    parts.push(
+      `A ${rEnd.toFixed(1)} ${rEnd.toFixed(1)} 0 0 0 ${lastR.x.toFixed(1)} ${lastR.y.toFixed(1)}`,
+    );
+
+    for (let k = rightPts.length - 2; k >= 1; k -= 1) {
+      const mx = (rightPts[k].x + rightPts[k - 1].x) / 2;
+      const my = (rightPts[k].y + rightPts[k - 1].y) / 2;
+      parts.push(`Q ${rightPts[k].x.toFixed(1)} ${rightPts[k].y.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`);
+    }
+    parts.push(`L ${firstR.x.toFixed(1)} ${firstR.y.toFixed(1)}`);
+    // Semicircular start cap closing back cleanly to firstL
+    parts.push(
+      `A ${rStart.toFixed(1)} ${rStart.toFixed(1)} 0 0 0 ${firstL.x.toFixed(1)} ${firstL.y.toFixed(1)} Z`,
+    );
+
+    allSubpaths.push(parts.join(' '));
   }
-  parts.push(`L ${rightPts[0].x.toFixed(1)} ${rightPts[0].y.toFixed(1)}`);
-  parts.push(`Q ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}, ${leftPts[0].x.toFixed(1)} ${leftPts[0].y.toFixed(1)} Z`);
 
-  return parts.join(' ');
+  return allSubpaths.join(' ');
 }
 
 /**

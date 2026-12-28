@@ -993,6 +993,107 @@ function spreadAutoSiblingsInDirection(
   });
 }
 
+/**
+ * Collision-only ancestor clearance: keeps `anchorChildId` (the branch the user just expanded)
+ * completely stationary and pushes neighboring siblings of `ancestorParentId` in `direction`
+ * ONLY when their 2D subtree bounding boxes would actually collide (or fall closer than FAN_GAP).
+ *
+ * When there is open space (zero siblings or wide manual spacing or non-overlapping cross-axis),
+ * ZERO nodes move — preventing unrelated branches or the active node itself from jumping.
+ */
+function resolveAncestorSiblingOverlap(
+  nodes: readonly MindMapNode[],
+  ancestorParentId: string,
+  direction: BranchDirection,
+  anchorChildId: string,
+): readonly MindMapNode[] {
+  const sameDirChildren = nodes.filter(
+    (n) => n.parentId === ancestorParentId && (n.direction ?? direction) === direction,
+  );
+  // Nothing to collide with when there are 0 or 1 children in this direction
+  if (sameDirChildren.length <= 1) return nodes;
+
+  const isHorizontal = direction === 'right' || direction === 'left';
+  const FAN_GAP = isHorizontal ? 26 : 30;
+  const CROSS_PAD = 12;
+
+  const ordered = [...sameDirChildren].sort((a, b) => (isHorizontal ? a.y - b.y : a.x - b.x));
+  const anchorIdx = ordered.findIndex((n) => n.id === anchorChildId);
+  if (anchorIdx < 0) return nodes;
+
+  const items = ordered.map((sib) => {
+    const sub = measureRelativeSubtreeBounds(nodes, sib);
+    return {
+      node: sib,
+      descendantIds: sub.descendantIds,
+      minFan: isHorizontal ? sib.y + sub.minY : sib.x + sub.minX,
+      maxFan: isHorizontal ? sib.y + sub.maxY : sib.x + sub.maxX,
+      minCross: isHorizontal ? sib.x + sub.minX : sib.y + sub.minY,
+      maxCross: isHorizontal ? sib.x + sub.maxX : sib.y + sub.maxY,
+      shift: 0,
+    };
+  });
+
+  const crossesOverlap = (a: (typeof items)[number], b: (typeof items)[number]): boolean =>
+    a.maxCross + CROSS_PAD > b.minCross && a.minCross - CROSS_PAD < b.maxCross;
+
+  // Walk backward (up / left) from anchorIdx: push earlier siblings away ONLY if colliding in 2D
+  for (let i = anchorIdx - 1; i >= 0; i -= 1) {
+    const curr = items[i];
+    let requiredShift = 0;
+    for (let j = i + 1; j <= anchorIdx; j += 1) {
+      const settled = items[j];
+      if (!crossesOverlap(curr, settled)) continue;
+      const settledMin = settled.minFan + settled.shift;
+      const currMax = curr.maxFan + requiredShift;
+      const overlap = currMax + FAN_GAP - settledMin;
+      if (overlap > 0) {
+        requiredShift -= overlap;
+      }
+    }
+    curr.shift = Math.round(requiredShift);
+  }
+
+  // Walk forward (down / right) from anchorIdx: push later siblings away ONLY if colliding in 2D
+  for (let i = anchorIdx + 1; i < items.length; i += 1) {
+    const curr = items[i];
+    let requiredShift = 0;
+    for (let j = anchorIdx; j < i; j += 1) {
+      const settled = items[j];
+      if (!crossesOverlap(curr, settled)) continue;
+      const settledMax = settled.maxFan + settled.shift;
+      const currMin = curr.minFan + requiredShift;
+      const overlap = settledMax + FAN_GAP - currMin;
+      if (overlap > 0) {
+        requiredShift += overlap;
+      }
+    }
+    curr.shift = Math.round(requiredShift);
+  }
+
+  const deltaById = new Map<string, { readonly dx: number; readonly dy: number }>();
+  for (const item of items) {
+    if (item.shift === 0) continue;
+    const delta = isHorizontal ? { dx: 0, dy: item.shift } : { dx: item.shift, dy: 0 };
+    deltaById.set(item.node.id, delta);
+    item.descendantIds.forEach((descId) => {
+      deltaById.set(descId, delta);
+    });
+  }
+
+  if (deltaById.size === 0) return nodes;
+
+  return nodes.map((n) => {
+    const delta = deltaById.get(n.id);
+    if (!delta) return n;
+    return {
+      ...n,
+      x: Math.round(n.x + delta.dx),
+      y: Math.round(n.y + delta.dy),
+    };
+  });
+}
+
 const DEFAULT_BRANCH_FONT_SIZE = 18;
 
 /**
@@ -1015,8 +1116,8 @@ export function resolveChildFontSize(parent: MindMapNode): number {
 
 /**
  * Adds a new branch node in the specified direction ('top' | 'right' | 'bottom' | 'left').
- * Differentially expands siblings and ancestors so fresh trees stay symmetric while manually
- * positioned or legacy nodes preserve their exact relative positions without snapping or colliding.
+ * Fans direct siblings evenly around `parentId`, then checks ancestor levels ONLY for real 2D
+ * subtree collisions so nothing moves unnecessarily when there is open space.
  */
 export function addBalancedBranchNode(
   nodes: readonly MindMapNode[],
@@ -1053,7 +1154,7 @@ export function addBalancedBranchNode(
     return { nextNodes, newNodeId };
   }
 
-  // 1. Differentially fan this parent's siblings in `direction` while preserving relative positions
+  // 1. Differentially fan this parent's direct siblings in `direction` while preserving relative positions
   let nextNodes = spreadAutoSiblingsInDirection(
     withNewNode,
     nodes,
@@ -1062,19 +1163,18 @@ export function addBalancedBranchNode(
     newNodeId,
   );
 
-  // 2. Walk up through ancestors so genuinely expanding subtrees smoothly widen ancestor spacing
-  //    without moving anything when a subtree's span along the ancestor's fan axis did not change.
+  // 2. Walk up through ancestors pushing neighboring subtrees ONLY when an actual 2D collision occurs
   let currentId: string | null = parentId;
   let guard = 0;
   while (currentId && guard < 8) {
     guard += 1;
     const currNode = nextNodes.find((n) => n.id === currentId);
     if (!currNode || !currNode.parentId || !currNode.direction) break;
-    nextNodes = spreadAutoSiblingsInDirection(
+    nextNodes = resolveAncestorSiblingOverlap(
       nextNodes,
-      nodes,
       currNode.parentId,
       currNode.direction,
+      currNode.id,
     );
     currentId = currNode.parentId;
   }
@@ -1191,8 +1291,7 @@ export function insertParentNodeBefore(
     }
   }
 
-  // Walk up from `parent` (grandparent levels) so orthogonal ancestor chains (e.g. bottom -> right)
-  // smoothly make room if shifting the subtree widened `parent`'s cross-axis span.
+  // Walk up from `parent` (grandparent levels) pushing siblings ONLY if an actual 2D collision occurs
   let nextNodes: readonly MindMapNode[] = updated;
   let currentId: string | null = parent.id;
   let guard = 0;
@@ -1200,11 +1299,11 @@ export function insertParentNodeBefore(
     guard += 1;
     const currNode = nextNodes.find((n) => n.id === currentId);
     if (!currNode || !currNode.parentId || !currNode.direction) break;
-    nextNodes = spreadAutoSiblingsInDirection(
+    nextNodes = resolveAncestorSiblingOverlap(
       nextNodes,
-      nodes,
       currNode.parentId,
       currNode.direction,
+      currNode.id,
     );
     currentId = currNode.parentId;
   }
@@ -1299,7 +1398,6 @@ export function reparentNodesOntoTarget(
     });
 
     // Place the attached subtree cleanly beside `targetParentId` in `direction`
-    // while shifting existing siblings and ancestors differentially without snapping.
     let expanded = spreadAutoSiblingsInDirection(
       withReparented,
       beforeNodes,
@@ -1308,17 +1406,18 @@ export function reparentNodesOntoTarget(
       movingId,
     );
 
+    // Walk up ancestors pushing siblings ONLY when an actual 2D collision occurs
     let ancId: string | null = targetParentId;
     let guard = 0;
     while (ancId && guard < 8) {
       guard += 1;
       const currNode = expanded.find((n) => n.id === ancId);
       if (!currNode || !currNode.parentId || !currNode.direction) break;
-      expanded = spreadAutoSiblingsInDirection(
+      expanded = resolveAncestorSiblingOverlap(
         expanded,
-        beforeNodes,
         currNode.parentId,
         currNode.direction,
+        currNode.id,
       );
       ancId = currNode.parentId;
     }

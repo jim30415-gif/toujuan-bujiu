@@ -379,8 +379,17 @@ export function useRealtimeSync() {
   const tokenRefreshPromiseRef = useRef<Promise<string | null> | null>(null);
   const wsPatchTimersRef = useRef<Map<string, number>>(new Map());
   const restSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const restSaveInFlightRef = useRef<Set<string>>(new Set());
+  const restSaveDirtyRef = useRef<Set<string>>(new Set());
+  const restSaveFailuresRef = useRef<Map<string, number>>(new Map());
+  const flushRestSaveRef = useRef<((key: string, delayMs?: number) => void) | null>(null);
   const islandPosTimersRef = useRef<Map<string, number>>(new Map());
   const driveSaveTimerRef = useRef<number | null>(null);
+  const driveSaveInFlightRef = useRef<boolean>(false);
+  const driveSaveDirtyRef = useRef<boolean>(false);
+  const driveSaveFailuresRef = useRef<number>(0);
+  const pullInFlightRef = useRef<boolean>(false);
+  const pollBackoffSkipsRef = useRef<number>(0);
   const pendingMindMapsRef = useRef<
     Map<string, { readonly groupId: string; readonly subjectId: string; readonly mindMap: SubjectMindMap }>
   >(new Map());
@@ -549,69 +558,127 @@ export function useRealtimeSync() {
     return () => window.clearInterval(timer);
   }, [flushCursorsState, flushLiveStrokesState]);
 
-  const schedulePersonalDriveAutoSave = useCallback(() => {
-    const cloud = workspaceRef.current.cloud;
-    if (
-      !cloud.personalDrive.connected ||
-      getActiveDriveRuntimeProvider() === 'none'
-    ) {
-      return;
-    }
-
-    const isPrimaryDriveMode = cloud.mode === 'personal-drive';
-
-    if (driveSaveTimerRef.current !== null) {
-      window.clearTimeout(driveSaveTimerRef.current);
-    }
-
-    if (isPrimaryDriveMode) {
-      patchWorkspace((prev) =>
-        prev.cloud.syncStatus === 'syncing'
-          ? prev
-          : {
-              ...prev,
-              cloud: { ...prev.cloud, syncStatus: 'syncing' },
-            },
-      );
-    }
-
-    driveSaveTimerRef.current = window.setTimeout(() => {
-      driveSaveTimerRef.current = null;
-      const snapshot = workspaceRef.current;
+  const schedulePersonalDriveAutoSave = useCallback(
+    (delayOverrideMs?: number) => {
+      const cloud = workspaceRef.current.cloud;
       if (
-        !snapshot.cloud.personalDrive.connected ||
+        !cloud.personalDrive.connected ||
         getActiveDriveRuntimeProvider() === 'none'
       ) {
         return;
       }
 
-      const primaryDrive = snapshot.cloud.mode === 'personal-drive';
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        driveSaveDirtyRef.current = true;
+        return;
+      }
 
-      void saveWorkspaceToActiveDrive(snapshot).then((res) => {
-        if (res.ok) {
-          const savedAt = res.savedAt ?? Date.now();
-          patchWorkspace((prev) => ({
-            ...prev,
-            cloud: {
-              ...prev.cloud,
-              connected: primaryDrive ? true : prev.cloud.connected,
-              syncStatus: primaryDrive ? 'synced' : prev.cloud.syncStatus,
-              lastSyncedAt: primaryDrive ? savedAt : prev.cloud.lastSyncedAt,
-              personalDrive: {
-                ...prev.cloud.personalDrive,
-                lastSavedAt: savedAt,
+      const isPrimaryDriveMode = cloud.mode === 'personal-drive';
+
+      // If an upload is already in flight, mark dirty so exactly ONE coalesced upload runs right after
+      if (driveSaveInFlightRef.current) {
+        driveSaveDirtyRef.current = true;
+        return;
+      }
+
+      if (driveSaveTimerRef.current !== null) {
+        window.clearTimeout(driveSaveTimerRef.current);
+      }
+
+      if (isPrimaryDriveMode) {
+        patchWorkspace((prev) =>
+          prev.cloud.syncStatus === 'syncing'
+            ? prev
+            : {
+                ...prev,
+                cloud: { ...prev.cloud, syncStatus: 'syncing' },
               },
-            },
-          }));
-        } else if (primaryDrive) {
-          patchWorkspace((prev) => ({
-            ...prev,
-            cloud: { ...prev.cloud, syncStatus: 'error' },
-          }));
+        );
+      }
+
+      const delayMs = delayOverrideMs ?? (isPrimaryDriveMode ? 1200 : 2200);
+      driveSaveTimerRef.current = window.setTimeout(() => {
+        driveSaveTimerRef.current = null;
+        const snapshot = workspaceRef.current;
+        if (
+          !snapshot.cloud.personalDrive.connected ||
+          getActiveDriveRuntimeProvider() === 'none'
+        ) {
+          return;
         }
-      });
-    }, isPrimaryDriveMode ? 700 : 1500);
-  }, [patchWorkspace]);
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          driveSaveDirtyRef.current = true;
+          return;
+        }
+        if (driveSaveInFlightRef.current) {
+          driveSaveDirtyRef.current = true;
+          return;
+        }
+
+        const primaryDrive = snapshot.cloud.mode === 'personal-drive';
+        driveSaveInFlightRef.current = true;
+        driveSaveDirtyRef.current = false;
+
+        let succeeded = false;
+        void saveWorkspaceToActiveDrive(snapshot)
+          .then((res) => {
+            if (res.ok) {
+              succeeded = true;
+              driveSaveFailuresRef.current = 0;
+              const savedAt = res.savedAt ?? Date.now();
+              patchWorkspace((prev) => ({
+                ...prev,
+                cloud: {
+                  ...prev.cloud,
+                  connected: primaryDrive ? true : prev.cloud.connected,
+                  syncStatus: primaryDrive ? 'synced' : prev.cloud.syncStatus,
+                  lastSyncedAt: primaryDrive ? savedAt : prev.cloud.lastSyncedAt,
+                  personalDrive: {
+                    ...prev.cloud.personalDrive,
+                    lastSavedAt: savedAt,
+                  },
+                },
+              }));
+            } else {
+              driveSaveFailuresRef.current += 1;
+              if (primaryDrive) {
+                patchWorkspace((prev) => ({
+                  ...prev,
+                  cloud: { ...prev.cloud, syncStatus: 'error' },
+                }));
+              }
+            }
+          })
+          .catch(() => {
+            driveSaveFailuresRef.current += 1;
+            if (primaryDrive) {
+              patchWorkspace((prev) => ({
+                ...prev,
+                cloud: { ...prev.cloud, syncStatus: 'error' },
+              }));
+            }
+          })
+          .finally(() => {
+            driveSaveInFlightRef.current = false;
+            const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+            if (!online) {
+              if (!succeeded) driveSaveDirtyRef.current = true;
+              return;
+            }
+            if (driveSaveDirtyRef.current) {
+              if (succeeded) {
+                driveSaveDirtyRef.current = false;
+                schedulePersonalDriveAutoSave(1800);
+              } else if (driveSaveFailuresRef.current <= 1) {
+                driveSaveDirtyRef.current = false;
+                schedulePersonalDriveAutoSave(6000);
+              }
+            }
+          });
+      }, delayMs);
+    },
+    [patchWorkspace],
+  );
 
   const localPersistTimerRef = useRef<number | null>(null);
   const pendingLocalPersistRef = useRef<{
@@ -673,7 +740,7 @@ export function useRealtimeSync() {
       }
       localPersistTimerRef.current = window.setTimeout(() => {
         flushLocalPersistenceNow();
-      }, 180);
+      }, 350);
     },
     [flushLocalPersistenceNow],
   );
@@ -854,59 +921,67 @@ export function useRealtimeSync() {
 
   const pullSingleSubjectFromSupabase = useCallback(
     async (groupId: string, subjectId: string): Promise<boolean> => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+      if (pullInFlightRef.current) return false;
       const cloud = workspaceRef.current.cloud;
       if (cloud.mode !== 'supabase' || !cloud.user) return false;
-      const token = (await getFreshSupabaseToken()) ?? cloud.user.token;
-      if (!token) return false;
 
-      const remoteSubj = await supabaseFetchSubject(
-        cloud.supabaseUrl,
-        cloud.supabaseAnonKey,
-        token,
-        subjectId,
-      );
-      if (!remoteSubj) return false;
+      pullInFlightRef.current = true;
+      try {
+        const token = (await getFreshSupabaseToken()) ?? cloud.user.token;
+        if (!token) return false;
 
-      commitState(
-        (prev) => ({
-          ...prev,
-          cloud: {
-            ...prev.cloud,
-            syncStatus: 'synced',
-            lastSyncedAt: Math.max(prev.cloud.lastSyncedAt, remoteSubj.updatedAt),
-          },
-          groups: prev.groups.map((g) => {
-            if (g.id !== groupId) return g;
-            const exists = g.subjects.some((s) => s.id === subjectId);
-            if (!exists) {
-              return { ...g, subjects: [...g.subjects, remoteSubj] };
-            }
-            return {
-              ...g,
-              subjects: g.subjects.map((subj) => {
-                if (subj.id !== subjectId) return subj;
-                const { merged } = mergeIncomingMindMap(
-                  subj.mindMap,
-                  remoteSubj.mindMap,
-                  groupId,
-                  subjectId,
-                );
-                return {
-                  ...subj,
-                  name: remoteSubj.name,
-                  variantIndex: remoteSubj.variantIndex,
-                  position: remoteSubj.position,
-                  updatedAt: remoteSubj.updatedAt,
-                  mindMap: merged,
-                };
-              }),
-            };
+        const remoteSubj = await supabaseFetchSubject(
+          cloud.supabaseUrl,
+          cloud.supabaseAnonKey,
+          token,
+          subjectId,
+        );
+        if (!remoteSubj) return false;
+
+        commitState(
+          (prev) => ({
+            ...prev,
+            cloud: {
+              ...prev.cloud,
+              syncStatus: 'synced',
+              lastSyncedAt: Math.max(prev.cloud.lastSyncedAt, remoteSubj.updatedAt),
+            },
+            groups: prev.groups.map((g) => {
+              if (g.id !== groupId) return g;
+              const exists = g.subjects.some((s) => s.id === subjectId);
+              if (!exists) {
+                return { ...g, subjects: [...g.subjects, remoteSubj] };
+              }
+              return {
+                ...g,
+                subjects: g.subjects.map((subj) => {
+                  if (subj.id !== subjectId) return subj;
+                  const { merged } = mergeIncomingMindMap(
+                    subj.mindMap,
+                    remoteSubj.mindMap,
+                    groupId,
+                    subjectId,
+                  );
+                  return {
+                    ...subj,
+                    name: remoteSubj.name,
+                    variantIndex: remoteSubj.variantIndex,
+                    position: remoteSubj.position,
+                    updatedAt: remoteSubj.updatedAt,
+                    mindMap: merged,
+                  };
+                }),
+              };
+            }),
           }),
-        }),
-        false,
-        true,
-      );
-      return true;
+          false,
+          true,
+        );
+        return true;
+      } finally {
+        pullInFlightRef.current = false;
+      }
     },
     [commitState, getFreshSupabaseToken, mergeIncomingMindMap],
   );
@@ -1375,26 +1450,57 @@ export function useRealtimeSync() {
   // Resilient fallback sync when WebSocket is degraded/blocked on restrictive Wi-Fi + proactive JWT refresh
   useEffect(() => {
     const pollTimer = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       const cloud = workspaceRef.current.cloud;
       if (cloud.mode !== 'supabase' || !cloud.user) return;
       if (isJwtExpiringSoon(cloud.user.token, 300)) {
         void getFreshSupabaseToken(true);
+      }
+      if (pollBackoffSkipsRef.current > 0) {
+        pollBackoffSkipsRef.current -= 1;
+        return;
       }
       const room = activeRoomRef.current;
       if (
         room.groupId &&
         room.subjectId &&
         cloud.realtimeStatus !== 'connected' &&
-        pendingMindMapsRef.current.size === 0
+        pendingMindMapsRef.current.size === 0 &&
+        !pullInFlightRef.current
       ) {
         const group = workspaceRef.current.groups.find((g) => g.id === room.groupId);
         if (group?.syncOrigin === 'supabase') {
-          void pullSingleSubjectFromSupabase(room.groupId, room.subjectId);
+          void pullSingleSubjectFromSupabase(room.groupId, room.subjectId).then((ok) => {
+            if (ok) {
+              pollBackoffSkipsRef.current = 0;
+            } else {
+              // Back off up to 4 poll intervals (~30s) on flaky Wi-Fi so we don't hammer broken connections
+              pollBackoffSkipsRef.current = Math.min(4, pollBackoffSkipsRef.current + 2);
+            }
+          });
         }
       }
     }, 6000);
-    return () => window.clearInterval(pollTimer);
-  }, [getFreshSupabaseToken, pullSingleSubjectFromSupabase]);
+
+    const handleOnlineRecovery = () => {
+      pollBackoffSkipsRef.current = 0;
+      driveSaveFailuresRef.current = 0;
+      restSaveFailuresRef.current.clear();
+      for (const key of pendingMindMapsRef.current.keys()) {
+        flushRestSaveRef.current?.(key, 300);
+      }
+      if (driveSaveDirtyRef.current) {
+        schedulePersonalDriveAutoSave(600);
+      }
+    };
+    window.addEventListener('online', handleOnlineRecovery);
+
+    return () => {
+      window.clearInterval(pollTimer);
+      window.removeEventListener('online', handleOnlineRecovery);
+    };
+  }, [getFreshSupabaseToken, pullSingleSubjectFromSupabase, schedulePersonalDriveAutoSave]);
 
   // Flush pending mind-map edits on page hide / unload (both Backend and Supabase!)
   useEffect(() => {
@@ -3187,6 +3293,177 @@ export function useRealtimeSync() {
     [commitState],
   );
 
+  const scheduleRestSaveForKey = useCallback(
+    (key: string, delayMs = 900) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        restSaveDirtyRef.current.add(key);
+        patchWorkspace((prev) =>
+          prev.cloud.syncStatus === 'error'
+            ? prev
+            : { ...prev, cloud: { ...prev.cloud, syncStatus: 'error' } },
+        );
+        return;
+      }
+
+      if (restSaveInFlightRef.current.has(key)) {
+        restSaveDirtyRef.current.add(key);
+        return;
+      }
+
+      const existingRestTimer = restSaveTimersRef.current.get(key);
+      if (existingRestTimer !== undefined) window.clearTimeout(existingRestTimer);
+      restSaveTimersRef.current.set(
+        key,
+        window.setTimeout(() => {
+          restSaveTimersRef.current.delete(key);
+          const latest = pendingMindMapsRef.current.get(key);
+          const latestCloud = workspaceRef.current.cloud;
+          const latestGroup = latest
+            ? workspaceRef.current.groups.find((g) => g.id === latest.groupId)
+            : undefined;
+          if (!latest || !latestCloud.user || !isGroupRemoteSynced(latestGroup, latestCloud)) {
+            return;
+          }
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            restSaveDirtyRef.current.add(key);
+            patchWorkspace((prev) =>
+              prev.cloud.syncStatus === 'error'
+                ? prev
+                : { ...prev, cloud: { ...prev.cloud, syncStatus: 'error' } },
+            );
+            return;
+          }
+          if (restSaveInFlightRef.current.has(key)) {
+            restSaveDirtyRef.current.add(key);
+            return;
+          }
+
+          restSaveInFlightRef.current.add(key);
+          restSaveDirtyRef.current.delete(key);
+
+          const savePromise =
+            latestCloud.mode === 'supabase'
+              ? (async () => {
+                  const freshToken =
+                    (await getFreshSupabaseToken(false)) ?? latestCloud.user!.token;
+                  const runSave = async (tok: string) => {
+                    const res = await supabaseSaveMindMap(
+                      latestCloud.supabaseUrl,
+                      latestCloud.supabaseAnonKey,
+                      tok,
+                      latest.groupId,
+                      latest.subjectId,
+                      latest.mindMap,
+                    );
+                    if (res.matchedRows === 0) {
+                      const liveGroup = workspaceRef.current.groups.find(
+                        (g) => g.id === latest.groupId,
+                      );
+                      const liveSubject = liveGroup?.subjects.find(
+                        (s) => s.id === latest.subjectId,
+                      );
+                      if (liveSubject) {
+                        await supabaseAddSubject(
+                          latestCloud.supabaseUrl,
+                          latestCloud.supabaseAnonKey,
+                          tok,
+                          latest.groupId,
+                          { ...liveSubject, mindMap: latest.mindMap },
+                        );
+                      }
+                    }
+                    return res;
+                  };
+
+                  let res: { readonly updatedAt: number; readonly matchedRows?: number };
+                  try {
+                    res = await runSave(freshToken);
+                  } catch (err) {
+                    const status = (err as { readonly status?: number })?.status;
+                    // Only attempt a forced JWT refresh on auth failures — never double-hang on network timeouts
+                    if (status !== 401 && status !== 403) {
+                      throw err;
+                    }
+                    const retryToken = await getFreshSupabaseToken(true);
+                    if (!retryToken || retryToken === freshToken) throw err;
+                    res = await runSave(retryToken);
+                  }
+
+                  // Notify peers to pull if mind map contains heavy inline images that were stripped from WS broadcast
+                  const hasHeavyImage = (latest.mindMap.images ?? []).some(
+                    (img) => img.src && img.src.startsWith('data:image/') && img.src.length > 24000,
+                  );
+                  if (hasHeavyImage) {
+                    realtimeConnRef.current?.sendMindMapSyncHint?.(
+                      latest.groupId,
+                      latest.subjectId,
+                      res.updatedAt,
+                    );
+                  }
+                  return { updatedAt: res.updatedAt };
+                })()
+              : backendSaveMindMap(
+                  latestCloud.serverUrl,
+                  latestCloud.user.token,
+                  tabIdRef.current,
+                  latest.groupId,
+                  latest.subjectId,
+                  latest.mindMap,
+                );
+
+          let succeeded = false;
+          void savePromise
+            .then(({ updatedAt }) => {
+              succeeded = true;
+              restSaveFailuresRef.current.delete(key);
+              if (pendingMindMapsRef.current.get(key) === latest) {
+                pendingMindMapsRef.current.delete(key);
+              }
+              const prevSaved = lastSelfSavedUpdatedAtRef.current.get(key) ?? 0;
+              if (updatedAt > prevSaved) {
+                lastSelfSavedUpdatedAtRef.current.set(key, updatedAt);
+              }
+              patchWorkspace((prev) => ({
+                ...prev,
+                cloud: {
+                  ...prev.cloud,
+                  syncStatus: pendingMindMapsRef.current.size === 0 ? 'synced' : 'syncing',
+                  lastSyncedAt: updatedAt,
+                },
+              }));
+            })
+            .catch(() => {
+              const prevFails = restSaveFailuresRef.current.get(key) ?? 0;
+              restSaveFailuresRef.current.set(key, prevFails + 1);
+              patchWorkspace((prev) => ({
+                ...prev,
+                cloud: { ...prev.cloud, syncStatus: 'error' },
+              }));
+            })
+            .finally(() => {
+              restSaveInFlightRef.current.delete(key);
+              const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+              const hasPending = pendingMindMapsRef.current.has(key);
+              if (!online || !hasPending) return;
+              if (succeeded && restSaveDirtyRef.current.has(key)) {
+                restSaveDirtyRef.current.delete(key);
+                scheduleRestSaveForKey(key, 900);
+              } else if (!succeeded) {
+                const fails = restSaveFailuresRef.current.get(key) ?? 1;
+                // Bound automatic retries on flaky Wi-Fi so we never spin in an infinite timeout loop
+                if (fails <= 2) {
+                  scheduleRestSaveForKey(key, 4500 * fails);
+                }
+              }
+            });
+        }, delayMs),
+      );
+    },
+    [getFreshSupabaseToken, patchWorkspace],
+  );
+
+  flushRestSaveRef.current = scheduleRestSaveForKey;
+
   const updateSubjectMindMap = useCallback(
     (
       groupId: string,
@@ -3238,8 +3515,9 @@ export function useRealtimeSync() {
       const key = `${groupId}:${subjectId}`;
       lastLocalEditAtRef.current.set(key, updatedAtNow);
       pendingMindMapsRef.current.set(key, { groupId, subjectId, mindMap: nextMindMap });
+      restSaveFailuresRef.current.delete(key);
 
-      // 1. Instant WebSocket structural broadcast (16ms micro-coalesce) for non-transient commits.
+      // 1. Low-latency WebSocket structural broadcast (80ms coalesce) for non-transient commits.
       //    Transient frames (60 FPS drag/resize/live-typing) stream via tiny broadcastLiveDelta calls instead.
       if (!isTransient) {
         const existingWsTimer = wsPatchTimersRef.current.get(key);
@@ -3256,117 +3534,14 @@ export function useRealtimeSync() {
                 latest.mindMap,
               );
             }
-          }, 16),
+          }, 80),
         );
       }
 
-      // 2. Guaranteed REST persistence (420ms debounce) to Supabase Postgres / SQLite with JWT auto-refresh
-      const existingRestTimer = restSaveTimersRef.current.get(key);
-      if (existingRestTimer !== undefined) window.clearTimeout(existingRestTimer);
-      restSaveTimersRef.current.set(
-        key,
-        window.setTimeout(() => {
-          restSaveTimersRef.current.delete(key);
-          const latest = pendingMindMapsRef.current.get(key);
-          const latestCloud = workspaceRef.current.cloud;
-          const latestGroup = latest
-            ? workspaceRef.current.groups.find((g) => g.id === latest.groupId)
-            : undefined;
-          if (!latest || !latestCloud.user || !isGroupRemoteSynced(latestGroup, latestCloud)) {
-            return;
-          }
-          pendingMindMapsRef.current.delete(key);
-
-          const savePromise =
-            latestCloud.mode === 'supabase'
-              ? (async () => {
-                  const freshToken =
-                    (await getFreshSupabaseToken(false)) ?? latestCloud.user!.token;
-                  const runSave = async (tok: string) => {
-                    const res = await supabaseSaveMindMap(
-                      latestCloud.supabaseUrl,
-                      latestCloud.supabaseAnonKey,
-                      tok,
-                      latest.groupId,
-                      latest.subjectId,
-                      latest.mindMap,
-                    );
-                    if (res.matchedRows === 0) {
-                      const liveGroup = workspaceRef.current.groups.find(
-                        (g) => g.id === latest.groupId,
-                      );
-                      const liveSubject = liveGroup?.subjects.find(
-                        (s) => s.id === latest.subjectId,
-                      );
-                      if (liveSubject) {
-                        await supabaseAddSubject(
-                          latestCloud.supabaseUrl,
-                          latestCloud.supabaseAnonKey,
-                          tok,
-                          latest.groupId,
-                          { ...liveSubject, mindMap: latest.mindMap },
-                        );
-                      }
-                    }
-                    return res;
-                  };
-
-                  let res: { readonly updatedAt: number; readonly matchedRows?: number };
-                  try {
-                    res = await runSave(freshToken);
-                  } catch {
-                    const retryToken = await getFreshSupabaseToken(true);
-                    if (!retryToken || retryToken === freshToken) throw new Error('save_failed');
-                    res = await runSave(retryToken);
-                  }
-
-                  // Notify peers to pull if mind map contains heavy inline images that were stripped from WS broadcast
-                  const hasHeavyImage = (latest.mindMap.images ?? []).some(
-                    (img) => img.src && img.src.startsWith('data:image/') && img.src.length > 24000,
-                  );
-                  if (hasHeavyImage) {
-                    realtimeConnRef.current?.sendMindMapSyncHint?.(
-                      latest.groupId,
-                      latest.subjectId,
-                      res.updatedAt,
-                    );
-                  }
-                  return { updatedAt: res.updatedAt };
-                })()
-              : backendSaveMindMap(
-                  latestCloud.serverUrl,
-                  latestCloud.user.token,
-                  tabIdRef.current,
-                  latest.groupId,
-                  latest.subjectId,
-                  latest.mindMap,
-                );
-
-          void savePromise
-            .then(({ updatedAt }) => {
-              const prevSaved = lastSelfSavedUpdatedAtRef.current.get(key) ?? 0;
-              if (updatedAt > prevSaved) {
-                lastSelfSavedUpdatedAtRef.current.set(key, updatedAt);
-              }
-              patchWorkspace((prev) => ({
-                ...prev,
-                cloud: {
-                  ...prev.cloud,
-                  syncStatus: 'synced',
-                  lastSyncedAt: updatedAt,
-                },
-              }));
-            })
-            .catch(() => {
-              patchWorkspace((prev) => ({
-                ...prev,
-                cloud: { ...prev.cloud, syncStatus: 'error' },
-              }));
-            });
-        }, 420),
-      );
+      // 2. Guaranteed single-flight REST persistence (900ms debounce) to Supabase Postgres / SQLite
+      scheduleRestSaveForKey(key, 900);
     },
-    [commitState, getFreshSupabaseToken, patchWorkspace],
+    [commitState, patchWorkspace, scheduleRestSaveForKey],
   );
 
   const syncActiveSubjectNow = useCallback(
