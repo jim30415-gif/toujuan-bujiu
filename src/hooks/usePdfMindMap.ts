@@ -396,6 +396,13 @@ export function usePdfMindMap() {
           maxY = Math.max(maxY, img.y + img.height + 60);
         });
 
+        (mindMap.notes ?? []).forEach((note) => {
+          minX = Math.min(minX, note.x - 40);
+          maxX = Math.max(maxX, note.x + note.width + 40);
+          minY = Math.min(minY, note.y - 40);
+          maxY = Math.max(maxY, note.y + note.height + 40);
+        });
+
         mindMap.strokes.forEach((stroke) => {
           stroke.points.forEach((pt) => {
             minX = Math.min(minX, pt.x - 30);
@@ -466,6 +473,110 @@ export function usePdfMindMap() {
             ctx.font = `14px ${pdfFontStack}`;
             ctx.textAlign = 'center';
             ctx.fillText(item.caption, item.x + item.width / 2, item.y + item.height + 20);
+          }
+          ctx.restore();
+        }
+
+        // Render Free-Typing Notebook Template Sheets
+        for (const note of mindMap.notes ?? []) {
+          ctx.save();
+          ctx.fillStyle = note.paperColor || '#FBF8F1';
+          ctx.strokeStyle = '#D5CFC3';
+          ctx.lineWidth = 1.6;
+          drawRoundedRect(ctx, note.x, note.y, note.width, note.height, 14);
+          ctx.fill();
+          ctx.stroke();
+          ctx.clip();
+
+          const headerH = 44;
+          ctx.fillStyle = 'rgba(240, 235, 224, 0.72)';
+          ctx.fillRect(note.x, note.y, note.width, headerH);
+          ctx.strokeStyle = 'rgba(148, 138, 118, 0.35)';
+          ctx.beginPath();
+          ctx.moveTo(note.x, note.y + headerH);
+          ctx.lineTo(note.x + note.width, note.y + headerH);
+          ctx.stroke();
+
+          ctx.fillStyle = '#221F1D';
+          ctx.font = `600 15px ${pdfFontStack}`;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(note.title || '自由筆記', note.x + 16, note.y + headerH / 2);
+
+          const fontSize = note.fontSize || 17;
+          const lineH = Math.round(fontSize * 1.72);
+          if (note.paperStyle === 'lined' || note.paperStyle === 'cornell') {
+            ctx.strokeStyle = 'rgba(148, 138, 118, 0.25)';
+            ctx.lineWidth = 1;
+            for (let ly = note.y + headerH + lineH; ly < note.y + note.height; ly += lineH) {
+              ctx.beginPath();
+              ctx.moveTo(note.x, ly);
+              ctx.lineTo(note.x + note.width, ly);
+              ctx.stroke();
+            }
+          } else if (note.paperStyle === 'grid') {
+            ctx.strokeStyle = 'rgba(148, 138, 118, 0.18)';
+            ctx.lineWidth = 1;
+            for (let gx = note.x + 24; gx < note.x + note.width; gx += 24) {
+              ctx.beginPath();
+              ctx.moveTo(gx, note.y + headerH);
+              ctx.lineTo(gx, note.y + note.height);
+              ctx.stroke();
+            }
+            for (let gy = note.y + headerH + 24; gy < note.y + note.height; gy += 24) {
+              ctx.beginPath();
+              ctx.moveTo(note.x, gy);
+              ctx.lineTo(note.x + note.width, gy);
+              ctx.stroke();
+            }
+          }
+
+          ctx.fillStyle = '#221F1D';
+          ctx.font = `${fontSize}px ${pdfFontStack}`;
+          ctx.textBaseline = 'top';
+          const drawWrappedBlock = (text: string, bx: number, by: number, bw: number, maxYLimit: number) => {
+            let cy = by;
+            for (const rawLine of (text || '').split('\n')) {
+              const chars = Array.from(rawLine);
+              let current = '';
+              if (chars.length === 0) {
+                cy += lineH;
+                continue;
+              }
+              for (const ch of chars) {
+                const candidate = current + ch;
+                if (ctx.measureText(candidate).width > bw && current.length > 0) {
+                  if (cy <= maxYLimit) ctx.fillText(current, bx, cy);
+                  cy += lineH;
+                  current = ch;
+                } else {
+                  current = candidate;
+                }
+              }
+              if (current && cy <= maxYLimit) {
+                ctx.fillText(current, bx, cy);
+              }
+              cy += lineH;
+            }
+          };
+
+          if (note.paperStyle === 'cornell') {
+            const cueW = Math.round(note.width * 0.3);
+            const summaryH = Math.round(Math.min(130, note.height * 0.24));
+            const mainBottom = note.y + note.height - summaryH;
+            ctx.strokeStyle = 'rgba(179, 58, 43, 0.32)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(note.x + cueW, note.y + headerH);
+            ctx.lineTo(note.x + cueW, mainBottom);
+            ctx.moveTo(note.x, mainBottom);
+            ctx.lineTo(note.x + note.width, mainBottom);
+            ctx.stroke();
+            drawWrappedBlock(note.cueContent || '', note.x + 12, note.y + headerH + 10, cueW - 24, mainBottom - lineH);
+            drawWrappedBlock(note.content || '', note.x + cueW + 14, note.y + headerH + 10, note.width - cueW - 28, mainBottom - lineH);
+            drawWrappedBlock(note.summaryContent || '', note.x + 14, mainBottom + 10, note.width - 28, note.y + note.height - lineH);
+          } else {
+            drawWrappedBlock(note.content || '', note.x + 16, note.y + headerH + 10, note.width - 32, note.y + note.height - lineH);
           }
           ctx.restore();
         }

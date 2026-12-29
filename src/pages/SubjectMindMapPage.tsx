@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle2, MousePointer2 } from 'lucide-react';
 import { CanvasImageFrame } from '../components/CanvasImageFrame';
+import { CanvasNotebookCard, NOTEBOOK_PAPER_PRESETS } from '../components/CanvasNotebookCard';
 import { FloatingPenOrb } from '../components/FloatingPenOrb';
 import {
   doesStrokeIntersectPoint,
@@ -37,6 +38,7 @@ import { compressImageDataUrlForSupabase } from '../services/cloudDriveService';
 import type {
   BranchDirection,
   CanvasImageItem,
+  CanvasNoteBlock,
   CloudConfigPatch,
   CloudSyncState,
   CollaboratorPresence,
@@ -47,6 +49,7 @@ import type {
   MindMapNode,
   MindMapRelation,
   MindMapTool,
+  NotebookPaperStyle,
   PeerActionKind,
   PenSettings,
   RemoteCursor,
@@ -56,7 +59,7 @@ import type {
   SubjectIsland,
   SubjectMindMap,
 } from '../types';
-import { normalizeHexColor } from '../utils/colorUtils';
+import { hexToHighlighterRgba, normalizeHexColor } from '../utils/colorUtils';
 import {
   detectScribbleEraseStroke,
   findAttachedNodeIdForStroke,
@@ -112,6 +115,7 @@ interface CopiedMindMapPayload {
   readonly sourceSubjectId: string;
   readonly nodes: readonly MindMapNode[];
   readonly relations: readonly MindMapRelation[];
+  readonly strokes?: readonly FreehandStroke[];
   readonly pasteCount: number;
 }
 
@@ -133,15 +137,22 @@ const CLIPBOARD_STORAGE_KEY = 'toujuan_mindmap_clipboard_v1';
 
 let memoryMindMapClipboard: CopiedMindMapPayload | null = null;
 
+function hasClipboardItems(payload: CopiedMindMapPayload | null | undefined): payload is CopiedMindMapPayload {
+  if (!payload) return false;
+  const hasNodes = Array.isArray(payload.nodes) && payload.nodes.length > 0;
+  const hasStrokes = Array.isArray(payload.strokes) && payload.strokes.length > 0;
+  return hasNodes || hasStrokes;
+}
+
 function readMindMapClipboard(): CopiedMindMapPayload | null {
-  if (memoryMindMapClipboard && memoryMindMapClipboard.nodes.length > 0) {
+  if (hasClipboardItems(memoryMindMapClipboard)) {
     return memoryMindMapClipboard;
   }
   try {
     const raw = window.sessionStorage.getItem(CLIPBOARD_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CopiedMindMapPayload;
-    if (parsed && Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
+    if (hasClipboardItems(parsed)) {
       memoryMindMapClipboard = parsed;
       return parsed;
     }
@@ -158,6 +169,83 @@ function writeMindMapClipboard(payload: CopiedMindMapPayload): void {
   } catch {
     // Ignore storage quota failure
   }
+}
+
+function clearMindMapClipboard(): void {
+  memoryMindMapClipboard = null;
+  try {
+    window.sessionStorage.removeItem(CLIPBOARD_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal failure
+  }
+}
+
+function doesSegmentIntersectRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const checks: readonly [number, number][] = [
+    [-dx, x1 - minX],
+    [dx, maxX - x1],
+    [-dy, y1 - minY],
+    [dy, maxY - y1],
+  ];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-8) {
+      if (q < 0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+function doesStrokeIntersectRect(
+  stroke: FreehandStroke,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+): boolean {
+  if (!stroke.points || stroke.points.length === 0) return false;
+  const pad = Math.max(4, stroke.size * 0.5);
+  const rMinX = minX - pad;
+  const rMaxX = maxX + pad;
+  const rMinY = minY - pad;
+  const rMaxY = maxY + pad;
+
+  const first = stroke.points[0];
+  if (first.x >= rMinX && first.x <= rMaxX && first.y >= rMinY && first.y <= rMaxY) {
+    return true;
+  }
+  for (let i = 1; i < stroke.points.length; i += 1) {
+    const a = stroke.points[i - 1];
+    const b = stroke.points[i];
+    if (b.x >= rMinX && b.x <= rMaxX && b.y >= rMinY && b.y <= rMaxY) {
+      return true;
+    }
+    if (doesSegmentIntersectRect(a.x, a.y, b.x, b.y, rMinX, rMaxX, rMinY, rMaxY)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function clampZoom(val: number): number {
@@ -250,13 +338,16 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const [selectedBranchEdgeNodeId, setSelectedBranchEdgeNodeId] = useState<string | null>(null);
   const [editingBranchEdgeNodeId, setEditingBranchEdgeNodeId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
+  const [selectedStrokeIds, setSelectedStrokeIds] = useState<readonly string[]>([]);
+  const [isDraggingStrokeSelection, setIsDraggingStrokeSelection] = useState(false);
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
   const [marqueeRect, setMarqueeRect] = useState<MarqueeWorldRect | null>(null);
   const [hasClipboardNodes, setHasClipboardNodes] = useState<boolean>(() =>
     Boolean(readMindMapClipboard()),
   );
 
-  const [defaultFontSize, setDefaultFontSize] = useState<number>(18);
+  const [defaultFontSize, setDefaultFontSize] = useState<number>(22);
   const [defaultTextColor, setDefaultTextColor] = useState<string>(INK_TEXT_COLORS[0].hex);
   const [defaultNodeColor, setDefaultNodeColor] = useState<string>('');
   const [brushColor, setBrushColor] = useState<string>(INK_TEXT_COLORS[0].hex);
@@ -280,10 +371,49 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const selectedNodeId =
     selectedNodeIds.length > 0 ? selectedNodeIds[selectedNodeIds.length - 1] : null;
   const selectedNodeSet = useMemo(() => new Set<string>(selectedNodeIds), [selectedNodeIds]);
+  const selectedStrokeSet = useMemo(() => new Set<string>(selectedStrokeIds), [selectedStrokeIds]);
   const rootNodeCount = useMemo(
     () => mindMap.nodes.filter((n) => n.isRoot || n.parentId === null).length,
     [mindMap.nodes],
   );
+
+  const selectedStrokesBounds = useMemo(() => {
+    if (selectedStrokeIds.length === 0) return null;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let found = false;
+    for (const stroke of mindMap.strokes) {
+      if (!selectedStrokeSet.has(stroke.id)) continue;
+      const pad = Math.max(6, stroke.size * 0.6);
+      for (const pt of stroke.points) {
+        found = true;
+        if (pt.x - pad < minX) minX = pt.x - pad;
+        if (pt.x + pad > maxX) maxX = pt.x + pad;
+        if (pt.y - pad < minY) minY = pt.y - pad;
+        if (pt.y + pad > maxY) maxY = pt.y + pad;
+      }
+    }
+    if (!found) return null;
+    const framePad = 10;
+    return {
+      minX: minX - framePad,
+      maxX: maxX + framePad,
+      minY: minY - framePad,
+      maxY: maxY + framePad,
+    };
+  }, [mindMap.strokes, selectedStrokeIds.length, selectedStrokeSet]);
+
+  const selectedStrokePrimaryColor = useMemo(() => {
+    if (selectedStrokeIds.length === 0) return brushColor;
+    for (const stroke of mindMap.strokes) {
+      if (selectedStrokeSet.has(stroke.id)) {
+        return stroke.color;
+      }
+    }
+    return brushColor;
+  }, [brushColor, mindMap.strokes, selectedStrokeIds.length, selectedStrokeSet]);
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const mindMapRef = useRef<SubjectMindMap>(mindMap);
@@ -291,6 +421,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
   const selectedNodeIdsRef = useRef<readonly string[]>(selectedNodeIds);
   selectedNodeIdsRef.current = selectedNodeIds;
+
+  const selectedStrokeIdsRef = useRef<readonly string[]>(selectedStrokeIds);
+  selectedStrokeIdsRef.current = selectedStrokeIds;
 
   const cameraRef = useRef<CameraState>(camera);
   cameraRef.current = camera;
@@ -311,6 +444,16 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   }>({ activeNodeId: null, action: 'viewing' });
   const [draggingNodeIds, setDraggingNodeIds] = useState<ReadonlySet<string>>(() => new Set());
   const dragSnapshotRef = useRef<SubjectMindMap | null>(null);
+  const noteUndoSnapshotRef = useRef<SubjectMindMap | null>(null);
+  const strokeDragRef = useRef<{
+    readonly pointerId: number;
+    readonly startClientX: number;
+    readonly startClientY: number;
+    readonly snapshot: SubjectMindMap;
+    readonly originStrokes: ReadonlyMap<string, readonly StrokePoint[]>;
+    readonly originNodes: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
+    moved: boolean;
+  } | null>(null);
   const multiDragRef = useRef<{
     readonly anchorId: string;
     readonly anchorOriginX: number;
@@ -331,6 +474,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     lastClientX: number;
     lastClientY: number;
     readonly baseSelectedIds: readonly string[];
+    readonly baseSelectedStrokeIds: readonly string[];
     readonly initiatedByTool: boolean;
   } | null>(null);
   const edgeAutoPanRafRef = useRef<number | null>(null);
@@ -341,7 +485,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
   const toastTimerRef = useRef<number | null>(null);
   const autoFocusTimerRef = useRef<number | null>(null);
   const colorUndoCoalesceRef = useRef<{
-    readonly kind: 'text' | 'node';
+    readonly kind: 'text' | 'node' | 'stroke';
     readonly selectionKey: string;
     readonly timestamp: number;
   } | null>(null);
@@ -807,6 +951,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         }
       }
       setSelectedNodeIds(Array.from(hitIds));
+
+      const hitStrokeIds = new Set<string>(marquee.baseSelectedStrokeIds);
+      for (const stroke of mindMapRef.current.strokes) {
+        if (doesStrokeIntersectRect(stroke, minX, maxX, minY, maxY)) {
+          hitStrokeIds.add(stroke.id);
+        }
+      }
+      setSelectedStrokeIds(Array.from(hitStrokeIds));
     },
     [clientToWorld],
   );
@@ -1042,31 +1194,49 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [showToast],
   );
 
-  // Copy & Paste selected nodes (supports single or multi-select, subtree links & cross-subject paste)
+  // Copy & Paste selected nodes and/or handwritten strokes (supports single/multi-select, subtree links & cross-subject paste)
   const handleCopySelectedNodes = useCallback((): boolean => {
-    const ids = selectedNodeIdsRef.current;
-    if (ids.length === 0) return false;
-    const idSet = new Set(ids);
+    const nodeIds = selectedNodeIdsRef.current;
+    const strokeIds = selectedStrokeIdsRef.current;
+    if (nodeIds.length === 0 && strokeIds.length === 0) return false;
+    const nodeIdSet = new Set(nodeIds);
+    const strokeIdSet = new Set(strokeIds);
     const current = mindMapRef.current;
-    const copiedNodes = current.nodes.filter((n) => idSet.has(n.id));
-    if (copiedNodes.length === 0) return false;
+    const copiedNodes = current.nodes.filter((n) => nodeIdSet.has(n.id));
+    const copiedStrokes = current.strokes.filter((s) => strokeIdSet.has(s.id));
+    if (copiedNodes.length === 0 && copiedStrokes.length === 0) return false;
     const copiedRelations = current.relations.filter(
-      (r) => idSet.has(r.sourceId) && idSet.has(r.targetId),
+      (r) => nodeIdSet.has(r.sourceId) && nodeIdSet.has(r.targetId),
     );
     writeMindMapClipboard({
       sourceSubjectId: subject.id,
       nodes: copiedNodes.map((n) => ({ ...n })),
       relations: copiedRelations.map((r) => ({ ...r })),
+      strokes: copiedStrokes.map((s) => ({
+        ...s,
+        points: s.points.map((pt) => ({ ...pt })),
+      })),
       pasteCount: 0,
     });
     setHasClipboardNodes(true);
-    showToast(`已複製 ${copiedNodes.length} 個節點（按 Ctrl+V 貼上）`);
+    const summaryParts: string[] = [];
+    if (copiedNodes.length > 0) summaryParts.push(`${copiedNodes.length} 個節點`);
+    if (copiedStrokes.length > 0) summaryParts.push(`${copiedStrokes.length} 筆手寫`);
+    showToast(`已複製 ${summaryParts.join('、')}（點上方「貼上」或按 Ctrl+V）`);
     return true;
   }, [showToast, subject.id]);
 
+  const handleClearClipboard = useCallback(() => {
+    clearMindMapClipboard();
+    setHasClipboardNodes(false);
+  }, []);
+
   const handlePasteClipboardNodes = useCallback((): boolean => {
     const payload = readMindMapClipboard();
-    if (!payload || payload.nodes.length === 0) return false;
+    if (!payload) return false;
+    const sourceNodes = payload.nodes ?? [];
+    const sourceStrokes = payload.strokes ?? [];
+    if (sourceNodes.length === 0 && sourceStrokes.length === 0) return false;
 
     const nextPasteCount = payload.pasteCount + 1;
     writeMindMapClipboard({ ...payload, pasteCount: nextPasteCount });
@@ -1075,13 +1245,37 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     const now = Date.now();
     const idMap = new Map<string, string>();
 
-    payload.nodes.forEach((n, idx) => {
+    sourceNodes.forEach((n, idx) => {
       idMap.set(n.id, `node-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`);
     });
 
     const isSameSubject = payload.sourceSubjectId === subject.id;
-    const avgX = payload.nodes.reduce((sum, n) => sum + n.x, 0) / payload.nodes.length;
-    const avgY = payload.nodes.reduce((sum, n) => sum + n.y, 0) / payload.nodes.length;
+    let sumX = 0;
+    let sumY = 0;
+    let anchorCount = 0;
+    for (const n of sourceNodes) {
+      sumX += n.x;
+      sumY += n.y;
+      anchorCount += 1;
+    }
+    for (const s of sourceStrokes) {
+      if (s.points.length === 0) continue;
+      let sMinX = Infinity;
+      let sMaxX = -Infinity;
+      let sMinY = Infinity;
+      let sMaxY = -Infinity;
+      for (const pt of s.points) {
+        if (pt.x < sMinX) sMinX = pt.x;
+        if (pt.x > sMaxX) sMaxX = pt.x;
+        if (pt.y < sMinY) sMinY = pt.y;
+        if (pt.y > sMaxY) sMaxY = pt.y;
+      }
+      sumX += (sMinX + sMaxX) / 2;
+      sumY += (sMinY + sMaxY) / 2;
+      anchorCount += 1;
+    }
+    const avgX = anchorCount > 0 ? sumX / anchorCount : 0;
+    const avgY = anchorCount > 0 ? sumY / anchorCount : 0;
 
     // Paste near source if still visible on screen; otherwise paste right at current viewport center
     const canvasRect = canvasRef.current?.getBoundingClientRect();
@@ -1109,7 +1303,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
 
     // Preserve internal parent-child links inside the copied selection,
     // while ALWAYS detaching top-level pasted nodes from their old uncopied parent!
-    const pastedNodes: MindMapNode[] = payload.nodes.map((n) => {
+    const pastedNodes: MindMapNode[] = sourceNodes.map((n) => {
       const newId = idMap.get(n.id)!;
       const nextParentId: string | null =
         n.parentId && idMap.has(n.parentId) ? idMap.get(n.parentId)! : null;
@@ -1127,7 +1321,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       };
     });
 
-    const pastedRelations: MindMapRelation[] = payload.relations
+    const pastedRelations: MindMapRelation[] = (payload.relations ?? [])
       .map((r, idx): MindMapRelation | null => {
         const nextSource = idMap.get(r.sourceId);
         const nextTarget = idMap.get(r.targetId);
@@ -1141,34 +1335,217 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       })
       .filter((r): r is MindMapRelation => r !== null);
 
+    const pastedStrokes: FreehandStroke[] = sourceStrokes.map((s, idx) => {
+      const { attachedNodeId, ...restStroke } = s;
+      const mappedAttached =
+        attachedNodeId && idMap.has(attachedNodeId) ? idMap.get(attachedNodeId) : undefined;
+      return {
+        ...restStroke,
+        id: `stroke-paste-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        ...(mappedAttached ? { attachedNodeId: mappedAttached } : {}),
+        points: s.points.map((pt) => ({
+          ...pt,
+          x: Number((pt.x + deltaX).toFixed(1)),
+          y: Number((pt.y + deltaY).toFixed(1)),
+        })),
+      };
+    });
+
     commitWithUndo((prev) => ({
       ...prev,
       nodes: [...prev.nodes, ...pastedNodes],
       relations: [...prev.relations, ...pastedRelations],
+      strokes: [...prev.strokes, ...pastedStrokes],
     }));
 
     setSelectedNodeIds(pastedNodes.map((n) => n.id));
+    setSelectedStrokeIds(pastedStrokes.map((s) => s.id));
     setEditingNodeId(null);
     setSelectedRelationId(null);
     setSelectedImageId(null);
+    setSelectedNoteId(null);
     setActiveTool('select');
-    showToast(`已貼上 ${pastedNodes.length} 個獨立節點（可拖曳至其他節點上接續）`);
+
+    const summaryParts: string[] = [];
+    if (pastedNodes.length > 0) summaryParts.push(`${pastedNodes.length} 個節點`);
+    if (pastedStrokes.length > 0) summaryParts.push(`${pastedStrokes.length} 筆手寫`);
+    showToast(`已貼上 ${summaryParts.join('、')}（可直接拖曳移動）`);
     return true;
   }, [commitWithUndo, showToast, subject.id]);
 
   const handleDeleteSelectedNodes = useCallback(() => {
-    const ids = selectedNodeIdsRef.current;
-    if (ids.length === 0) return;
-    const beforeCount = mindMapRef.current.nodes.length;
-    const nextState = deleteNodesAndSubtrees(mindMapRef.current, ids);
-    if (nextState.nodes.length === beforeCount) {
-      showToast('至少需保留一個核心節點');
-      return;
+    const nodeIds = selectedNodeIdsRef.current;
+    const strokeIds = selectedStrokeIdsRef.current;
+    if (nodeIds.length === 0 && strokeIds.length === 0) return;
+
+    const current = mindMapRef.current;
+    let nextState = current;
+    let deletedNodesCount = 0;
+
+    if (nodeIds.length > 0) {
+      const afterNodes = deleteNodesAndSubtrees(current, nodeIds);
+      deletedNodesCount = current.nodes.length - afterNodes.nodes.length;
+      if (deletedNodesCount === 0 && strokeIds.length === 0) {
+        showToast('至少需保留一個核心節點');
+        return;
+      }
+      if (deletedNodesCount > 0) {
+        const aliveIds = new Set(afterNodes.nodes.map((n) => n.id));
+        nextState = {
+          ...afterNodes,
+          strokes: afterNodes.strokes.filter(
+            (s) => !s.attachedNodeId || aliveIds.has(s.attachedNodeId),
+          ),
+        };
+      }
     }
+
+    if (strokeIds.length > 0) {
+      const strokeIdSet = new Set(strokeIds);
+      nextState = {
+        ...nextState,
+        strokes: nextState.strokes.filter((s) => !strokeIdSet.has(s.id)),
+      };
+    }
+
     commitWithUndo(() => nextState);
     setSelectedNodeIds([]);
+    setSelectedStrokeIds([]);
     setEditingNodeId(null);
   }, [commitWithUndo, showToast]);
+
+  // Interactive drag of the Selected Strokes bounding frame (moves strokes + any co-selected nodes together!)
+  const handleStrokeBoxPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || activeTool !== 'select') return;
+      const strokeIds = selectedStrokeIdsRef.current;
+      if (strokeIds.length === 0) return;
+      e.stopPropagation();
+      flushActiveInlineEditor();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture errors
+      }
+      const current = mindMapRef.current;
+      const strokeIdSet = new Set(strokeIds);
+      const originStrokes = new Map<string, readonly StrokePoint[]>();
+      for (const s of current.strokes) {
+        if (strokeIdSet.has(s.id)) {
+          originStrokes.set(
+            s.id,
+            s.points.map((pt) => ({ ...pt })),
+          );
+        }
+      }
+
+      const originNodes = new Map<string, { readonly x: number; readonly y: number }>();
+      const coSelectedNodeIds = selectedNodeIdsRef.current;
+      if (coSelectedNodeIds.length > 0) {
+        const movingNodeIds = new Set<string>(coSelectedNodeIds);
+        for (const id of coSelectedNodeIds) {
+          collectDescendantIds(current.nodes, id).forEach((d) => movingNodeIds.add(d));
+        }
+        for (const n of current.nodes) {
+          if (movingNodeIds.has(n.id)) {
+            originNodes.set(n.id, { x: n.x, y: n.y });
+          }
+        }
+      }
+
+      strokeDragRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        snapshot: current,
+        originStrokes,
+        originNodes,
+        moved: false,
+      };
+      setIsDraggingStrokeSelection(true);
+    },
+    [activeTool, flushActiveInlineEditor],
+  );
+
+  const handleStrokeBoxPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = strokeDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      const rawDx = e.clientX - drag.startClientX;
+      const rawDy = e.clientY - drag.startClientY;
+      if (!drag.moved && Math.hypot(rawDx, rawDy) < 2) return;
+      drag.moved = true;
+
+      const zoom = cameraRef.current.zoom || 1;
+      const dx = rawDx / zoom;
+      const dy = rawDy / zoom;
+
+      onUpdateMindMap(
+        (prev) => {
+          const nextNodes =
+            drag.originNodes.size > 0
+              ? prev.nodes.map((n) => {
+                  const orig = drag.originNodes.get(n.id);
+                  if (!orig) return n;
+                  return {
+                    ...n,
+                    x: Math.round(orig.x + dx),
+                    y: Math.round(orig.y + dy),
+                    userPositioned: true,
+                  };
+                })
+              : prev.nodes;
+
+          const nextStrokes = prev.strokes.map((s) => {
+            const origPts = drag.originStrokes.get(s.id);
+            if (!origPts) return s;
+            const keepAttachment = s.attachedNodeId ? drag.originNodes.has(s.attachedNodeId) : false;
+            const { attachedNodeId, ...restStroke } = s;
+            return {
+              ...restStroke,
+              ...(keepAttachment && attachedNodeId ? { attachedNodeId } : {}),
+              points: origPts.map((pt) => ({
+                ...pt,
+                x: Number((pt.x + dx).toFixed(1)),
+                y: Number((pt.y + dy).toFixed(1)),
+              })),
+            };
+          });
+
+          return {
+            ...prev,
+            nodes: nextNodes,
+            strokes: nextStrokes,
+          };
+        },
+        { transient: true },
+      );
+    },
+    [onUpdateMindMap],
+  );
+
+  const handleStrokeBoxPointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = strokeDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore pointer release errors
+      }
+      strokeDragRef.current = null;
+      setIsDraggingStrokeSelection(false);
+      if (drag.moved) {
+        pushUndoSnapshot(drag.snapshot);
+        onUpdateMindMap((prev) => prev);
+      }
+    },
+    [onUpdateMindMap, pushUndoSnapshot],
+  );
 
   // Add independent core/root node near current viewport center
   const handleAddCoreNode = useCallback(() => {
@@ -1190,9 +1567,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     setActiveTool('select');
     setConnectSourceId(null);
     setSelectedNodeIds([result.newNodeId]);
+    setSelectedStrokeIds([]);
     setEditingNodeId(null);
     setSelectedRelationId(null);
     setSelectedImageId(null);
+    setSelectedNoteId(null);
     showToast('已新增獨立核心節點，雙擊可輸入文字');
   }, [commitWithUndo, defaultFontSize, defaultNodeColor, defaultTextColor, showToast]);
 
@@ -1251,7 +1630,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       if ((e.metaKey || e.ctrlKey) && keyLower === 'c') {
         const nativeSelection = window.getSelection?.()?.toString();
         if (nativeSelection && nativeSelection.length > 0) return;
-        if (selectedNodeIdsRef.current.length > 0) {
+        if (selectedNodeIdsRef.current.length > 0 || selectedStrokeIdsRef.current.length > 0) {
           e.preventDefault();
           handleCopySelectedNodes();
         }
@@ -1272,6 +1651,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
           setSelectedNodeIds(mindMapRef.current.nodes.map((n) => n.id));
           setSelectedRelationId(null);
           setSelectedImageId(null);
+          setSelectedNoteId(null);
         }
         return;
       }
@@ -1296,9 +1676,11 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         setEditingRelationId(null);
         setEditingBranchEdgeNodeId(null);
         setSelectedNodeIds([]);
+        setSelectedStrokeIds([]);
         setSelectedRelationId(null);
         setSelectedBranchEdgeNodeId(null);
         setSelectedImageId(null);
+        setSelectedNoteId(null);
         setMarqueeRect(null);
         if (activeTool !== 'select') {
           setActiveTool('select');
@@ -1307,7 +1689,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedNodeIdsRef.current.length > 0) {
+        if (selectedNodeIdsRef.current.length > 0 || selectedStrokeIdsRef.current.length > 0) {
           e.preventDefault();
           handleDeleteSelectedNodes();
         } else if (selectedRelationId) {
@@ -1343,6 +1725,13 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             ),
           }));
           setSelectedImageId(null);
+        } else if (selectedNoteId) {
+          e.preventDefault();
+          commitWithUndo((prev) => ({
+            ...prev,
+            notes: (prev.notes ?? []).filter((n) => n.id !== selectedNoteId),
+          }));
+          setSelectedNoteId(null);
         }
       }
     };
@@ -1359,6 +1748,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     handleUndo,
     selectedBranchEdgeNodeId,
     selectedImageId,
+    selectedNoteId,
     selectedRelationId,
     showToast,
     stopEdgeAutoPan,
@@ -1435,10 +1825,12 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         setEditingNodeId(null);
       } else {
         setSelectedNodeIds([nodeId]);
+        setSelectedStrokeIds([]);
       }
       setSelectedRelationId(null);
       setSelectedBranchEdgeNodeId(null);
       setSelectedImageId(null);
+      setSelectedNoteId(null);
       const selectedTarget = mindMapRef.current.nodes.find((n) => n.id === nodeId);
       if (selectedTarget && onCursorMove) {
         onCursorMove(subject.id, selectedTarget.x, selectedTarget.y, {
@@ -2467,10 +2859,49 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     ],
   );
 
+  const handleRecolorSelectedStrokes = useCallback(
+    (hex: string) => {
+      const normalized = normalizeHexColor(hex) ?? hex;
+      const strokeIds = selectedStrokeIdsRef.current;
+      if (strokeIds.length === 0) return;
+      const strokeIdSet = new Set(strokeIds);
+      const selectionKey = strokeIds.join(',');
+      const now = Date.now();
+      const prevCoalesce = colorUndoCoalesceRef.current;
+      const shouldCoalesce =
+        prevCoalesce !== null &&
+        prevCoalesce.kind === 'stroke' &&
+        prevCoalesce.selectionKey === selectionKey &&
+        now - prevCoalesce.timestamp < 750;
+
+      colorUndoCoalesceRef.current = { kind: 'stroke', selectionKey, timestamp: now };
+      const updater = (prev: SubjectMindMap): SubjectMindMap => ({
+        ...prev,
+        strokes: prev.strokes.map((s) => {
+          if (!strokeIdSet.has(s.id)) return s;
+          return {
+            ...s,
+            color: s.tool === 'highlighter' ? hexToHighlighterRgba(normalized, 0.36) : normalized,
+          };
+        }),
+      });
+      if (shouldCoalesce) {
+        onUpdateMindMap(updater);
+      } else {
+        commitWithUndo(updater);
+      }
+    },
+    [commitWithUndo, onUpdateMindMap],
+  );
+
   const handleChangeTextColor = useCallback(
     (hex: string) => {
       const normalized = normalizeHexColor(hex) ?? hex;
       if (selectedNodeIdsRef.current.length === 0) {
+        if (selectedStrokeIdsRef.current.length > 0) {
+          handleRecolorSelectedStrokes(normalized);
+          return;
+        }
         const activeRelId = selectedRelationId ?? editingRelationId;
         if (activeRelId) {
           handleUpdateRelationColor(activeRelId, normalized);
@@ -2495,6 +2926,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       applyCoalescedNodeStyle,
       editingBranchEdgeNodeId,
       editingRelationId,
+      handleRecolorSelectedStrokes,
       handleUpdateBranchEdgeColor,
       handleUpdateRelationColor,
       selectedBranchEdgeNodeId,
@@ -2676,6 +3108,140 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     [commitWithUndo, connectSourceId, selectedImageId],
   );
 
+  // Free-typing Notebook Template Sheet callbacks (no mind-map node constraints)
+  const handleAddNotebook = useCallback(
+    (paperStyle: NotebookPaperStyle) => {
+      flushActiveInlineEditor();
+      const preset =
+        NOTEBOOK_PAPER_PRESETS.find((p) => p.id === paperStyle) ?? NOTEBOOK_PAPER_PRESETS[0];
+      const existingCount = mindMapRef.current.notes?.length ?? 0;
+      const stagger = (existingCount % 5) * 28;
+      const cam = cameraRef.current;
+      const worldCenterX = -cam.panX / cam.zoom;
+      const worldCenterY = -cam.panY / cam.zoom;
+      const defaultWidth = paperStyle === 'cornell' ? 520 : 460;
+      const defaultHeight = paperStyle === 'cornell' ? 560 : 500;
+      const newNote: CanvasNoteBlock = {
+        id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: preset.label,
+        content: '',
+        cueContent: '',
+        summaryContent: '',
+        paperStyle,
+        x: Math.round(worldCenterX - defaultWidth / 2 + stagger),
+        y: Math.round(worldCenterY - defaultHeight / 2 + stagger),
+        width: defaultWidth,
+        height: defaultHeight,
+        fontSize: 17,
+        paperColor: '#FBF8F1',
+      };
+      commitWithUndo((prev) => ({
+        ...prev,
+        notes: [...(prev.notes ?? []), newNote],
+      }));
+      setActiveTool('select');
+      setConnectSourceId(null);
+      setSelectedNoteId(newNote.id);
+      setSelectedNodeIds([]);
+      setSelectedStrokeIds([]);
+      setSelectedImageId(null);
+      setSelectedRelationId(null);
+      setSelectedBranchEdgeNodeId(null);
+      setEditingNodeId(null);
+      showToast(`已新增「${preset.label}」，點擊即可自由打字`);
+    },
+    [commitWithUndo, flushActiveInlineEditor, showToast],
+  );
+
+  const handleNotebookTransformStart = useCallback(() => {
+    noteUndoSnapshotRef.current = mindMapRef.current;
+  }, []);
+
+  const handleNotebookMove = useCallback(
+    (id: string, nextX: number, nextY: number) => {
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          notes: (prev.notes ?? []).map((note) =>
+            note.id === id ? { ...note, x: nextX, y: nextY } : note,
+          ),
+        }),
+        { transient: true },
+      );
+    },
+    [onUpdateMindMap],
+  );
+
+  const handleNotebookResize = useCallback(
+    (id: string, nextWidth: number, nextHeight: number) => {
+      onUpdateMindMap(
+        (prev) => ({
+          ...prev,
+          notes: (prev.notes ?? []).map((note) =>
+            note.id === id ? { ...note, width: nextWidth, height: nextHeight } : note,
+          ),
+        }),
+        { transient: true },
+      );
+    },
+    [onUpdateMindMap],
+  );
+
+  const handleNotebookTransformEnd = useCallback(
+    (changed: boolean) => {
+      if (changed && noteUndoSnapshotRef.current) {
+        pushUndoSnapshot(noteUndoSnapshotRef.current);
+        onUpdateMindMap((prev) => prev);
+      }
+      noteUndoSnapshotRef.current = null;
+    },
+    [onUpdateMindMap, pushUndoSnapshot],
+  );
+
+  const handleUpdateNotebook = useCallback(
+    (
+      id: string,
+      patch: Partial<
+        Pick<
+          CanvasNoteBlock,
+          'title' | 'content' | 'cueContent' | 'summaryContent' | 'paperStyle' | 'fontSize' | 'paperColor'
+        >
+      >,
+      transient = false,
+    ) => {
+      if (transient) {
+        onUpdateMindMap(
+          (prev) => ({
+            ...prev,
+            notes: (prev.notes ?? []).map((note) =>
+              note.id === id ? { ...note, ...patch } : note,
+            ),
+          }),
+          { transient: true },
+        );
+      } else {
+        commitWithUndo((prev) => ({
+          ...prev,
+          notes: (prev.notes ?? []).map((note) =>
+            note.id === id ? { ...note, ...patch } : note,
+          ),
+        }));
+      }
+    },
+    [commitWithUndo, onUpdateMindMap],
+  );
+
+  const handleDeleteNotebook = useCallback(
+    (id: string) => {
+      commitWithUndo((prev) => ({
+        ...prev,
+        notes: (prev.notes ?? []).filter((note) => note.id !== id),
+      }));
+      if (selectedNoteId === id) setSelectedNoteId(null);
+    },
+    [commitWithUndo, selectedNoteId],
+  );
+
   // Freehand ink erase helper
   const eraseAtWorldPoint = useCallback(
     (wx: number, wy: number) => {
@@ -2703,6 +3269,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       ...prev,
       strokes: [],
     }));
+    setSelectedStrokeIds([]);
     showToast('已清除畫布上的毛筆與螢光筆跡');
   }, [commitWithUndo, showToast]);
 
@@ -3092,6 +3659,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       }
       const worldPt = clientToWorld(e.clientX, e.clientY);
       const baseIds = e.shiftKey ? selectedNodeIdsRef.current : [];
+      const baseStrokeIds = e.shiftKey ? selectedStrokeIdsRef.current : [];
       setIsAutoFocusingCamera(false);
       stopEdgeAutoPan();
       marqueeGestureRef.current = {
@@ -3101,6 +3669,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         lastClientX: e.clientX,
         lastClientY: e.clientY,
         baseSelectedIds: baseIds,
+        baseSelectedStrokeIds: baseStrokeIds,
         initiatedByTool: activeTool === 'marquee',
       };
       setMarqueeRect({
@@ -3115,8 +3684,10 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       setSelectedBranchEdgeNodeId(null);
       setEditingBranchEdgeNodeId(null);
       setSelectedImageId(null);
+      setSelectedNoteId(null);
       if (!e.shiftKey) {
         setSelectedNodeIds([]);
+        setSelectedStrokeIds([]);
       }
       return;
     }
@@ -3124,12 +3695,14 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
     // Empty canvas click/drag (including 1-finger touch pan when stylusOnly is ON in drawing mode!)
     flushActiveInlineEditor();
     setSelectedNodeIds([]);
+    setSelectedStrokeIds([]);
     setEditingNodeId(null);
     setSelectedRelationId(null);
     setEditingRelationId(null);
     setSelectedBranchEdgeNodeId(null);
     setEditingBranchEdgeNodeId(null);
     setSelectedImageId(null);
+    setSelectedNoteId(null);
     setIsAutoFocusingCamera(false);
 
     if (onCursorMove) {
@@ -3458,7 +4031,7 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
       const wasTool = marqueeGestureRef.current.initiatedByTool;
       marqueeGestureRef.current = null;
       setMarqueeRect(null);
-      if (wasTool && selectedNodeIdsRef.current.length > 0) {
+      if (wasTool && (selectedNodeIdsRef.current.length > 0 || selectedStrokeIdsRef.current.length > 0)) {
         setActiveTool('select');
       }
       return;
@@ -3584,6 +4157,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         activeTool={activeTool}
         selectedNode={selectedNode}
         selectedCount={selectedNodeIds.length}
+        selectedStrokeCount={selectedStrokeIds.length}
+        selectedStrokeColor={selectedStrokePrimaryColor}
         canPaste={hasClipboardNodes}
         defaultFontSize={
           selectedRelation
@@ -3617,11 +4192,17 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
         onBackToGroup={onBackToGroup}
         onChangeTool={handleChangeTool}
         onAddCoreNode={handleAddCoreNode}
+        onAddNotebook={handleAddNotebook}
         onRequestRearrange={() => setRearrangeConfirmOpen(true)}
         onCopySelected={handleCopySelectedNodes}
         onPasteClipboard={handlePasteClipboardNodes}
         onDeleteSelected={handleDeleteSelectedNodes}
-        onClearSelection={() => setSelectedNodeIds([])}
+        onClearSelection={() => {
+          setSelectedNodeIds([]);
+          setSelectedStrokeIds([]);
+        }}
+        onClearClipboard={handleClearClipboard}
+        onRecolorSelectedStrokes={handleRecolorSelectedStrokes}
         onChangeFontSize={handleChangeFontSize}
         onChangeTextColor={handleChangeTextColor}
         onChangeNodeColor={handleChangeNodeColor}
@@ -3699,6 +4280,8 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
                 flushActiveInlineEditor();
                 setSelectedImageId(id);
                 setSelectedNodeIds([]);
+                setSelectedStrokeIds([]);
+                setSelectedNoteId(null);
                 setSelectedRelationId(null);
                 setEditingNodeId(null);
                 setEditingRelationId(null);
@@ -3715,6 +4298,37 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               onCanvasPanEnd={handleDelegatedPanEnd}
               onUpdateCaption={handleUpdateImageCaption}
               onDelete={handleDeleteImage}
+            />
+          ))}
+
+          {/* 1b. Free-Typing Notebook Template Sheets (under FreehandInkLayer so users can write/highlight on top) */}
+          {(mindMap.notes ?? []).map((note) => (
+            <CanvasNotebookCard
+              key={note.id}
+              note={note}
+              zoom={camera.zoom}
+              isSelected={selectedNoteId === note.id}
+              interactive={activeTool === 'select'}
+              onSelect={(id) => {
+                flushActiveInlineEditor();
+                setSelectedNoteId(id);
+                setSelectedNodeIds([]);
+                setSelectedStrokeIds([]);
+                setSelectedImageId(null);
+                setSelectedRelationId(null);
+                setSelectedBranchEdgeNodeId(null);
+                setEditingNodeId(null);
+                setEditingRelationId(null);
+                setEditingBranchEdgeNodeId(null);
+              }}
+              onMoveStart={handleNotebookTransformStart}
+              onMove={handleNotebookMove}
+              onMoveEnd={handleNotebookTransformEnd}
+              onResizeStart={handleNotebookTransformStart}
+              onResize={handleNotebookResize}
+              onResizeEnd={handleNotebookTransformEnd}
+              onUpdate={handleUpdateNotebook}
+              onDelete={handleDeleteNotebook}
             />
           ))}
 
@@ -3746,7 +4360,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               setSelectedBranchEdgeNodeId(null);
               setEditingBranchEdgeNodeId(null);
               setSelectedNodeIds([]);
+              setSelectedStrokeIds([]);
               setSelectedImageId(null);
+              setSelectedNoteId(null);
               setEditingNodeId(null);
             }}
             onStartEditRelation={(id) => {
@@ -3779,7 +4395,9 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
               setSelectedRelationId(null);
               setEditingRelationId(null);
               setSelectedNodeIds([]);
+              setSelectedStrokeIds([]);
               setSelectedImageId(null);
+              setSelectedNoteId(null);
               setEditingNodeId(null);
             }}
             onStartEditBranchEdge={(childId) => {
@@ -3882,6 +4500,34 @@ export const SubjectMindMapPage: React.FC<SubjectMindMapPageProps> = ({
             eraserPreview={activeTool === 'eraser' ? eraserPreview : null}
             hoverPreview={hoverPreview}
           />
+
+          {/* 5b. Interactive Selected Handwritten Strokes Bounding Frame (drag to move strokes + co-selected nodes) */}
+          {selectedStrokesBounds && activeTool === 'select' && (
+            <div
+              data-stroke-selection-box="true"
+              onPointerDown={handleStrokeBoxPointerDown}
+              onPointerMove={handleStrokeBoxPointerMove}
+              onPointerUp={handleStrokeBoxPointerUp}
+              onPointerCancel={handleStrokeBoxPointerUp}
+              style={{
+                left: selectedStrokesBounds.minX,
+                top: selectedStrokesBounds.minY,
+                width: Math.max(28, selectedStrokesBounds.maxX - selectedStrokesBounds.minX),
+                height: Math.max(28, selectedStrokesBounds.maxY - selectedStrokesBounds.minY),
+                touchAction: 'none',
+              }}
+              className={`absolute z-[37] rounded-xl border-2 border-dashed border-rootStroke bg-rootFill/20 dark:bg-rootStroke/15 transition-shadow ${
+                isDraggingStrokeSelection
+                  ? 'cursor-grabbing ring-4 ring-rootStroke/25'
+                  : 'cursor-grab hover:bg-rootFill/30'
+              }`}
+              title="按住拖曳即可移動框選的手寫筆跡"
+            >
+              <span className="pointer-events-none absolute -top-6 left-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-ink text-surface dark:bg-surface dark:text-ink text-[10px] font-medium whitespace-nowrap shadow-nodes-pill">
+                已選 {selectedStrokeIds.length} 筆手寫 · 按住拖曳移動
+              </span>
+            </div>
+          )}
 
           {/* 6. Real Multiplayer Remote Peer Cursors (Supabase Realtime / WebSocket) */}
           {subjectRemoteCursors.map((cursor) => {

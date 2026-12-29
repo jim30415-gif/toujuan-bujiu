@@ -18,6 +18,7 @@ import {
   Loader2,
   LocateFixed,
   MousePointer2,
+  NotebookPen,
   PaintBucket,
   PenTool,
   PlusCircle,
@@ -46,6 +47,7 @@ import type {
   CollaboratorPresence,
   MindMapNode,
   MindMapTool,
+  NotebookPaperStyle,
   PeerActionKind,
   PenSettings,
   RemoteCursor,
@@ -57,6 +59,7 @@ import {
   hexToHighlighterRgba,
   normalizeHexColor,
 } from '../utils/colorUtils';
+import { NOTEBOOK_PAPER_PRESETS } from './CanvasNotebookCard';
 
 export interface MindMapToolbarProps {
   readonly subjectName: string;
@@ -73,6 +76,8 @@ export interface MindMapToolbarProps {
   readonly activeTool: MindMapTool;
   readonly selectedNode: MindMapNode | null;
   readonly selectedCount?: number;
+  readonly selectedStrokeCount?: number;
+  readonly selectedStrokeColor?: string;
   readonly canPaste?: boolean;
   readonly defaultFontSize: number;
   readonly defaultTextColor: string;
@@ -91,11 +96,14 @@ export interface MindMapToolbarProps {
   readonly onBackToGroup: () => void;
   readonly onChangeTool: (tool: MindMapTool) => void;
   readonly onAddCoreNode?: () => void;
+  readonly onAddNotebook?: (paperStyle: NotebookPaperStyle) => void;
   readonly onRequestRearrange?: () => void;
   readonly onCopySelected?: () => void;
   readonly onPasteClipboard?: () => void;
   readonly onDeleteSelected?: () => void;
   readonly onClearSelection?: () => void;
+  readonly onClearClipboard?: () => void;
+  readonly onRecolorSelectedStrokes?: (hex: string) => void;
   readonly onChangeFontSize: (nextSize: number) => void;
   readonly onChangeTextColor: (hex: string) => void;
   readonly onChangeNodeColor: (hex: string) => void;
@@ -246,6 +254,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   activeTool,
   selectedNode,
   selectedCount = 0,
+  selectedStrokeCount = 0,
+  selectedStrokeColor,
   canPaste = false,
   defaultFontSize,
   defaultTextColor,
@@ -264,11 +274,14 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   onBackToGroup,
   onChangeTool,
   onAddCoreNode,
+  onAddNotebook,
   onRequestRearrange,
   onCopySelected,
   onPasteClipboard,
   onDeleteSelected,
   onClearSelection,
+  onClearClipboard,
+  onRecolorSelectedStrokes,
   onChangeFontSize,
   onChangeTextColor,
   onChangeNodeColor,
@@ -293,6 +306,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
 }) => {
   const [activeColorTray, setActiveColorTray] = useState<'none' | 'text' | 'node'>('none');
   const [showPenTuning, setShowPenTuning] = useState(false);
+  const [showNotebookMenu, setShowNotebookMenu] = useState(false);
   const [showCollabPopover, setShowCollabPopover] = useState(false);
   const [manualSyncing, setManualSyncing] = useState(false);
   const [publishingRoom, setPublishingRoom] = useState(false);
@@ -303,6 +317,8 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const collabTriggerRef = useRef<HTMLButtonElement | null>(null);
   const collabPopoverRef = useRef<HTMLDivElement | null>(null);
+  const notebookTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const notebookPopoverRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -316,6 +332,29 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!showNotebookMenu) return undefined;
+    const handleOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        notebookPopoverRef.current?.contains(target) ||
+        notebookTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setShowNotebookMenu(false);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowNotebookMenu(false);
+    };
+    window.addEventListener('pointerdown', handleOutside, true);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside, true);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [showNotebookMenu]);
 
   useEffect(() => {
     if (!showCollabPopover) return undefined;
@@ -424,12 +463,11 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
     activeTool === 'brush' || activeTool === 'highlighter' || activeTool === 'eraser';
   const showTextColorSubBar = !showDrawingSubBar && activeColorTray === 'text';
   const showNodeColorSubBar = !showDrawingSubBar && activeColorTray === 'node';
+  const hasAnySelection = selectedCount >= 1 || selectedStrokeCount >= 1;
+  // Keep visible on iPad/tablet after selecting (1+ nodes or 1+ strokes) AND after copying
+  // so touch users can always tap Copy / Paste / Recolor / Delete without a hardware keyboard.
   const showMultiSelectSubBar =
-    !showDrawingSubBar &&
-    !showTextColorSubBar &&
-    !showNodeColorSubBar &&
-    !connectStatusText &&
-    selectedCount >= 2;
+    !showDrawingSubBar && !connectStatusText && (hasAnySelection || canPaste);
 
   const isCollabSignedIn = Boolean(
     cloud.user && (cloud.mode === 'supabase' || cloud.mode === 'backend'),
@@ -756,6 +794,26 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
               >
                 <PlusCircle className="w-4 h-4 text-gold-deep dark:text-rootStroke shrink-0" />
                 <span className="hidden xl:inline">核心點</span>
+              </button>
+            )}
+
+            {onAddNotebook && (
+              <button
+                ref={notebookTriggerRef}
+                type="button"
+                data-add-notebook-btn="true"
+                aria-expanded={showNotebookMenu}
+                onClick={() => setShowNotebookMenu((prev) => !prev)}
+                title="新增筆記本模板（自由打字，不受心智圖節點拘束）"
+                aria-label="新增筆記本模板"
+                className={`inline-flex items-center gap-1 px-1.5 lg:px-2 py-1.5 rounded-xl text-xs font-medium border transition-colors duration-150 tactile-press shrink-0 ${
+                  showNotebookMenu
+                    ? 'bg-sageFill/90 dark:bg-sageStroke/25 border-sageStroke/60 text-sageStroke dark:text-highlight-celadon'
+                    : 'text-ink dark:text-ink-paper-light bg-paper/75 dark:bg-night-elevated hover:bg-paper dark:hover:bg-night-border border-line dark:border-night-border'
+                }`}
+              >
+                <NotebookPen className="w-4 h-4 text-sageStroke dark:text-highlight-celadon shrink-0" />
+                <span className="hidden xl:inline">筆記本</span>
               </button>
             )}
 
@@ -1539,6 +1597,58 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
         </div>
       )}
 
+      {/* Notebook Template Picker Popover */}
+      {showNotebookMenu && onAddNotebook && (
+        <div
+          ref={notebookPopoverRef}
+          role="dialog"
+          aria-label="選擇筆記本模板"
+          data-notebook-template-menu="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto max-w-[94vw] w-[320px] rounded-2xl bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-line dark:border-night-line shadow-nodes-modal p-2.5 space-y-1.5 text-left"
+        >
+          <div className="flex items-center justify-between px-1.5 py-0.5">
+            <span className="text-xs font-semibold text-ink dark:text-ink-paper-light">
+              新增自由筆記本模板
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowNotebookMenu(false)}
+              aria-label="關閉筆記本選單"
+              className="w-6 h-6 rounded-lg inline-flex items-center justify-center text-muted hover:text-ink dark:text-ink-mist dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="space-y-1">
+            {NOTEBOOK_PAPER_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                data-notebook-preset={preset.id}
+                onClick={() => {
+                  onAddNotebook(preset.id);
+                  setShowNotebookMenu(false);
+                }}
+                className="w-full text-left flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl hover:bg-paper dark:hover:bg-night-elevated border border-transparent hover:border-line dark:hover:border-night-border transition-colors tactile-press"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-ink dark:text-ink-paper-light">
+                    {preset.label}
+                  </p>
+                  <p className="text-[11px] text-muted dark:text-ink-mist truncate">
+                    {preset.desc}
+                  </p>
+                </div>
+                <span className="shrink-0 text-[11px] font-medium text-sageStroke dark:text-highlight-celadon bg-sageFill/70 dark:bg-sageStroke/20 px-2 py-0.5 rounded-full">
+                  新增
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Marquee Selection Hint Banner */}
       {activeTool === 'marquee' && !connectStatusText && (
         <div
@@ -1547,32 +1657,85 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
         >
           <BoxSelect className="w-3.5 h-3.5 text-gold-deep dark:text-rootStroke shrink-0" />
           <span>
-            於畫布上拖曳拉框即可複選多個節點（選取模式按住 Shift 拖曳亦可）
+            於畫布拖曳拉框即可框選節點與手寫筆跡，直接移動、改色、複製貼上
           </span>
         </div>
       )}
 
-      {/* Multi-Select Bulk Action Sub-Bar (Copy / Paste / Delete / Clear — desktop + iPad friendly) */}
+      {/* Persistent Selection, Ink & Clipboard Action Bar (stays visible after box-select & copy for iPad/tablet) */}
       {showMultiSelectSubBar && (
         <div
           key="subbar-multi-select"
           data-multiselect-bar="true"
-          className="pointer-events-auto max-w-[94vw] flex flex-wrap items-center justify-center gap-1.5 px-3 py-1.5 rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-rootStroke/60 shadow-nodes-card text-xs"
+          onPointerDown={(e) => e.stopPropagation()}
+          className="pointer-events-auto max-w-[96vw] flex flex-wrap items-center justify-center gap-1.5 px-3 py-1.5 rounded-2xl sm:rounded-full bg-surface/95 dark:bg-night-slate/95 backdrop-blur-md border border-rootStroke/60 shadow-nodes-card text-xs"
         >
-          <span className="font-medium text-ink dark:text-ink-paper-light px-1">
-            已複選{' '}
-            <span className="font-mono tabular-nums text-gold-deep dark:text-rootStroke">
-              {selectedCount}
-            </span>{' '}
-            個節點
+          <span className="font-medium text-ink dark:text-ink-paper-light px-1 tabular-nums">
+            {selectedCount > 0 && selectedStrokeCount > 0 ? (
+              <>
+                已選 <span className="font-mono text-gold-deep dark:text-rootStroke">{selectedCount}</span> 節點 ·{' '}
+                <span className="font-mono text-gold-deep dark:text-rootStroke">{selectedStrokeCount}</span> 筆跡
+              </>
+            ) : selectedStrokeCount > 0 ? (
+              <>
+                已框選 <span className="font-mono text-gold-deep dark:text-rootStroke">{selectedStrokeCount}</span> 筆手寫
+              </>
+            ) : selectedCount > 0 ? (
+              <>
+                已選 <span className="font-mono text-gold-deep dark:text-rootStroke">{selectedCount}</span> 個節點
+              </>
+            ) : (
+              <span className="text-sageStroke dark:text-highlight-celadon">剪貼簿已複製</span>
+            )}
           </span>
+
+          {/* Inline 1-tap Stroke Recolor Palette whenever handwritten strokes are selected */}
+          {selectedStrokeCount > 0 && onRecolorSelectedStrokes && (
+            <>
+              <span aria-hidden="true" className="w-px h-4 bg-line dark:bg-night-line" />
+              <div className="flex items-center gap-1">
+                <span className="hidden sm:inline text-[11px] text-muted dark:text-ink-mist mr-0.5">
+                  筆跡改色
+                </span>
+                {INK_TEXT_COLORS.map((swatch) => {
+                  const active = selectedStrokeColor ? colorsMatch(swatch.hex, selectedStrokeColor) : false;
+                  return (
+                    <button
+                      key={`stroke-recolor-${swatch.id}`}
+                      type="button"
+                      title={`筆跡改為${swatch.name}`}
+                      aria-label={`筆跡改為${swatch.name}`}
+                      onClick={() => onRecolorSelectedStrokes(swatch.hex)}
+                      style={{ backgroundColor: swatch.hex }}
+                      className={`w-5 h-5 rounded-full border transition-transform tactile-press ${
+                        active
+                          ? 'border-rootStroke scale-110 ring-2 ring-rootStroke/40'
+                          : 'border-line dark:border-night-border hover:scale-110'
+                      }`}
+                    />
+                  );
+                })}
+                <ColorWheelPickerPill
+                  value={selectedStrokeColor || brushColor}
+                  isCustomActive={false}
+                  title="自訂已選筆跡顏色"
+                  ariaLabel="自訂已選筆跡顏色"
+                  pickerTestKey="brush"
+                  onChange={onRecolorSelectedStrokes}
+                />
+              </div>
+            </>
+          )}
+
           <span aria-hidden="true" className="w-px h-4 bg-line dark:bg-night-line" />
-          {onCopySelected && (
+
+          {hasAnySelection && onCopySelected && (
             <button
               type="button"
+              data-actionbar-copy="true"
               onClick={onCopySelected}
-              title="複製選取節點 (Ctrl+C)"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
+              title="複製選取項目 (Ctrl+C)"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-ink dark:text-ink-paper-light bg-paper/80 dark:bg-night-elevated hover:bg-xuan-warm dark:hover:bg-night-border border border-line/80 dark:border-night-border transition-colors duration-150 tactile-press"
             >
               <Copy className="w-3.5 h-3.5" />
               <span>複製</span>
@@ -1581,31 +1744,33 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = ({
           {onPasteClipboard && canPaste && (
             <button
               type="button"
+              data-actionbar-paste="true"
               onClick={onPasteClipboard}
-              title="貼上節點 (Ctrl+V)"
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-ink dark:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors duration-150 tactile-press"
+              title="貼上已複製內容 (Ctrl+V)"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium text-surface dark:text-night-ink bg-ink dark:bg-rootStroke hover:opacity-90 transition-opacity duration-150 tactile-press"
             >
               <ClipboardPaste className="w-3.5 h-3.5" />
               <span>貼上</span>
             </button>
           )}
-          {onDeleteSelected && (
+          {hasAnySelection && onDeleteSelected && (
             <button
               type="button"
+              data-actionbar-delete="true"
               onClick={onDeleteSelected}
-              title="刪除選取節點 (Delete)"
+              title="刪除選取項目 (Delete)"
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-danger dark:text-danger-soft hover:bg-danger/10 transition-colors duration-150 tactile-press"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>刪除</span>
             </button>
           )}
-          {onClearSelection && (
+          {(hasAnySelection ? onClearSelection : onClearClipboard) && (
             <button
               type="button"
-              onClick={onClearSelection}
-              aria-label="取消複選"
-              title="取消複選 (Esc)"
+              onClick={hasAnySelection ? onClearSelection : onClearClipboard}
+              aria-label={hasAnySelection ? '取消選取' : '關閉剪貼簿提示'}
+              title={hasAnySelection ? '取消選取 (Esc)' : '清除剪貼簿並關閉'}
               className="w-6 h-6 rounded-full inline-flex items-center justify-center text-muted hover:text-ink dark:hover:text-ink-paper-light hover:bg-paper dark:hover:bg-night-elevated transition-colors duration-150"
             >
               <X className="w-3.5 h-3.5" />

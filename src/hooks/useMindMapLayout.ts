@@ -1094,24 +1094,14 @@ function resolveAncestorSiblingOverlap(
   });
 }
 
-const DEFAULT_BRANCH_FONT_SIZE = 18;
+const DEFAULT_BRANCH_FONT_SIZE = 22;
 
 /**
  * Resolves the initial font size for a newly created child node:
- * - If the parent is a core/root node with a larger title font (e.g. 24px), step down once
- *   to a readable branch size (e.g. 20px, never below 18px).
- * - For all non-root child nodes, inherit the parent's exact fontSize so deeper branches
- *   do NOT keep shrinking smaller and smaller at every level.
+ * Uniformly starts at 22px so every newly added child branch has consistent, comfortable legibility.
  */
-export function resolveChildFontSize(parent: MindMapNode): number {
-  const parentSize = parent.fontSize || DEFAULT_BRANCH_FONT_SIZE;
-  if (parent.isRoot || parent.parentId === null) {
-    if (parentSize > DEFAULT_BRANCH_FONT_SIZE) {
-      return Math.max(DEFAULT_BRANCH_FONT_SIZE, parentSize - 4);
-    }
-    return parentSize;
-  }
-  return parentSize;
+export function resolveChildFontSize(_parent: MindMapNode): number {
+  return DEFAULT_BRANCH_FONT_SIZE;
 }
 
 /**
@@ -2010,6 +2000,15 @@ function computeMindMapWorldBounds(map: SubjectMindMap): WorldRect | null {
     }
   }
 
+  for (const note of map.notes ?? []) {
+    const halfW = Math.max(120, note.width || 440) * 0.5;
+    const halfH = Math.max(100, note.height || 520) * 0.5;
+    if (note.x - halfW < minX) minX = note.x - halfW;
+    if (note.x + halfW > maxX) maxX = note.x + halfW;
+    if (note.y - halfH < minY) minY = note.y - halfH;
+    if (note.y + halfH > maxY) maxY = note.y + halfH;
+  }
+
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
   return { minX, maxX, minY, maxY };
 }
@@ -2017,7 +2016,7 @@ function computeMindMapWorldBounds(map: SubjectMindMap): WorldRect | null {
 /**
  * Appends an imported mind map (PDF / JSON / HTML) onto the current whiteboard as an
  * independent tree in clear canvas space, preserving every existing node, relation, image,
- * and handwritten stroke. Only replaces the untouched default blank placeholder canvas.
+ * handwritten stroke, and notebook sheet. Only replaces the untouched default blank placeholder canvas.
  */
 export function appendImportedMindMap(
   existing: SubjectMindMap,
@@ -2032,11 +2031,13 @@ export function appendImportedMindMap(
   const existingRelations = existing.relations ?? [];
   const existingImages = existing.images ?? [];
   const existingStrokes = existing.strokes ?? [];
+  const existingNotes = existing.notes ?? [];
 
   const isPristineBlank =
     existingRelations.length === 0 &&
     existingImages.length === 0 &&
     existingStrokes.length === 0 &&
+    existingNotes.length === 0 &&
     (existingNodes.length === 0 ||
       (existingNodes.length === 1 &&
         !existingNodes[0].parentId &&
@@ -2114,6 +2115,13 @@ export function appendImportedMindMap(
     })),
   }));
 
+  const remappedNotes = (generated.notes ?? []).map((note, idx) => ({
+    ...note,
+    id: `${batchPrefix}-nb${idx}`,
+    x: Math.round(note.x + dx),
+    y: Math.round(note.y + dy),
+  }));
+
   const importedRoots = remappedNodes.filter((n) => n.parentId === null);
   const importedRootIds = importedRoots.map((n) => n.id);
   const primaryRoot = importedRoots[0];
@@ -2134,18 +2142,21 @@ export function appendImportedMindMap(
         }
       : { x: 0, y: 0 };
 
+  const mergedNotes = isPristineBlank ? remappedNotes : [...existingNotes, ...remappedNotes];
   const nextMindMap: SubjectMindMap = isPristineBlank
     ? {
         nodes: remappedNodes,
         relations: remappedRelations,
         images: remappedImages,
         strokes: remappedStrokes,
+        ...(mergedNotes.length > 0 ? { notes: mergedNotes } : {}),
       }
     : {
         nodes: [...existingNodes, ...remappedNodes],
         relations: [...existingRelations, ...remappedRelations],
         images: [...existingImages, ...remappedImages],
         strokes: [...existingStrokes, ...remappedStrokes],
+        ...(mergedNotes.length > 0 ? { notes: mergedNotes } : {}),
       };
 
   return {

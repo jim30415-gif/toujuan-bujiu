@@ -148,11 +148,30 @@ export interface FreehandStroke {
   readonly isStraightLine?: boolean;
 }
 
+export type NotebookPaperStyle = 'lined' | 'grid' | 'dot' | 'cornell' | 'blank';
+
+export interface CanvasNoteBlock {
+  readonly id: string;
+  readonly title: string;
+  readonly content: string;
+  readonly cueContent?: string;
+  readonly summaryContent?: string;
+  readonly paperStyle: NotebookPaperStyle;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly fontSize?: number;
+  readonly textColor?: string;
+  readonly paperColor?: string;
+}
+
 export interface SubjectMindMap {
   readonly nodes: readonly MindMapNode[];
   readonly relations: readonly MindMapRelation[];
   readonly images: readonly CanvasImageItem[];
   readonly strokes: readonly FreehandStroke[];
+  readonly notes?: readonly CanvasNoteBlock[];
 }
 
 export type SubjectBlobColorKey =
